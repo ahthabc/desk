@@ -100,7 +100,7 @@ func createSigner(path string) (*Signer, error) {
 		return nil, fmt.Errorf("ticket: generate signing key: %w", err)
 	}
 	dir := filepath.Dir(path)
-	if err := ensureKeyDirectory(dir); err != nil {
+	if err := EnsureKeyDirectory(dir); err != nil {
 		return nil, err
 	}
 	f, err := os.CreateTemp(dir, ".ticket-signing-*")
@@ -150,7 +150,8 @@ func createSigner(path string) (*Signer, error) {
 	return NewSignerFromSeed(seed)
 }
 
-func ensureKeyDirectory(dir string) error {
+// EnsureKeyDirectory 创建缺失的密钥目录，并同步 Unix 上新建目录的父目录。
+func EnsureKeyDirectory(dir string) error {
 	parent := filepath.Dir(dir)
 	syncParent := false
 	if runtime.GOOS != "windows" {
@@ -161,7 +162,7 @@ func ensureKeyDirectory(dir string) error {
 		// 只追溯到最近一层已有目录。并发创建同一目录时也同步其目录项。
 		syncParent = errors.Is(err, os.ErrNotExist) && parent != dir
 		if syncParent {
-			if err := ensureKeyDirectory(parent); err != nil {
+			if err := EnsureKeyDirectory(parent); err != nil {
 				return err
 			}
 		}

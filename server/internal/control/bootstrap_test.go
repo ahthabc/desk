@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -22,7 +23,7 @@ func TestInitAdmin(t *testing.T) {
 	}
 }
 func TestKeyRecovery(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "data")
+	dir := filepath.Join(t.TempDir(), "instance", "data")
 	c := Config{DataDir: dir, RequireTOTP: true, Origin: "https://desk.test"}
 	c.Database.Driver = "sqlite"
 	c.Database.DSN = filepath.Join(dir, "desk.db")
@@ -86,6 +87,43 @@ func TestKeyRecovery(t *testing.T) {
 			t.Fatalf("key must remain missing: %v", err)
 		}
 	})
+}
+
+func TestOpenServerReportsParentDirectorySyncFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory syncing is not used on Windows")
+	}
+	parent := t.TempDir()
+	if err := os.Chmod(parent, 0300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(parent, 0700); err != nil {
+			t.Error(err)
+		}
+	})
+	// Creating an entry requires write and search access, while opening the
+	// parent for sync also requires read access.
+	if f, err := os.Open(parent); err == nil {
+		f.Close()
+		t.Skip("process can open the parent directory despite its permissions")
+	}
+	c := Config{DataDir: filepath.Join(parent, "instance", "data")}
+	c.Database.Driver = "sqlite"
+	c.Database.DSN = filepath.Join(c.DataDir, "desk.db")
+	opened, err := OpenServer(c, true)
+	if err == nil {
+		pool, _ := opened.DB.DB()
+		pool.Close()
+	}
+	if !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), "sync key directory") {
+		t.Errorf("OpenServer = %v, want parent directory sync permission error", err)
+	}
+	for _, name := range []string{"desk.db", "master.key", "jwt.key", "ticket.key"} {
+		if _, err := os.Lstat(filepath.Join(c.DataDir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("stat %s = %v, want missing file", name, err)
+		}
+	}
 }
 
 func TestOpenServerRejectsTicketKeySymlink(t *testing.T) {

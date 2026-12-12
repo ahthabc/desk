@@ -130,7 +130,7 @@ func publishSecret(path string) error {
 
 func OpenServer(c Config, init bool) (*Server, error) {
 	if init {
-		if err := os.MkdirAll(c.DataDir, 0700); err != nil {
+		if err := ticket.EnsureKeyDirectory(c.DataDir); err != nil {
 			return nil, err
 		}
 	}
