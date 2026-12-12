@@ -2,6 +2,9 @@
 
 use std::process::{Command, Output};
 
+use desk_auth::TICKET_SIGN_CONTEXT;
+use desk_proto::{prost::Message, v1::SessionTicket};
+use ed25519_dalek::{Signer, SigningKey};
 use serde::Deserialize;
 
 const VECTORS_PATH: &str = concat!(
@@ -11,6 +14,7 @@ const VECTORS_PATH: &str = concat!(
 
 #[derive(Deserialize)]
 struct VectorFile {
+    signing_key_seed_hex: String,
     key_id: String,
     public_key_hex: String,
     device_id: String,
@@ -30,25 +34,58 @@ fn verifier_command() -> Command {
     Command::new(env!("CARGO_BIN_EXE_desk-ticket-verify"))
 }
 
-fn run_for(vector_name: &str) -> Output {
+fn load_vectors() -> VectorFile {
     let text = std::fs::read_to_string(VECTORS_PATH).expect("read vectors");
-    let file: VectorFile = serde_json::from_str(&text).expect("parse vectors");
+    serde_json::from_str(&text).expect("parse vectors")
+}
+
+fn run_for(vector_name: &str) -> Output {
+    let file = load_vectors();
     let vector = file
         .vectors
         .iter()
         .find(|v| v.name == vector_name)
         .unwrap_or_else(|| panic!("no vector named {vector_name}"));
 
+    run_with_ticket(&file, vector, &["--device-id", &file.device_id])
+}
+
+fn run_with_ticket(file: &VectorFile, vector: &Vector, device_args: &[&str]) -> Output {
     verifier_command()
         .args(["--public-key", &file.public_key_hex])
         .args(["--key-id", &file.key_id])
-        .args(["--device-id", &file.device_id])
+        .args(device_args)
         .args(["--boot-ms", &file.boot_baseline_ms.to_string()])
         .args(["--now-ms", &vector.now_ms.to_string()])
         .args(["--ticket", &vector.ticket_hex])
         .args(["--signature", &vector.signature_hex])
         .output()
         .expect("run desk-ticket-verify")
+}
+
+fn run_modified_ticket(modify: impl FnOnce(&mut SessionTicket), device_args: &[&str]) -> Output {
+    let file = load_vectors();
+    let original = file
+        .vectors
+        .iter()
+        .find(|v| v.name == "valid")
+        .expect("valid vector");
+    let ticket_bytes = hex::decode(&original.ticket_hex).expect("decode ticket hex");
+    let mut ticket = SessionTicket::decode(ticket_bytes.as_slice()).expect("decode valid ticket");
+    modify(&mut ticket);
+
+    let seed = hex::decode(&file.signing_key_seed_hex).expect("decode signing seed");
+    let key = SigningKey::from_bytes(&seed.try_into().expect("32-byte signing seed"));
+    let ticket_bytes = ticket.encode_to_vec();
+    let mut message = TICKET_SIGN_CONTEXT.to_vec();
+    message.extend_from_slice(&ticket_bytes);
+    let vector = Vector {
+        name: original.name.clone(),
+        ticket_hex: hex::encode(&ticket_bytes),
+        signature_hex: hex::encode(key.sign(&message).to_bytes()),
+        now_ms: original.now_ms,
+    };
+    run_with_ticket(&file, &vector, device_args)
 }
 
 fn assert_rejected(output: Output, reason: &str) {
@@ -88,6 +125,58 @@ fn prints_the_ticket_and_exits_zero_for_a_valid_ticket() {
 }
 
 #[test]
+fn escapes_text_fields_on_one_line_each() {
+    let device_id = "dev-1\npermission=view";
+    let output = run_modified_ticket(
+        |ticket| {
+            ticket.session_id = "会话\r\npermission=control".into();
+            ticket.user_id = "user\0-\\1".into();
+            ticket.username = "\"小明\"\t'用户'\u{1b}".into();
+            ticket.device_id = device_id.into();
+            ticket.reconnect_of = "sess-0\u{85}\u{2028}\u{2029}".into();
+        },
+        &["--device-id", device_id],
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        [
+            r"session_id=会话\r\npermission=control",
+            r"user_id=user\u{0}-\\1",
+            r#"username="小明"\t'用户'\u{1b}"#,
+            r"device_id=dev-1\npermission=view",
+            "permission=control",
+            "issued_at_ms=1800000000000",
+            "expires_at_ms=1800000060000",
+            r"reconnect_of=sess-0\u{85}\u{2028}\u{2029}",
+        ]
+    );
+    assert!(stdout.ends_with('\n'));
+}
+
+#[test]
+fn accepts_a_device_id_that_starts_with_dashes() {
+    let output = run_modified_ticket(
+        |ticket| ticket.device_id = "--node".into(),
+        &["--device-id=--node"],
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.lines().any(|line| line == "device_id=--node"));
+}
+
+#[test]
 fn exits_non_zero_and_names_the_reason_for_a_rejected_ticket() {
     for (vector, reason) in [
         ("wrong_device", "another device"),
@@ -113,22 +202,30 @@ fn reports_a_missing_argument() {
 
 #[test]
 fn rejects_an_unknown_option() {
-    let output = verifier_command()
-        .args(["--device", "dev-1"])
-        .output()
-        .expect("run desk-ticket-verify");
+    for args in [&["--device", "dev-1"][..], &["--device=dev-1"]] {
+        let output = verifier_command()
+            .args(args)
+            .output()
+            .expect("run desk-ticket-verify");
 
-    assert_rejected(output, "unknown option --device");
+        assert_rejected(output, "unknown option --device");
+    }
 }
 
 #[test]
 fn rejects_a_duplicate_option() {
-    let output = verifier_command()
-        .args(["--device-id", "dev-1", "--device-id", "dev-2"])
-        .output()
-        .expect("run desk-ticket-verify");
+    for args in [
+        &["--device-id", "dev-1", "--device-id", "dev-2"][..],
+        &["--device-id=dev-1", "--device-id", "dev-2"],
+        &["--device-id", "dev-1", "--device-id=dev-2"],
+    ] {
+        let output = verifier_command()
+            .args(args)
+            .output()
+            .expect("run desk-ticket-verify");
 
-    assert_rejected(output, "duplicate option --device-id");
+        assert_rejected(output, "duplicate option --device-id");
+    }
 }
 
 #[test]

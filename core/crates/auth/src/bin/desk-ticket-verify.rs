@@ -4,7 +4,9 @@
 //!   desk-ticket-verify --public-key <hex> --key-id <id> --device-id <id> \
 //!       --boot-ms <毫秒> --now-ms <毫秒> --ticket <hex> --signature <hex>
 //!
-//! 校验通过时退出码为 0，标准输出为若干行 `字段=值`。失败时退出码为 1，原因写入标准错误。
+//! 参数也可写成 `--name=value`，例如 `--device-id=--node`。
+//! 校验通过时退出码为 0，标准输出为八行 `字段=值`。文本值中的反斜线和控制字符会转义。
+//! 失败时退出码为 1，原因写入标准错误。
 
 use std::collections::HashMap;
 use std::process::ExitCode;
@@ -79,32 +81,51 @@ fn run(args: &[String]) -> Result<String, String> {
     Ok(format!(
         "session_id={}\nuser_id={}\nusername={}\ndevice_id={}\npermission={permission}\n\
          issued_at_ms={}\nexpires_at_ms={}\nreconnect_of={}\n",
-        ticket.session_id,
-        ticket.user_id,
-        ticket.username,
-        ticket.device_id,
+        escape_value(&ticket.session_id),
+        escape_value(&ticket.user_id),
+        escape_value(&ticket.username),
+        escape_value(&ticket.device_id),
         ticket.issued_at_ms,
         ticket.expires_at_ms,
-        ticket.reconnect_of,
+        escape_value(&ticket.reconnect_of),
     ))
+}
+
+fn escape_value(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => escaped.push_str(r"\\"),
+            '\r' => escaped.push_str(r"\r"),
+            '\n' => escaped.push_str(r"\n"),
+            '\t' => escaped.push_str(r"\t"),
+            '\u{2028}' | '\u{2029}' => escaped.extend(ch.escape_unicode()),
+            ch if ch.is_control() => escaped.extend(ch.escape_unicode()),
+            ch => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 fn parse_options(args: &[String]) -> Result<HashMap<&str, &str>, String> {
     let mut options = HashMap::new();
     let mut iter = args.iter().map(String::as_str);
     while let Some(flag) = iter.next() {
-        let name = flag
+        let option = flag
             .strip_prefix("--")
             .ok_or_else(|| format!("unexpected argument `{flag}`"))?;
+        let (name, inline_value) = match option.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (option, None),
+        };
         if !OPTION_NAMES.contains(&name) {
             return Err(format!("unknown option --{name}"));
         }
         if options.contains_key(name) {
             return Err(format!("duplicate option --{name}"));
         }
-        let value = iter
-            .next()
-            .filter(|value| !value.starts_with("--"))
+        let value = inline_value
+            .or_else(|| iter.next().filter(|value| !value.starts_with("--")))
             .ok_or_else(|| format!("missing value for --{name}"))?;
         options.insert(name, value);
     }
