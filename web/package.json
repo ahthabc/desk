@@ -1,0 +1,20 @@
+{
+  "name": "desk-web-workspace",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.33.4",
+  "engines": {
+    "node": "^22.18.0 || ^24.0.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -F @vben/web-antd build",
+    "dev": "pnpm -F @vben/web-antd dev",
+    "typecheck": "pnpm -F @vben/web-antd typecheck",
+    "test": "node --experimental-strip-types --test apps/web-antd/src/desk/*.test.mjs",
+    "e2e": "node tests/acceptance.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.61.1"
+  }
+}

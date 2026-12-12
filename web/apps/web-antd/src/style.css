@@ -1,0 +1,296 @@
+:root {
+  font-family:
+    Inter,
+    -apple-system,
+    BlinkMacSystemFont,
+    'PingFang SC',
+    'Microsoft YaHei',
+    sans-serif;
+  font-size: 14px;
+  color: #1b2940;
+  line-height: 1.5;
+  background: #f5f7fb;
+}
+body {
+  margin: 0;
+  font: inherit;
+  color: inherit;
+}
+* {
+  box-sizing: border-box;
+}
+a {
+  text-decoration: none;
+}
+button {
+  cursor: pointer;
+}
+button:disabled {
+  cursor: default;
+}
+button:focus-visible,
+a:focus-visible {
+  outline: 3px solid #9cc0ff;
+  outline-offset: 1px;
+}
+.console {
+  display: grid;
+  grid-template-columns: 226px minmax(0, 1fr);
+  min-height: 100dvh;
+}
+.console.compact {
+  grid-template-columns: 74px minmax(0, 1fr);
+}
+.brand {
+  display: flex;
+  gap: 11px;
+  align-items: center;
+  font-size: 25px;
+  font-weight: 680;
+  letter-spacing: -0.04em;
+  color: #162847;
+}
+.rail {
+  border-right: 1px solid #e5eaf2;
+  background: #fff;
+}
+.sidebar {
+  position: sticky;
+  top: 0;
+  height: 100dvh;
+  overflow: auto;
+  padding: 0 15px 20px;
+  scrollbar-width: thin;
+}
+.sidebar .brand {
+  height: 76px;
+  padding: 0 13px;
+}
+.sidebar nav a,
+.square,
+.starting {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.sidebar nav a {
+  justify-content: flex-start;
+  gap: 14px;
+  color: #485871;
+  font-weight: 500;
+  margin: 3px 0;
+  border-radius: 9px;
+  height: 42px;
+  padding: 0 16px;
+}
+.sidebar nav a:hover,
+.square:hover {
+  background: #f2f5fb;
+  color: #2453cb;
+}
+.sidebar nav a.router-link-active {
+  background: #eaf0ff;
+  color: #2152dc;
+  font-weight: 600;
+}
+.section-title {
+  padding: 18px 0 6px 16px;
+  color: #8492a8;
+  font-size: 12px;
+  font-weight: 500;
+}
+.compact .rail .sidebar {
+  padding-inline: 12px;
+}
+.compact .rail :is(nav a, .brand) {
+  justify-content: center;
+  padding: 0;
+}
+.compact .rail .section-title {
+  padding-top: 8px;
+}
+.topbar {
+  background: white;
+  height: 68px;
+  display: flex;
+  gap: 10px;
+  padding: 0 28px;
+  align-items: center;
+  border-bottom: 1px solid #e6eaf1;
+}
+.crumb,
+.muted {
+  color: #73819a;
+}
+.square {
+  width: 33px;
+  height: 33px;
+  border: none;
+  flex: none;
+  background: transparent;
+  border-radius: 8px;
+  color: #60708b;
+}
+.topbar .wide {
+  margin-right: 12px;
+}
+.avatar {
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  width: 35px;
+  height: 35px;
+  background: #e6eeff;
+  color: #204fce;
+  font-weight: 650;
+}
+.identity {
+  line-height: 1.4;
+  max-width: 22vw;
+  margin-right: 8px;
+}
+.identity strong {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.identity small {
+  display: block;
+  color: #70809c;
+  font-size: 12px;
+}
+.workspace main {
+  padding: 26px 32px 40px;
+  max-width: 1660px;
+  margin: auto;
+}
+.page-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 22px;
+}
+h1 {
+  font-size: 24px;
+  font-weight: 640;
+  line-height: 1.4;
+  color: #14213c;
+  margin: 0;
+}
+.panel {
+  background: white;
+  border-radius: 14px;
+  border: 1px solid #e4eaf3;
+  box-shadow: 0 2px 5px #0f285304;
+  min-width: 0;
+}
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 20px;
+  flex-wrap: wrap;
+}
+.spacer {
+  flex: 1;
+}
+.ant-btn:has(> svg) {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+}
+.ant-btn svg {
+  vertical-align: middle;
+}
+.panel .ant-table-wrapper .ant-table-thead > tr > th {
+  background: #f7f9fd;
+  color: #596982;
+  font-weight: 550;
+}
+.panel .ant-table-wrapper .ant-table-tbody > tr > td {
+  border-color: #ecf0f7;
+}
+.panel .ant-table-wrapper .ant-table-container .ant-table-cell:first-child {
+  padding-left: 21px;
+}
+.panel .ant-table-wrapper .ant-table-pagination.ant-pagination {
+  margin: 16px 20px;
+}
+.panel .ant-table-wrapper .ant-table-pagination .ant-pagination-total-text {
+  margin-right: auto;
+  color: #677893;
+}
+.ant-modal .ant-modal-content .ant-modal-header {
+  margin-bottom: 22px;
+}
+.ant-modal .ant-modal-content .ant-modal-footer {
+  margin-top: 24px;
+}
+.starting {
+  min-height: 100dvh;
+  gap: 14px;
+  color: #65738e;
+}
+.narrow {
+  display: none;
+}
+@media (max-height: 790px) {
+  .sidebar .brand {
+    height: 68px;
+  }
+  .sidebar nav a {
+    height: 38px;
+  }
+  .section-title {
+    padding-top: 12px;
+    padding-bottom: 3px;
+  }
+}
+@media (max-width: 970px) {
+  .console,
+  .console.compact {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .wide,
+  .rail {
+    display: none;
+  }
+  .square.narrow {
+    display: flex;
+  }
+  .topbar {
+    padding: 0 18px;
+  }
+  .workspace main {
+    padding: 20px;
+  }
+}
+@media (max-width: 780px) {
+  .brand.narrow {
+    display: flex;
+  }
+  .workspace main {
+    padding: 18px 14px;
+  }
+  .crumb {
+    display: none;
+  }
+  .topbar {
+    height: 62px;
+    padding: 0 12px;
+    gap: 8px;
+  }
+  .page-heading {
+    margin-bottom: 16px;
+  }
+  .toolbar {
+    padding: 14px;
+    gap: 10px;
+  }
+  .panel .ant-table-wrapper .ant-table-pagination.ant-pagination {
+    margin: 12px;
+  }
+}

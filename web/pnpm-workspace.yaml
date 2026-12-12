@@ -1,0 +1,8 @@
+packages:
+  - apps/web-antd
+  - internal/tsconfig
+  - packages/@core/base/shared
+  - packages/utils
+  - packages/stores
+ignoredBuiltDependencies:
+  - core-js

@@ -1,0 +1,14 @@
+{
+  "name": "@vben/utils",
+  "version": "5.7.0",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "exports": {
+    ".": "./src/helpers/generate-routes-frontend.ts"
+  },
+  "dependencies": {
+    "@vben-core/shared": "workspace:*",
+    "vue-router": "5.0.7"
+  }
+}

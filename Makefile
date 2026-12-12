@@ -29,3 +29,29 @@ test-control:
 	sh server/scripts/test-control.sh
 
 test: proto-lint test-go test-rust
+
+PNPM ?= corepack pnpm
+override WEB_DIST := server/internal/webui/dist
+
+.PHONY: web-deps web build-server test-web test-web-e2e dev-web
+
+web-deps:
+	cd web && $(PNPM) install --frozen-lockfile
+
+web: web-deps
+	cd web && $(PNPM) run build
+	find $(WEB_DIST) -mindepth 1 -maxdepth 1 ! -name .gitkeep -exec rm -rf {} +
+	cp -R web/apps/web-antd/dist/. $(WEB_DIST)/
+	cp web/LICENSE $(WEB_DIST)/vben-license.txt
+
+build-server: web
+	cd server && CGO_ENABLED=0 go build -o bin/desk-server ./cmd/desk-server
+
+test-web: web-deps
+	cd web && $(PNPM) run typecheck && $(PNPM) test
+
+test-web-e2e: build-server
+	cd web && $(PNPM) run e2e
+
+dev-web: web-deps
+	cd web && $(PNPM) run dev

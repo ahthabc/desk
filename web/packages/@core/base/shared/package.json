@@ -1,0 +1,10 @@
+{
+  "name": "@vben-core/shared",
+  "version": "5.7.0",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "exports": {
+    "./utils": "./src/utils/tree.ts"
+  }
+}
