@@ -111,17 +111,19 @@ func TestOpenServerReportsParentDirectorySyncFailure(t *testing.T) {
 	c := Config{DataDir: filepath.Join(parent, "instance", "data")}
 	c.Database.Driver = "sqlite"
 	c.Database.DSN = filepath.Join(c.DataDir, "desk.db")
-	opened, err := OpenServer(c, true)
-	if err == nil {
-		pool, _ := opened.DB.DB()
-		pool.Close()
-	}
-	if !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), "sync key directory") {
-		t.Errorf("OpenServer = %v, want parent directory sync permission error", err)
-	}
-	for _, name := range []string{"desk.db", "master.key", "jwt.key", "ticket.key"} {
-		if _, err := os.Lstat(filepath.Join(c.DataDir, name)); !errors.Is(err, os.ErrNotExist) {
-			t.Errorf("stat %s = %v, want missing file", name, err)
+	for attempt := 1; attempt <= 2; attempt++ {
+		opened, err := OpenServer(c, true)
+		if err == nil {
+			pool, _ := opened.DB.DB()
+			pool.Close()
+		}
+		if !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), "sync key directory") {
+			t.Errorf("OpenServer attempt %d = %v, want parent directory sync permission error", attempt, err)
+		}
+		for _, name := range []string{"desk.db", "master.key", "jwt.key", "ticket.key"} {
+			if _, err := os.Lstat(filepath.Join(c.DataDir, name)); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("stat %s after attempt %d = %v, want missing file", name, attempt, err)
+			}
 		}
 	}
 }

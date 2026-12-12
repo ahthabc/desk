@@ -152,26 +152,51 @@ func createSigner(path string) (*Signer, error) {
 
 // EnsureKeyDirectory 创建缺失的密钥目录，并同步 Unix 上新建目录的父目录。
 func EnsureKeyDirectory(dir string) error {
-	parent := filepath.Dir(dir)
-	syncParent := false
-	if runtime.GOOS != "windows" {
-		info, err := os.Stat(dir)
-		if err == nil && info.IsDir() {
+	if runtime.GOOS == "windows" {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("ticket: create key directory: %w", err)
+		}
+		return nil
+	}
+	dir = filepath.Clean(dir)
+	info, err := os.Stat(dir)
+	if err == nil {
+		if info.IsDir() {
 			return nil
 		}
-		// 只追溯到最近一层已有目录。并发创建同一目录时也同步其目录项。
-		syncParent = errors.Is(err, os.ErrNotExist) && parent != dir
-		if syncParent {
-			if err := EnsureKeyDirectory(parent); err != nil {
-				return err
-			}
-		}
+		return fmt.Errorf("ticket: create key directory %s: %w", dir, os.ErrExist)
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	parent := filepath.Dir(dir)
+	if !errors.Is(err, os.ErrNotExist) || parent == dir {
 		return fmt.Errorf("ticket: create key directory: %w", err)
 	}
-	if syncParent {
-		return syncKeyDirectory(parent)
+	if err := EnsureKeyDirectory(parent); err != nil {
+		return err
+	}
+	// 先打开父目录，避免打开失败后留下未经同步的目录项。
+	f, err := os.Open(parent)
+	if err != nil {
+		return fmt.Errorf("ticket: sync key directory: %w", err)
+	}
+	defer f.Close()
+
+	mkdirErr := os.Mkdir(dir, 0o700)
+	if mkdirErr != nil {
+		if !errors.Is(mkdirErr, os.ErrExist) {
+			return fmt.Errorf("ticket: create key directory: %w", mkdirErr)
+		}
+		// 并发创建同一目录时也同步其目录项。
+		info, err := os.Stat(dir)
+		if err != nil || !info.IsDir() {
+			return fmt.Errorf("ticket: create key directory: %w", mkdirErr)
+		}
+	}
+	if err := f.Sync(); err != nil {
+		if mkdirErr == nil {
+			// 只尝试删除本次创建且仍为空的目录。
+			_ = os.Remove(dir)
+		}
+		return fmt.Errorf("ticket: sync key directory: %w", err)
 	}
 	return nil
 }
