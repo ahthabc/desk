@@ -132,6 +132,29 @@ func TestAdminRoleBoundaries(t *testing.T) {
 	request(t, s, "PATCH", usersPath+"/"+root.ID, super, map[string]any{"disabled": true}, 200)
 }
 
+func TestAuditLogsNewestFirstAcrossPages(t *testing.T) {
+	s := testServer(t)
+	read := accessFor(t, s, seedUser(t, s, "reader", "auditor"))
+	// 同一毫秒的两条记录分在两页，仍应按 ID 升序排列。
+	logs := []AdminAuditLog{{ID: "a", AtMS: 10}, {ID: "d", AtMS: 30}, {ID: "c", AtMS: 20}, {ID: "b", AtMS: 20}}
+	if err := s.DB.Create(&logs).Error; err != nil {
+		t.Fatal(err)
+	}
+	for page, want := range [][]string{{"d", "b"}, {"c", "a"}} {
+		path := "/api/admin/audit-logs?pageSize=2&page=" + strconv.Itoa(page+1)
+		res := request(t, s, "GET", path, read, nil, 200)
+		rows := res["items"].([]any)
+		if res["total"] != float64(len(logs)) || len(rows) != len(want) {
+			t.Fatal(res)
+		}
+		for i, id := range want {
+			if got := rows[i].(map[string]any)["id"]; got != id {
+				t.Fatalf("page %d row %d: got %v, want %s", page+1, i, got, id)
+			}
+		}
+	}
+}
+
 func TestAdminSettingsAuditOverview(t *testing.T) {
 	s := testServer(t)
 	root := seedUser(t, s, "root", "super_admin")

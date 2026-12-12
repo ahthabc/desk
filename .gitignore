@@ -5,3 +5,11 @@ server/bin/
 *.db-shm
 *.db-wal
 .DS_Store
+/web/**/node_modules/
+/web/**/dist/
+/web/**/.vite/
+/web/test-results/
+/web/playwright-report/
+/web/.certs/
+/server/internal/webui/dist/*
+!/server/internal/webui/dist/.gitkeep

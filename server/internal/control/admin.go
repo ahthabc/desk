@@ -250,7 +250,7 @@ func auditLogs(c *Call) (any, error) {
 			q = q.Where("at_ms <= ?", ms)
 		}
 	}
-	return list[AdminAuditLog](c, q)
+	return list[AdminAuditLog](c, q.Order("at_ms DESC"))
 }
 
 func overview(c *Call) (any, error) {
