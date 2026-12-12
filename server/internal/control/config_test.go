@@ -40,7 +40,7 @@ func TestConfig(t *testing.T) {
 		"https://desk.test:8443":     "https://desk.test:8443",
 		"https://[2001:DB8::1]:443":  "https://[2001:db8::1]",
 		"https://[2001:db8::1]:9443": "https://[2001:db8::1]:9443",
-		"https://[::ffff:192.0.2.1]": "https://[::ffff:192.0.2.1]",
+		"https://[::ffff:192.0.2.1]": "https://[::ffff:c000:201]",
 	} {
 		got, err := load("origin: " + input + "\ndata_dir: " + dir + "\n" + tls)
 		if err != nil || got.Origin != want {
@@ -50,6 +50,7 @@ func TestConfig(t *testing.T) {
 	for _, input := range []string{
 		"https://desk.test:", "https://desk.test:0", "https://desk.test:65536",
 		"https://desk.test/path", "https://user@desk.test", "https://desk.test?x=1", "https://desk.test#frag", "https://desk.test#",
+		"https://127.1", "https://café.test", "https://[desk.test]", "https://[fe80::1%25en0]",
 	} {
 		if _, err := load("origin: " + input + "\ndata_dir: " + dir + "\n" + tls); err == nil {
 			t.Errorf("accepted invalid origin %q", input)

@@ -68,7 +68,18 @@ func normalizeOrigin(value string) (string, error) {
 	}
 	canonicalHost := strings.ToLower(host)
 	if ip, err := netip.ParseAddr(host); err == nil {
+		if ip.Zone() != "" {
+			return "", errors.New("invalid https origin")
+		}
 		canonicalHost = ip.String()
+		if ip.Is4In6() {
+			b := ip.As16()
+			canonicalHost = "::ffff:" + strconv.FormatUint(uint64(b[12])<<8|uint64(b[13]), 16) + ":" + strconv.FormatUint(uint64(b[14])<<8|uint64(b[15]), 16)
+		}
+	} else {
+		if strings.Contains(host, ":") || !validDNSHost(canonicalHost) {
+			return "", errors.New("invalid https origin")
+		}
 	}
 	if strings.Contains(canonicalHost, ":") {
 		canonicalHost = "[" + canonicalHost + "]"
@@ -78,6 +89,43 @@ func normalizeOrigin(value string) (string, error) {
 		result += ":" + strconv.Itoa(portNumber)
 	}
 	return result, nil
+}
+
+func validDNSHost(host string) bool {
+	if host == "" || len(host) > 254 {
+		return false
+	}
+	for i := 0; i < len(host); i++ {
+		if host[i] > 127 {
+			return false
+		}
+	}
+	// Browsers interpret a numeric final label as an IPv4 address candidate.
+	last := host[strings.LastIndex(host, ".")+1:]
+	if last == "" {
+		return false
+	}
+	if _, err := strconv.ParseUint(last, 10, 32); err == nil || strings.HasPrefix(strings.ToLower(last), "0x") {
+		return false
+	}
+	if len(last) > 1 && last[0] == '0' {
+		if _, err := strconv.ParseUint(last, 8, 32); err == nil {
+			return false
+		}
+	}
+	labels := strings.Split(strings.TrimSuffix(host, "."), ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := range label {
+			c := label[i]
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func LoadConfig(path string) (Config, error) {
