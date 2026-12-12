@@ -215,6 +215,7 @@ func withDevice(action string) func(*Call) (any, error) {
 				return nil, err
 			}
 			c.Audit("device.delete", d.ID, before, nil)
+			c.After(func() { c.S.deviceChanged(d.ID, "deleted") })
 			c.Changed()
 			return nil, nil
 		default:
@@ -232,6 +233,19 @@ func withDevice(action string) func(*Call) (any, error) {
 			return nil, err
 		}
 		c.Audit("device."+action, d.ID, before, summary())
-		return c.S.inventory(d), nil
+		if action == "rename" {
+			return c.S.inventory(d), nil
+		}
+		var result inventoryDevice
+		c.After(func() {
+			c.S.deviceChanged(d.ID, d.State)
+			// 设备在线状态只在提交后切换。审批响应应反映刚完成的切换。
+			var latest Device
+			if err := c.S.DB.Select("last_online_ms").Take(&latest, "id = ?", d.ID).Error; err == nil {
+				d.LastOnlineMS = latest.LastOnlineMS
+			}
+			result = c.S.inventory(d)
+		})
+		return &result, nil
 	}
 }

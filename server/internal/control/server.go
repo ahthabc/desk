@@ -32,28 +32,39 @@ type Server struct {
 	AgentStatus    func(string) *deskv1.AgentStatus
 	ActiveSessions func() int
 	// 1c 在同一事务中重新判定，返回仅在提交成功后发送通知的回调。
-	Recheck func(*gorm.DB, int64) (func(), error)
-	mu      sync.Mutex
+	Recheck        func(*gorm.DB, int64) (func(), error)
+	hub            *deviceHub
+	mu             sync.Mutex
+	adminWrites    sync.Mutex
+	passwordLogins sync.Mutex
+	startedMS      int64
+	lastReports    map[string]int64
+	relayAddrs     []string
+	nextRelay      int
 }
 
 func NewServer(db *gorm.DB, signer *ticket.Signer, master, jwt [32]byte, origin string) *Server {
-	return &Server{DB: db, Signer: signer, Master: master, JWT: jwt, Origin: origin, Now: time.Now,
-		Online: func(string) bool { return false }, AgentStatus: func(string) *deskv1.AgentStatus { return nil },
-		ActiveSessions: func() int { return 0 }, Recheck: func(*gorm.DB, int64) (func(), error) { return nil, nil }}
+	s := &Server{DB: db, Signer: signer, Master: master, JWT: jwt, Origin: origin, Now: time.Now,
+		startedMS: time.Now().UnixMilli(), lastReports: make(map[string]int64), hub: newDeviceHub()}
+	s.Online = s.hub.online
+	s.AgentStatus = s.hub.status
+	s.Recheck = s.recheckSessions
+	return s
 }
 
 type Call struct {
-	S        *Server
-	DB       *gorm.DB
-	User     User
-	Client   string
-	Now      int64
-	R        *http.Request
-	W        http.ResponseWriter
-	after    []func()
-	audit    *AdminAuditLog
-	auditErr error
-	changed  bool
+	S            *Server
+	DB           *gorm.DB
+	User         User
+	Client       string
+	Now          int64
+	R            *http.Request
+	W            http.ResponseWriter
+	after        []func()
+	audit        *AdminAuditLog
+	auditErr     error
+	changed      bool
+	advanceRelay bool
 }
 
 func (c *Call) After(f func()) {
@@ -77,6 +88,10 @@ func (c *Call) Audit(action, object string, before, after any) {
 		c.auditErr = err
 		return
 	}
+	c.audit = &AdminAuditLog{ID: randomID(), ActorID: c.User.ID, IP: c.clientIP(), Action: action, Object: object, Before: string(b), After: string(a), AtMS: c.Now}
+}
+
+func (c *Call) clientIP() string {
 	host, _, err := net.SplitHostPort(c.R.RemoteAddr)
 	if err != nil {
 		host = c.R.RemoteAddr
@@ -86,7 +101,7 @@ func (c *Call) Audit(action, object string, before, after any) {
 			host = net.ParseIP(ips[0]).String()
 		}
 	}
-	c.audit = &AdminAuditLog{ID: randomID(), ActorID: c.User.ID, IP: host, Action: action, Object: object, Before: string(b), After: string(a), AtMS: c.Now}
+	return host
 }
 func randomID() string { var x [16]byte; rand.Read(x[:]); return hex.EncodeToString(x[:]) }
 func randomToken() string {
@@ -175,15 +190,35 @@ func (s *Server) route(m *http.ServeMux, pattern, scope string, handle func(*Cal
 		}
 		r.Body = io.NopCloser(strings.NewReader(string(raw)))
 		c := &Call{R: r, W: w, S: s}
-		data, err := s.invoke(c, scope, handle)
-		if err == nil {
-			for _, f := range c.after {
-				f()
-			}
-		}
+		data, err := s.dispatch(c, scope, handle)
 		respond(w, data, err)
 	})
 }
+
+func (c *Call) adminWrite() bool {
+	return strings.HasPrefix(c.R.URL.Path, "/api/admin/") && c.R.Method != http.MethodGet && c.R.Method != http.MethodHead
+}
+
+// 管理事务与提交回调共同排序，先推送上一笔撤销，再处理下一笔设备停用。
+// 回调在数据库锁之外运行，所有锁都在写出 HTTP 响应之前释放。
+func (s *Server) dispatch(c *Call, scope string, handle func(*Call) (any, error)) (any, error) {
+	if c.adminWrite() {
+		s.adminWrites.Lock()
+		defer s.adminWrites.Unlock()
+	} else if c.R.URL.Path == "/api/auth/login" {
+		// 让批量登录在事务锁之外排队，避免多次口令哈希排在同一笔撤销之前。
+		s.passwordLogins.Lock()
+		defer s.passwordLogins.Unlock()
+	}
+	data, err := s.invoke(c, scope, handle)
+	if err == nil {
+		for _, f := range c.after {
+			f()
+		}
+	}
+	return data, err
+}
+
 func (s *Server) invoke(c *Call, scope string, handle func(*Call) (any, error)) (any, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -215,7 +250,7 @@ func (s *Server) invoke(c *Call, scope string, handle func(*Call) (any, error)) 
 		if err != nil {
 			return err
 		}
-		if strings.HasPrefix(c.R.URL.Path, "/api/admin/") && c.R.Method != "GET" && c.R.Method != "HEAD" {
+		if c.adminWrite() {
 			if c.auditErr != nil {
 				return c.auditErr
 			}
@@ -231,12 +266,18 @@ func (s *Server) invoke(c *Call, scope string, handle func(*Call) (any, error)) 
 			if err != nil {
 				return err
 			}
-			c.After(notify)
+			// 禁用设备时先将撤销排入写队列，再关闭信令连接。
+			if notify != nil {
+				c.after = append([]func(){notify}, c.after...)
+			}
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
+	}
+	if c.advanceRelay {
+		s.nextRelay = (s.nextRelay + 1) % len(s.relayAddrs)
 	}
 	return data, rejected
 }

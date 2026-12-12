@@ -86,6 +86,8 @@ func run(args []string, in *os.File) error {
 		}
 		return control.InitAdminWithTOTP(s.DB, user, password, c.RequireTOTP)
 	}
+	stopSweeper := s.StartSessionSweeper()
+	defer stopSweeper()
 	srv := http.Server{
 		Addr:              c.Listen,
 		Handler:           s.Handler(),

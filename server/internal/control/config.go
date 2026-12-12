@@ -180,7 +180,7 @@ func LoadConfig(path string) (Config, error) {
 		return Config{}, errors.New("invalid listen address or absolute data_dir required")
 	}
 	if len(c.Roles) != 1 || c.Roles[0] != "control" {
-		return Config{}, errors.New("only control is implemented in 1b")
+		return Config{}, errors.New("only the control role is supported")
 	}
 	if c.TrustedProxy != "" && !net.ParseIP(c.TrustedProxy).IsLoopback() {
 		return Config{}, errors.New("trusted_proxy requires a single loopback IP")

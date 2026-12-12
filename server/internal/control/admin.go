@@ -267,5 +267,11 @@ func overview(c *Call) (any, error) {
 			pending++
 		}
 	}
-	return map[string]int{"onlineDevices": online, "activeSessions": c.S.ActiveSessions(), "pendingDevices": pending}, nil
+	var active int64
+	if c.S.ActiveSessions != nil {
+		active = int64(c.S.ActiveSessions())
+	} else if err := c.DB.Model(&Session{}).Where("state = ?", "established").Count(&active).Error; err != nil {
+		return nil, err
+	}
+	return map[string]int64{"onlineDevices": int64(online), "activeSessions": active, "pendingDevices": int64(pending)}, nil
 }
