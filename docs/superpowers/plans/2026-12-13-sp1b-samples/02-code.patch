@@ -1,0 +1,221 @@
+diff --git a/server/internal/control/store.go b/server/internal/control/store.go
+new file mode 100644
+--- /dev/null
++++ b/server/internal/control/store.go
+@@ -0,0 +1,76 @@
++package control
++
++import (
++	"errors"
++	"gorm.io/driver/mysql"
++	"gorm.io/driver/postgres"
++	"gorm.io/driver/sqlite"
++	"gorm.io/gorm"
++	"gorm.io/gorm/logger"
++	_ "modernc.org/sqlite"
++	"net/url"
++	"path/filepath"
++	"strconv"
++)
++
++func sqliteURI(path string) string {
++	if len(path) > 2 && path[1] == ':' && path[2] == '/' {
++		path = "/" + path
++	}
++	u := url.URL{Scheme: "file", Path: path}
++	u.RawQuery = url.Values{"_pragma": {"busy_timeout(5000)", "journal_mode(WAL)"}}.Encode()
++	return u.String()
++}
++
++func OpenDatabase(driver, dsn string, initialTOTP bool) (*gorm.DB, error) {
++	var d gorm.Dialector
++	if dsn == "" {
++		return nil, errors.New("empty database connection")
++	}
++	switch driver {
++	case "sqlite":
++		path, err := filepath.Abs(dsn)
++		if err != nil {
++			return nil, err
++		}
++		d = sqlite.New(sqlite.Config{DriverName: "sqlite", DSN: sqliteURI(filepath.ToSlash(path))})
++	case "mysql":
++		d = mysql.Open(dsn)
++	case "postgres":
++		d = postgres.Open(dsn)
++	default:
++		return nil, errors.New("unsupported database")
++	}
++	db, err := gorm.Open(d, &gorm.Config{Logger: logger.Default.LogMode(logger.Silent), TranslateError: true})
++	if err != nil {
++		return nil, errors.New("cannot open database")
++	}
++	sqlDB, err := db.DB()
++	if err != nil {
++		return nil, err
++	}
++	if driver == "sqlite" {
++		sqlDB.SetMaxOpenConns(1)
++	}
++	if err = migrate(db, initialTOTP); err != nil {
++		sqlDB.Close()
++		return nil, err
++	}
++	return db, nil
++}
++
++func migrate(db *gorm.DB, initial bool) error {
++	if err := db.AutoMigrate(&User{}, &RefreshToken{}, &Challenge{}, &UserGroup{}, &UserGroupMember{},
++		&Device{}, &DeviceGroup{}, &DeviceGroupMember{}, &EnrollmentToken{}, &Policy{}, &AdminAuditLog{}, &Setting{}); err != nil {
++		return err
++	}
++	row := Setting{Key: "require_totp", Value: strconv.FormatBool(initial)}
++	return db.Where(&Setting{Key: row.Key}).FirstOrCreate(&row).Error
++}
++func requireTOTP(db *gorm.DB) (bool, error) {
++	var row Setting
++	if err := db.First(&row, &Setting{Key: "require_totp"}).Error; err != nil {
++		return false, err
++	}
++	return strconv.ParseBool(row.Value)
++}
+diff --git a/server/internal/control/models.go b/server/internal/control/models.go
+new file mode 100644
+--- /dev/null
++++ b/server/internal/control/models.go
+@@ -0,0 +1,94 @@
++package control
++
++// 不把口令、密钥、令牌摘要或凭据代次暴露给 JSON 层。
++type User struct {
++	ID            string `gorm:"size:32;primaryKey" json:"id"`
++	Username      string `gorm:"size:64;uniqueIndex;not null" json:"username"`
++	Role          string `gorm:"size:16" json:"role"`
++	Disabled      bool   `json:"disabled"`
++	PasswordHash  string `json:"-"`
++	TOTPSecret    string `gorm:"column:totp_secret" json:"-"`
++	LastTOTPStep  int64  `gorm:"column:last_totp_step" json:"-"`
++	LockedUntilMS int64  `gorm:"column:locked_until_ms" json:"-"`
++	Failures      int    `json:"-"`
++	Version       int64  `json:"-"`
++}
++type RefreshToken struct {
++	ID          string `gorm:"size:32;primaryKey" json:"-"`
++	UserID      string `gorm:"size:32;index" json:"-"`
++	TokenHash   string `gorm:"size:64;uniqueIndex" json:"-"`
++	Client      string `json:"-"`
++	ExpiresAtMS int64  `gorm:"column:expires_at_ms;index" json:"-"`
++	Version     int64  `json:"-"`
++	Revoked     bool   `json:"-"`
++}
++type Challenge struct {
++	ID          string `gorm:"size:32;primaryKey" json:"-"`
++	UserID      string `gorm:"size:32;index" json:"-"`
++	TokenHash   string `gorm:"size:64;uniqueIndex" json:"-"`
++	Client      string `json:"-"`
++	Purpose     string `json:"-"`
++	Secret      string `json:"-"`
++	ExpiresAtMS int64  `gorm:"column:expires_at_ms;index" json:"-"`
++	Version     int64  `json:"-"`
++}
++type Setting struct {
++	Key   string `gorm:"size:64;primaryKey"`
++	Value string
++}
++type UserGroup struct {
++	ID   string `gorm:"size:32;primaryKey" json:"id"`
++	Name string `gorm:"size:128;uniqueIndex" json:"name"`
++}
++type DeviceGroup UserGroup
++type UserGroupMember struct {
++	GroupID string `gorm:"size:32;primaryKey" json:"groupId"`
++	UserID  string `gorm:"size:32;primaryKey;index" json:"userId"`
++}
++type DeviceGroupMember struct {
++	GroupID  string `gorm:"size:32;primaryKey" json:"groupId"`
++	DeviceID string `gorm:"size:32;primaryKey;index" json:"deviceId"`
++}
++type Device struct {
++	ID            string `gorm:"size:32;primaryKey" json:"id"`
++	Name          string `json:"name"`
++	Hostname      string `json:"hostname"`
++	OS            string `json:"os"`
++	OSVersion     string `json:"osVersion"`
++	ClientVersion string `json:"clientVersion"`
++	PublicKey     string `gorm:"size:64;uniqueIndex" json:"publicKey"`
++	State         string `gorm:"size:16;index" json:"state"`
++	Method        string `json:"method"`
++	EnrolledAtMS  int64  `gorm:"column:enrolled_at_ms" json:"enrolledAtMs"`
++	LastOnlineMS  int64  `gorm:"column:last_online_ms" json:"lastOnlineMs"`
++}
++type EnrollmentToken struct {
++	ID          string `gorm:"size:32;primaryKey" json:"id"`
++	TokenHash   string `gorm:"size:64;uniqueIndex" json:"-"`
++	GroupID     string `gorm:"size:32;index" json:"groupId"`
++	CreatedBy   string `json:"createdBy"`
++	MaxUses     int    `json:"maxUses"`
++	Uses        int    `json:"uses"`
++	ExpiresAtMS int64  `gorm:"column:expires_at_ms" json:"expiresAtMs"`
++	Revoked     bool   `json:"revoked"`
++}
++type Policy struct {
++	ID          string `gorm:"size:32;primaryKey" json:"id"`
++	Name        string `json:"name"`
++	SubjectType string `gorm:"size:16" json:"subjectType"`
++	SubjectID   string `gorm:"size:32;index" json:"subjectId"`
++	TargetType  string `gorm:"size:16" json:"targetType"`
++	TargetID    string `gorm:"size:32;index" json:"targetId"`
++	Permission  string `json:"permission"`
++	CreatedBy   string `json:"createdBy"`
++}
++type AdminAuditLog struct {
++	ID      string `gorm:"size:32;primaryKey" json:"id"`
++	ActorID string `gorm:"size:32;index" json:"actorId"`
++	IP      string `json:"ip"`
++	Action  string `gorm:"size:80;index" json:"action"`
++	Object  string `json:"object"`
++	Before  string `gorm:"type:text" json:"before"`
++	After   string `gorm:"type:text" json:"after"`
++	AtMS    int64  `gorm:"column:at_ms;index" json:"atMs"`
++}
+diff --git a/server/scripts/test-db.sh b/server/scripts/test-db.sh
+new file mode 100644
+--- /dev/null
++++ b/server/scripts/test-db.sh
+@@ -0,0 +1,36 @@
++#!/bin/sh
++# 在 server/ 下执行，测试进程只能连接本次创建的本地临时数据库。
++set -eu
++export CGO_ENABLED=0
++export DESK_TEST_DRIVER="${1:-sqlite}"
++case "$DESK_TEST_DRIVER" in
++  sqlite) exec go test -count=1 ./... ;;
++  postgres|mysql) ;;
++  *) echo 'usage: sh scripts/test-db.sh [sqlite|postgres|mysql]' >&2; exit 2 ;;
++esac
++export DESK_TEST_PASSWORD="$(openssl rand -hex 16)"
++export DESK_TEST_DATABASE="desk_test_$(openssl rand -hex 8)"
++test "${#DESK_TEST_PASSWORD}" -eq 32 && test "${#DESK_TEST_DATABASE}" -eq 26 || exit 1
++cid=
++cleanup() { if [ -n "$cid" ]; then docker rm -fv "$cid" >/dev/null; fi; }
++trap cleanup EXIT
++trap 'exit 1' HUP INT TERM
++if [ "$DESK_TEST_DRIVER" = postgres ]; then
++  port=5432
++  cid=$(docker run -d --rm -p 127.0.0.1::5432 -e POSTGRES_USER=desk \
++    -e POSTGRES_PASSWORD="$DESK_TEST_PASSWORD" -e POSTGRES_DB="$DESK_TEST_DATABASE" postgres:16-alpine)
++  ready() { docker exec "$cid" pg_isready -h 127.0.0.1 -U desk -d "$DESK_TEST_DATABASE"; }
++else
++  port=3306
++  cid=$(docker run -d --rm -p 127.0.0.1::3306 -e MYSQL_USER=desk -e MYSQL_RANDOM_ROOT_PASSWORD=yes \
++    -e MYSQL_PASSWORD="$DESK_TEST_PASSWORD" -e MYSQL_DATABASE="$DESK_TEST_DATABASE" mysql:8.0)
++  ready() { docker exec -e MYSQL_PWD="$DESK_TEST_PASSWORD" "$cid" mysql -h127.0.0.1 -udesk "$DESK_TEST_DATABASE" -e 'SELECT 1'; }
++fi
++export DESK_TEST_PORT="$(docker port "$cid" "$port/tcp" | sed 's/^127\.0\.0\.1://')"
++remaining=90
++until ready >/dev/null 2>&1; do
++  remaining=$((remaining-1))
++  if [ "$remaining" -le 0 ]; then echo "database readiness timeout" >&2; exit 1; fi
++  sleep 1
++done
++go test -count=1 ./...

@@ -1,0 +1,634 @@
+diff --git a/server/internal/control/server.go b/server/internal/control/server.go
+new file mode 100644
+--- /dev/null
++++ b/server/internal/control/server.go
+@@ -0,0 +1,285 @@
++package control
++
++import (
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"io"
++	"net"
++	"net/http"
++	"regexp"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++
++	deskv1 "desk/server/internal/pb/desk/v1"
++	"desk/server/internal/ticket"
++	"gorm.io/gorm"
++)
++
++type Server struct {
++	DB             *gorm.DB
++	TrustedProxy   string
++	Signer         *ticket.Signer
++	Master, JWT    [32]byte
++	Origin         string
++	Now            func() time.Time
++	Online         func(string) bool
++	AgentStatus    func(string) *deskv1.AgentStatus
++	ActiveSessions func() int
++	// 1c 在同一事务中重新判定，返回仅在提交成功后发送通知的回调。
++	Recheck func(*gorm.DB, int64) (func(), error)
++	mu      sync.Mutex
++}
++
++func NewServer(db *gorm.DB, signer *ticket.Signer, master, jwt [32]byte, origin string) *Server {
++	return &Server{DB: db, Signer: signer, Master: master, JWT: jwt, Origin: origin, Now: time.Now,
++		Online: func(string) bool { return false }, AgentStatus: func(string) *deskv1.AgentStatus { return nil },
++		ActiveSessions: func() int { return 0 }, Recheck: func(*gorm.DB, int64) (func(), error) { return nil, nil }}
++}
++
++type Call struct {
++	S        *Server
++	DB       *gorm.DB
++	User     User
++	Client   string
++	Now      int64
++	R        *http.Request
++	W        http.ResponseWriter
++	after    []func()
++	audit    *AdminAuditLog
++	auditErr error
++	changed  bool
++}
++
++func (c *Call) After(f func()) {
++	if f != nil {
++		c.after = append(c.after, f)
++	}
++}
++func (c *Call) Changed() { c.changed = true }
++func (c *Call) Audit(action, object string, before, after any) {
++	if c.audit != nil || action == "" || object == "" {
++		c.auditErr = errors.New("invalid audit record")
++		return
++	}
++	b, err := json.Marshal(before)
++	if err != nil {
++		c.auditErr = err
++		return
++	}
++	a, err := json.Marshal(after)
++	if err != nil {
++		c.auditErr = err
++		return
++	}
++	host, _, err := net.SplitHostPort(c.R.RemoteAddr)
++	if err != nil {
++		host = c.R.RemoteAddr
++	}
++	if c.S.TrustedProxy != "" && net.ParseIP(host).Equal(net.ParseIP(c.S.TrustedProxy)) {
++		if ips := c.R.Header.Values("X-Real-IP"); len(ips) == 1 && net.ParseIP(ips[0]) != nil {
++			host = net.ParseIP(ips[0]).String()
++		}
++	}
++	c.audit = &AdminAuditLog{ID: randomID(), ActorID: c.User.ID, IP: host, Action: action, Object: object, Before: string(b), After: string(a), AtMS: c.Now}
++}
++func randomID() string { var x [16]byte; rand.Read(x[:]); return hex.EncodeToString(x[:]) }
++func randomToken() string {
++	var x [32]byte
++	rand.Read(x[:])
++	return base64.RawURLEncoding.EncodeToString(x[:])
++}
++func digest(token string) string { h := sha256.Sum256([]byte(token)); return hex.EncodeToString(h[:]) }
++
++var usernameRE = regexp.MustCompile("^[a-z0-9_.-]{3,64}$")
++
++func normalizeUsername(raw string) (string, error) {
++	name := strings.ToLower(strings.TrimSpace(raw))
++	if !usernameRE.MatchString(name) {
++		return "", fail(400, "invalid username")
++	}
++	return name, nil
++}
++
++type apiError struct {
++	status int
++	msg    string
++}
++
++func (e *apiError) Error() string       { return e.msg }
++func fail(status int, msg string) error { return &apiError{status, msg} }
++
++type recordedFailure struct{ error }
++
++func commitError(err error) error { return recordedFailure{err} }
++func found(err error) error {
++	if errors.Is(err, gorm.ErrRecordNotFound) {
++		return fail(404, "not found")
++	}
++	return err
++}
++func decode(c *Call, dst any) error {
++	d := json.NewDecoder(c.R.Body)
++	d.DisallowUnknownFields()
++	if d.Decode(dst) != nil || d.Decode(&struct{}{}) != io.EOF {
++		return fail(400, "invalid JSON")
++	}
++	return nil
++}
++func respond(w http.ResponseWriter, data any, err error) {
++	status, code, msg := 200, 0, ""
++	if err != nil {
++		status, msg, data = 500, "internal error", nil
++		var a *apiError
++		if errors.As(err, &a) {
++			status, msg = a.status, a.msg
++		} else if errors.Is(err, gorm.ErrDuplicatedKey) {
++			status, msg = 409, "already exists"
++		}
++		code = status
++	}
++	w.Header().Set("Content-Type", "application/json")
++	w.Header().Set("Cache-Control", "no-store")
++	w.WriteHeader(status)
++	_ = json.NewEncoder(w).Encode(map[string]any{"code": code, "data": data, "message": msg})
++}
++func permissions(scope string, u User, client string) bool {
++	if scope == "login" {
++		return true
++	}
++	if client != "web" {
++		return false
++	}
++	switch scope {
++	case "staff":
++		return u.Role == "super_admin" || u.Role == "admin" || u.Role == "auditor"
++	case "manage":
++		return u.Role == "super_admin" || u.Role == "admin"
++	case "super":
++		return u.Role == "super_admin"
++	}
++	return false
++}
++func (s *Server) route(m *http.ServeMux, pattern, scope string, handle func(*Call) (any, error)) {
++	m.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
++		// 在事务与互斥锁之外读完有上限的请求体。
++		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
++		if err != nil {
++			respond(w, nil, fail(413, "request too large"))
++			return
++		}
++		r.Body = io.NopCloser(strings.NewReader(string(raw)))
++		c := &Call{R: r, W: w, S: s}
++		data, err := s.invoke(c, scope, handle)
++		if err == nil {
++			for _, f := range c.after {
++				f()
++			}
++		}
++		respond(w, data, err)
++	})
++}
++func (s *Server) invoke(c *Call, scope string, handle func(*Call) (any, error)) (any, error) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	c.Now = s.Now().UnixMilli()
++	var data any
++	var rejected error
++	err := s.DB.WithContext(c.R.Context()).Transaction(func(tx *gorm.DB) error {
++		c.DB = tx
++		if scope != "public" {
++			bearer, ok := strings.CutPrefix(c.R.Header.Get("Authorization"), "Bearer ")
++			if !ok || bearer == "" {
++				return fail(401, "missing bearer")
++			}
++			var err error
++			c.User, c.Client, err = s.authenticate(tx, bearer, c.Now)
++			if err != nil {
++				return err
++			}
++			if !permissions(scope, c.User, c.Client) {
++				return fail(403, "forbidden")
++			}
++		}
++		var err error
++		data, err = handle(c)
++		if f, ok := err.(recordedFailure); ok && scope == "public" {
++			rejected = f.error
++			return nil
++		}
++		if err != nil {
++			return err
++		}
++		if strings.HasPrefix(c.R.URL.Path, "/api/admin/") && c.R.Method != "GET" && c.R.Method != "HEAD" {
++			if c.auditErr != nil {
++				return c.auditErr
++			}
++			if c.audit == nil {
++				return errors.New("missing audit")
++			}
++			if err := tx.Create(c.audit).Error; err != nil {
++				return err
++			}
++		}
++		if c.changed {
++			notify, err := s.Recheck(tx, c.Now)
++			if err != nil {
++				return err
++			}
++			c.After(notify)
++		}
++		return nil
++	})
++	if err != nil {
++		return nil, err
++	}
++	return data, rejected
++}
++func paging(c *Call) (int, int, error) {
++	read := func(key string, fallback int) int {
++		if !c.R.URL.Query().Has(key) {
++			return fallback
++		}
++		n, err := strconv.Atoi(c.R.URL.Query().Get(key))
++		if err != nil {
++			return 0
++		}
++		return n
++	}
++	p, n := read("page", 1), read("pageSize", 20)
++	if p < 1 || p > 1000000 || n < 1 || n > 100 {
++		return 0, 0, fail(400, "invalid page")
++	}
++	return (p - 1) * n, n, nil
++}
++func list[T any](c *Call, q *gorm.DB) (any, error) {
++	start, n, err := paging(c)
++	if err != nil {
++		return nil, err
++	}
++	var total int64
++	if err = q.Count(&total).Error; err != nil {
++		return nil, err
++	}
++	rows := []T{}
++	if err = q.Order("id").Offset(start).Limit(n).Find(&rows).Error; err != nil {
++		return nil, err
++	}
++	return map[string]any{"items": rows, "total": total}, nil
++}
++func paginate[T any](c *Call, rows []T) (any, error) {
++	start, n, err := paging(c)
++	if err != nil {
++		return nil, err
++	}
++	if rows == nil {
++		rows = []T{}
++	}
++	start = min(start, len(rows))
++	return map[string]any{"items": rows[start:min(start+n, len(rows))], "total": len(rows)}, nil
++}
+diff --git a/server/internal/control/auth.go b/server/internal/control/auth.go
+new file mode 100644
+--- /dev/null
++++ b/server/internal/control/auth.go
+@@ -0,0 +1,324 @@
++package control
++
++import (
++	"errors"
++	"net/http"
++	"time"
++
++	"github.com/golang-jwt/jwt/v5"
++	"github.com/pquerna/otp/totp"
++	"gorm.io/gorm"
++)
++
++const (
++	challengeTTL  = 5 * time.Minute
++	accessTTL     = 15 * time.Minute
++	refreshTTL    = 30 * 24 * time.Hour
++	refreshCookie = "desk_refresh"
++)
++
++func (s *Server) authRoutes(r *http.ServeMux) {
++	s.route(r, "POST /api/auth/login", "public", loginWith(localAccount))
++	s.route(r, "POST /api/auth/totp/setup", "public", challengeStep("setup"))
++	s.route(r, "POST /api/auth/totp/activate", "public", challengeStep("activate"))
++	s.route(r, "POST /api/auth/login/totp", "public", challengeStep("totp"))
++	s.route(r, "POST /api/auth/refresh", "public", exchange(false))
++	s.route(r, "POST /api/auth/logout", "public", exchange(true))
++	s.route(r, "GET /api/user/info", "login", func(c *Call) (any, error) { return c.User, nil })
++	s.route(r, "GET /api/auth/codes", "login", func(c *Call) (any, error) {
++		codes := []string{}
++		if permissions("staff", c.User, c.Client) {
++			codes = append(codes, "admin:read")
++			if permissions("manage", c.User, c.Client) {
++				codes = append(codes, "admin:manage")
++			}
++			if permissions("super", c.User, c.Client) {
++				codes = append(codes, "admin:settings", "admin:staff")
++			}
++		}
++		return codes, nil
++	})
++}
++
++func authDenied() error { return fail(401, "登录凭据无效或已过期") }
++func authLookup(err error) error {
++	if errors.Is(err, gorm.ErrRecordNotFound) {
++		return authDenied()
++	}
++	return err
++}
++
++func checkClient(c *Call, client string) error {
++	switch client {
++	case "desktop":
++		return nil
++	case "web":
++		origins := c.R.Header.Values("Origin")
++		if len(origins) != 1 || c.S.Origin == "" || origins[0] != c.S.Origin {
++			return fail(403, "来源不匹配")
++		}
++		return nil
++	default:
++		return fail(400, "客户端类型无效")
++	}
++}
++
++func failedLogin(c *Call, u User) error {
++	u.Failures++
++	if u.Failures >= 5 {
++		u.LockedUntilMS = c.Now + (15 * time.Minute).Milliseconds()
++	}
++	if err := c.DB.Save(&u).Error; err != nil {
++		return err
++	}
++	return commitError(authDenied())
++}
++
++// 账号校验入口。只有完整登录成功才清除失败计数。
++type credentialVerifier func(c *Call, username, password string) (User, error)
++
++func localAccount(c *Call, username, password string) (User, error) {
++	name, err := normalizeUsername(username)
++	if err != nil {
++		return User{}, authDenied()
++	}
++	var u User
++	if err = c.DB.First(&u, "username = ?", name).Error; err != nil {
++		if errors.Is(err, gorm.ErrRecordNotFound) {
++			derive(password, make([]byte, 16))
++		}
++		return User{}, authLookup(err)
++	}
++	if u.Disabled || u.LockedUntilMS > c.Now {
++		return User{}, authDenied()
++	}
++	if u.LockedUntilMS != 0 {
++		u.LockedUntilMS, u.Failures = 0, 0
++	}
++	if !verifyPassword(u.PasswordHash, password) {
++		return User{}, failedLogin(c, u)
++	}
++	return u, nil
++}
++
++func loginWith(verify credentialVerifier) func(*Call) (any, error) {
++	return func(c *Call) (any, error) {
++		var in struct{ Username, Password, Client string }
++		if err := decode(c, &in); err != nil {
++			return nil, err
++		}
++		if err := checkClient(c, in.Client); err != nil {
++			return nil, err
++		}
++		u, err := verify(c, in.Username, in.Password)
++		if err != nil {
++			return nil, err
++		}
++		if in.Client == "web" && !permissions("staff", u, in.Client) {
++			return nil, fail(403, "没有后台访问权限")
++		}
++		required, err := requireTOTP(c.DB)
++		if err != nil {
++			return nil, err
++		}
++		if u.TOTPSecret == "" && !required {
++			return loginSuccess(c, u, in.Client)
++		}
++		if err := c.DB.Where("expires_at_ms <= ?", c.Now).Delete(&Challenge{}).Error; err != nil {
++			return nil, err
++		}
++		token := randomToken()
++		ch := Challenge{ID: randomID(), UserID: u.ID, Version: u.Version, TokenHash: digest(token), Client: in.Client, Purpose: "totp", ExpiresAtMS: c.Now + challengeTTL.Milliseconds()}
++		if u.TOTPSecret == "" {
++			ch.Purpose = "setup"
++		}
++		if err := c.DB.Create(&ch).Error; err != nil {
++			return nil, err
++		}
++		return map[string]string{"challengeToken": token, "step": ch.Purpose}, nil
++	}
++}
++
++func currentUser(db *gorm.DB, id string, version int64, client string) (User, error) {
++	var u User
++	if err := db.First(&u, "id = ? AND version = ? AND disabled = ?", id, version, false).Error; err != nil {
++		return User{}, authLookup(err)
++	}
++	if client != "desktop" && !permissions("staff", u, client) {
++		return User{}, authDenied()
++	}
++	return u, nil
++}
++
++func challengeStep(purpose string) func(*Call) (any, error) {
++	return func(c *Call) (any, error) {
++		var in struct{ ChallengeToken, Code string }
++		if err := decode(c, &in); err != nil {
++			return nil, err
++		}
++		var ch Challenge
++		if err := c.DB.First(&ch, "token_hash = ? AND purpose = ? AND expires_at_ms > ?", digest(in.ChallengeToken), purpose, c.Now).Error; err != nil {
++			return nil, authLookup(err)
++		}
++		if err := checkClient(c, ch.Client); err != nil {
++			return nil, err
++		}
++		u, err := currentUser(c.DB, ch.UserID, ch.Version, ch.Client)
++		if err != nil {
++			return nil, err
++		}
++		if u.LockedUntilMS > c.Now || (purpose == "totp") != (u.TOTPSecret != "") {
++			return nil, authDenied()
++		}
++		if u.LockedUntilMS != 0 {
++			u.LockedUntilMS, u.Failures = 0, 0
++		}
++		if purpose == "setup" {
++			key, err := totp.Generate(totp.GenerateOpts{Issuer: "Desk", AccountName: u.Username})
++			if err != nil {
++				return nil, err
++			}
++			ch.Secret, err = sealTOTP(c.S.Master, u.ID, key.Secret())
++			if err != nil {
++				return nil, err
++			}
++			token := randomToken()
++			ch.Purpose, ch.TokenHash = "activate", digest(token)
++			if err := c.DB.Save(&ch).Error; err != nil {
++				return nil, err
++			}
++			return map[string]string{"secret": key.Secret(), "uri": key.URL(), "challengeToken": token}, nil
++		}
++		if err := c.DB.Delete(&ch).Error; err != nil {
++			return nil, err
++		}
++		encrypted := u.TOTPSecret
++		if purpose == "activate" {
++			encrypted = ch.Secret
++		}
++		secret, err := openTOTP(c.S.Master, u.ID, encrypted)
++		if err != nil {
++			return nil, err
++		}
++		step, ok := totpStep(secret, in.Code, c.Now, u.LastTOTPStep)
++		if !ok {
++			return nil, failedLogin(c, u)
++		}
++		if purpose == "activate" {
++			u.TOTPSecret = encrypted
++			u.Version++ // 让并行绑定挑战、旧密码登录令牌同时失效。
++		}
++		u.LastTOTPStep = step
++		return loginSuccess(c, u, ch.Client)
++	}
++}
++
++func loginSuccess(c *Call, u User, client string) (any, error) {
++	u.Failures, u.LockedUntilMS = 0, 0
++	if err := c.DB.Save(&u).Error; err != nil {
++		return nil, err
++	}
++	return issue(c, u, client)
++}
++
++// JWT 的 jti 指向同一登录产生的刷新记录。轮换、退出后旧访问令牌也随之失效。
++func issue(c *Call, u User, client string) (any, error) {
++	token := randomToken()
++	row := RefreshToken{ID: randomID(), UserID: u.ID, TokenHash: digest(token), Version: u.Version, Client: client, ExpiresAtMS: c.Now + refreshTTL.Milliseconds()}
++	if err := c.DB.Where("expires_at_ms <= ?", c.Now).Delete(&RefreshToken{}).Error; err != nil {
++		return nil, err
++	}
++	if err := c.DB.Create(&row).Error; err != nil {
++		return nil, err
++	}
++	now := time.UnixMilli(c.Now)
++	claims := jwt.RegisteredClaims{ID: row.ID, Subject: u.ID, Issuer: "desk", Audience: jwt.ClaimStrings{"desk-api"}, IssuedAt: jwt.NewNumericDate(now), ExpiresAt: jwt.NewNumericDate(now.Add(accessTTL))}
++	access, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(c.S.JWT[:])
++	if err != nil {
++		return nil, err
++	}
++	result := map[string]string{"accessToken": access}
++	if client == "web" {
++		writeRefresh(c, token)
++	} else {
++		result["refreshToken"] = token
++	}
++	return result, nil
++}
++
++func writeRefresh(c *Call, token string) {
++	age := int(refreshTTL / time.Second)
++	if token == "" {
++		age = -1
++	}
++	c.After(func() {
++		http.SetCookie(c.W, &http.Cookie{Name: refreshCookie, Path: "/api/auth", MaxAge: age, Value: token, HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode})
++	})
++}
++
++func exchange(logout bool) func(*Call) (any, error) {
++	return func(c *Call) (any, error) {
++		var in struct{ Client, RefreshToken string }
++		if err := decode(c, &in); err != nil {
++			return nil, err
++		}
++		if err := checkClient(c, in.Client); err != nil {
++			return nil, err
++		}
++		cookies := c.R.CookiesNamed(refreshCookie)
++		token := in.RefreshToken
++		if in.Client == "web" {
++			if token != "" || len(cookies) != 1 {
++				return nil, authDenied()
++			}
++			token = cookies[0].Value
++		} else if token == "" || len(cookies) != 0 {
++			return nil, authDenied()
++		}
++		var row RefreshToken
++		if err := c.DB.First(&row, "token_hash = ? AND client = ? AND revoked = ? AND expires_at_ms > ?", digest(token), in.Client, false, c.Now).Error; err != nil {
++			return nil, authLookup(err)
++		}
++		u, err := currentUser(c.DB, row.UserID, row.Version, in.Client)
++		if err != nil {
++			return nil, err
++		}
++		changed := c.DB.Model(&row).Where("revoked = ?", false).Update("revoked", true)
++		if changed.Error != nil {
++			return nil, changed.Error
++		}
++		if changed.RowsAffected != 1 {
++			return nil, authDenied()
++		}
++		if logout {
++			if row.Client == "web" {
++				writeRefresh(c, "")
++			}
++			return nil, nil
++		}
++		required, err := requireTOTP(c.DB)
++		if err != nil {
++			return nil, err
++		}
++		if required && u.TOTPSecret == "" {
++			return nil, authDenied()
++		}
++		return issue(c, u, row.Client)
++	}
++}
++
++func (s *Server) authenticate(db *gorm.DB, bearer string, now int64) (User, string, error) {
++	var claims jwt.RegisteredClaims
++	token, err := jwt.ParseWithClaims(bearer, &claims, func(*jwt.Token) (any, error) { return s.JWT[:], nil },
++		jwt.WithValidMethods([]string{"HS256"}), jwt.WithExpirationRequired(), jwt.WithIssuer("desk"), jwt.WithAudience("desk-api"),
++		jwt.WithIssuedAt(), jwt.WithTimeFunc(func() time.Time { return time.UnixMilli(now) }))
++	if err != nil || !token.Valid || claims.ID == "" || claims.Subject == "" {
++		return User{}, "", authDenied()
++	}
++	var row RefreshToken
++	if err := db.First(&row, "id = ? AND user_id = ? AND revoked = ? AND expires_at_ms > ?", claims.ID, claims.Subject, false, now).Error; err != nil {
++		return User{}, "", authLookup(err)
++	}
++	u, err := currentUser(db, row.UserID, row.Version, row.Client)
++	return u, row.Client, err
++}
+diff --git a/server/internal/control/routes.go b/server/internal/control/routes.go
+new file mode 100644
+--- /dev/null
++++ b/server/internal/control/routes.go
+@@ -0,0 +1,10 @@
++package control
++
++import "net/http"
++
++func (s *Server) Handler() http.Handler {
++	r := http.NewServeMux()
++	s.authRoutes(r)
++	r.HandleFunc("/", func(w http.ResponseWriter, req *http.Request) { respond(w, nil, fail(404, "not found")) })
++	return r
++}

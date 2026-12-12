@@ -1,0 +1,170 @@
+diff --git a/server/internal/control/bootstrap.go b/server/internal/control/bootstrap.go
+new file mode 100644
+--- /dev/null
++++ b/server/internal/control/bootstrap.go
+@@ -0,0 +1,165 @@
++package control
++
++import (
++	"crypto/rand"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"io"
++	"os"
++	"path/filepath"
++	"runtime"
++
++	"desk/server/internal/ticket"
++	"gorm.io/gorm"
++)
++
++func InitAdmin(db *gorm.DB, username, password string) error {
++	name, err := normalizeUsername(username)
++	if err != nil {
++		return err
++	}
++	hash, err := hashPassword(password)
++	if err != nil {
++		return err
++	}
++	return db.Transaction(func(tx *gorm.DB) error {
++		var count int64
++		if err := tx.Model(&User{}).Count(&count).Error; err != nil {
++			return err
++		}
++		if count != 0 {
++			return errors.New("administrator already initialized")
++		}
++		if err := tx.Create(&Setting{Key: "admin_initialized", Value: "true"}).Error; err != nil {
++			return err
++		}
++		return tx.Create(&User{ID: randomID(), Username: name, Role: "super_admin", PasswordHash: hash, Version: 1}).Error
++	})
++}
++
++// 首次初始化时只发布完整的随机密钥。重启时丢失或损坏必须显式恢复。
++func secretFile(path string, create bool) ([32]byte, error) {
++	var key [32]byte
++	info, err := os.Lstat(path)
++	if os.IsNotExist(err) && create {
++		if err = publishSecret(path); err != nil && !errors.Is(err, os.ErrExist) {
++			return key, err
++		}
++		info, err = os.Lstat(path)
++	}
++	if err != nil {
++		return key, err
++	}
++	if !info.Mode().IsRegular() {
++		return key, errors.New("expected a regular key file")
++	}
++	f, err := os.Open(path)
++	if err != nil {
++		return key, err
++	}
++	defer f.Close()
++	info, err = f.Stat()
++	if err != nil {
++		return key, err
++	}
++	if !info.Mode().IsRegular() || runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
++		return key, errors.New("bad key file permissions")
++	}
++	data, err := io.ReadAll(io.LimitReader(f, 65))
++	if err != nil || len(data) != 64 {
++		return key, errors.New("bad key file size")
++	}
++	if _, err = hex.Decode(key[:], data); err != nil {
++		return [32]byte{}, errors.New("bad key file encoding")
++	}
++	return key, nil
++}
++
++func publishSecret(path string) error {
++	dir := filepath.Dir(path)
++	f, err := os.CreateTemp(dir, ".secret-*")
++	if err != nil {
++		return err
++	}
++	defer os.Remove(f.Name())
++	defer f.Close()
++	var key [32]byte
++	rand.Read(key[:])
++	if _, err = f.WriteString(hex.EncodeToString(key[:])); err != nil {
++		return err
++	}
++	if err = f.Sync(); err != nil {
++		return err
++	}
++	if err = f.Close(); err != nil {
++		return err
++	}
++	if err = os.Link(f.Name(), path); err != nil {
++		return err
++	}
++	if runtime.GOOS != "windows" {
++		d, err := os.Open(dir)
++		if err != nil {
++			return err
++		}
++		defer d.Close()
++		return d.Sync()
++	}
++	return nil
++}
++
++func OpenServer(c Config, init bool) (*Server, error) {
++	if init {
++		if err := os.MkdirAll(c.DataDir, 0700); err != nil {
++			return nil, err
++		}
++	}
++	info, err := os.Lstat(c.DataDir)
++	if err != nil || !info.IsDir() || runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
++		return nil, errors.New("use a private data directory (0700)")
++	}
++	db, err := OpenDatabase(c.Database.Driver, c.Database.DSN, c.RequireTOTP)
++	if err != nil {
++		return nil, err
++	}
++	ready := false
++	defer func() {
++		if !ready {
++			pool, _ := db.DB()
++			_ = pool.Close()
++		}
++	}()
++	var n int64
++	if err = db.Model(&User{}).Count(&n).Error; err != nil {
++		return nil, err
++	}
++	if init != (n == 0) {
++		return nil, errors.New("run admin init exactly once before serve")
++	}
++	master, err := secretFile(filepath.Join(c.DataDir, "master.key"), init)
++	if err != nil {
++		return nil, err
++	}
++	jwt, err := secretFile(filepath.Join(c.DataDir, "jwt.key"), init)
++	if err != nil {
++		return nil, err
++	}
++	if master == jwt {
++		return nil, errors.New("master and JWT keys must differ")
++	}
++	path := filepath.Join(c.DataDir, "ticket.key")
++	if !init {
++		if _, err = os.Stat(path); err != nil {
++			return nil, fmt.Errorf("restore signing key: %w", err)
++		}
++	}
++	signer, err := ticket.LoadOrCreateSigner(path)
++	if err != nil {
++		return nil, err
++	}
++	ready = true
++	s := NewServer(db, signer, master, jwt, c.Origin)
++	s.TrustedProxy = c.TrustedProxy
++	return s, nil
++}

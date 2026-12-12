@@ -1,0 +1,65 @@
+diff --git a/server/internal/control/bootstrap_test.go b/server/internal/control/bootstrap_test.go
+new file mode 100644
+--- /dev/null
++++ b/server/internal/control/bootstrap_test.go
+@@ -0,0 +1,60 @@
++package control
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestInitAdmin(t *testing.T) {
++	db := testDB(t)
++	if err := InitAdmin(db, "Root", testPassword); err != nil {
++		t.Fatal(err)
++	}
++	if err := InitAdmin(db, "other", testPassword); err == nil {
++		t.Fatal("second init")
++	}
++	var users []User
++	if db.Find(&users).Error != nil || len(users) != 1 || users[0].Role != "super_admin" || users[0].Username != "root" || !verifyPassword(users[0].PasswordHash, testPassword) {
++		t.Fatal("wrong bootstrap account")
++	}
++}
++func TestKeyRecovery(t *testing.T) {
++	dir := filepath.Join(t.TempDir(), "data")
++	c := Config{DataDir: dir, RequireTOTP: true, Origin: "https://desk.test"}
++	c.Database.Driver = "sqlite"
++	c.Database.DSN = filepath.Join(dir, "desk.db")
++	s, err := OpenServer(c, true)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err = InitAdmin(s.DB, "root", testPassword); err != nil {
++		t.Fatal(err)
++	}
++	pool, _ := s.DB.DB()
++	pool.Close()
++	reopened, err := OpenServer(c, false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if s.Master != reopened.Master || s.JWT != reopened.JWT || s.Signer.KeyID() != reopened.Signer.KeyID() {
++		t.Fatal("replaced an existing key")
++	}
++	pool, _ = reopened.DB.DB()
++	pool.Close()
++	for _, name := range []string{"ticket.key", "jwt.key", "master.key"} {
++		p := filepath.Join(dir, name)
++		if err = os.Rename(p, p+".backup"); err != nil {
++			t.Fatal(err)
++		}
++		if _, err = OpenServer(c, false); err == nil {
++			t.Fatal("silently recreated", name)
++		}
++		if _, err = os.Stat(p); !os.IsNotExist(err) {
++			t.Fatal("key should be absent")
++		}
++		if err = os.Rename(p+".backup", p); err != nil {
++			t.Fatal(err)
++		}
++	}
++}

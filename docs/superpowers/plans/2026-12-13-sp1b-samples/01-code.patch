@@ -1,0 +1,108 @@
+diff --git a/server/internal/control/config.go b/server/internal/control/config.go
+new file mode 100644
+--- /dev/null
++++ b/server/internal/control/config.go
+@@ -0,0 +1,103 @@
++package control
++
++import (
++	"errors"
++	"io"
++	"net"
++	"net/url"
++	"os"
++	"path/filepath"
++	"strconv"
++
++	"go.yaml.in/yaml/v3"
++)
++
++type Config struct {
++	TrustedProxy string `yaml:"trusted_proxy"`
++	Listen       string `yaml:"listen"`
++	UDPListen    string `yaml:"udp_listen"`
++	Origin       string `yaml:"origin"`
++	DataDir      string `yaml:"data_dir"`
++	Database     struct {
++		Driver string `yaml:"driver"`
++		DSN    string `yaml:"dsn"`
++	} `yaml:"database"`
++	TLS struct {
++		Enabled bool   `yaml:"enabled"`
++		Cert    string `yaml:"cert"`
++		Key     string `yaml:"key"`
++	} `yaml:"tls"`
++	Roles  []string `yaml:"roles"`
++	Relays []struct {
++		Address string `yaml:"address"`
++		Secret  string `yaml:"secret"`
++	} `yaml:"relays"`
++	RequireTOTP bool `yaml:"require_totp"`
++}
++
++func validAddr(address string) bool {
++	_, port, err := net.SplitHostPort(address)
++	n, e := strconv.Atoi(port)
++	return err == nil && e == nil && n > 0 && n <= 65535
++}
++
++func LoadConfig(path string) (Config, error) {
++	c := Config{Listen: ":443", UDPListen: ":443", Roles: []string{"control"}, RequireTOTP: true}
++	c.TLS.Enabled = true
++	c.Database.Driver = "sqlite"
++	f, err := os.Open(path)
++	if err != nil {
++		return Config{}, err
++	}
++	defer f.Close()
++	d := yaml.NewDecoder(f)
++	d.KnownFields(true)
++	if d.Decode(&c) != nil || d.Decode(new(any)) != io.EOF {
++		return Config{}, errors.New("invalid YAML configuration")
++	}
++	u, err := url.Parse(c.Origin)
++	if err != nil || u.Scheme != "https" || u.Hostname() == "" || c.Origin != "https://"+u.Host {
++		return Config{}, errors.New("invalid https origin")
++	}
++	if !validAddr(c.Listen) || !validAddr(c.UDPListen) || !filepath.IsAbs(c.DataDir) {
++		return Config{}, errors.New("invalid listen address or absolute data_dir required")
++	}
++	if len(c.Roles) != 1 || c.Roles[0] != "control" {
++		return Config{}, errors.New("only control is implemented in 1b")
++	}
++	if c.TrustedProxy != "" && !net.ParseIP(c.TrustedProxy).IsLoopback() {
++		return Config{}, errors.New("trusted_proxy requires a single loopback IP")
++	}
++	if c.TLS.Enabled {
++		if c.TLS.Cert == "" || c.TLS.Key == "" {
++			return Config{}, errors.New("missing TLS files")
++		}
++	} else {
++		host, _, _ := net.SplitHostPort(c.Listen)
++		if !net.ParseIP(host).IsLoopback() {
++			return Config{}, errors.New("plain HTTP must bind a loopback address behind a local TLS proxy")
++		}
++	}
++	for _, relay := range c.Relays {
++		host, _, _ := net.SplitHostPort(relay.Address)
++		if host == "" || !validAddr(relay.Address) || relay.Secret == "" {
++			return Config{}, errors.New("invalid relay configuration")
++		}
++	}
++	switch c.Database.Driver {
++	case "sqlite":
++		if c.Database.DSN == "" {
++			c.Database.DSN = filepath.Join(c.DataDir, "desk.db")
++		}
++		if !filepath.IsAbs(c.Database.DSN) {
++			return Config{}, errors.New("SQLite requires an absolute path")
++		}
++	case "postgres", "mysql":
++		if c.Database.DSN == "" {
++			return Config{}, errors.New("missing database DSN")
++		}
++	default:
++		return Config{}, errors.New("invalid database driver")
++	}
++	return c, nil
++}
