@@ -1,6 +1,6 @@
 # Desk
 
-Desk 是面向企业内网的跨平台远程桌面项目。当前已完成 [1a 协议与票据](docs/superpowers/plans/2026-12-13-sp1a-protocol-and-ticket.md) 和 [1b 控制面](docs/superpowers/plans/2026-12-13-sp1b-control-plane.md)。服务端支持登录、账号与设备管理、设备入网、按组授权和操作审计。设备实时在线状态、会话签发与撤销、信令属于 1c，桌面客户端和管理界面后续交付。架构与信任边界见[设计文档](docs/superpowers/specs/2026-12-13-remote-desktop-design.md)。
+Desk 是面向企业内网的跨平台远程桌面项目。子项目 1 包括 [1a 协议与票据](docs/superpowers/plans/2026-12-13-sp1a-protocol-and-ticket.md)、[1b 账号与设备管理](docs/superpowers/plans/2026-12-13-sp1b-control-plane.md) 和 [1c 会话与信令](docs/superpowers/plans/2026-12-13-sp1c-session-signal.md)。目前可以在本机验证从设备入网到签发、验票、撤销和审计的完整控制面流程。Web 管理界面、QUIC 通道、中继和桌面客户端按[设计文档](docs/superpowers/specs/2026-12-13-remote-desktop-design.md)后续交付。
 
 ## 开发环境
 
@@ -14,7 +14,14 @@ Desk 是面向企业内网的跨平台远程桌面项目。当前已完成 [1a �
 | `make proto` | 自动准备插件并重新生成 Go 绑定 |
 | `make proto-lint` | 用 buf 检查协议定义 |
 | `make test-go`、`make test-rust` | 单独测试 Go 或 Rust |
+| `make test-control` | 使用临时证书和 SQLite 运行本地 HTTPS、WSS 及 Rust 验票联调 |
 | `make vectors` | 使用固定测试密钥重新生成跨语言向量 |
+
+## 在本机验收控制面
+
+在仓库根目录运行 `make test-control`。脚本构建 `desk-server`、测试客户端 `desk-smoke` 和 Rust 的 `desk-ticket-verify`。它使用临时目录、随机凭据和回环端口，校验本次生成的 TLS 证书。无需准备服务配置或登录账号。
+
+验收覆盖首次 TOTP 绑定、令牌入网、设备签名认证、授权前拒绝、授权后签票与 Rust 验票、事件确认、授权报告、强制断开和审计查询。成功时终端打印 `desk-smoke OK`。测试客户端模拟设备上报预留、建立和结束事件，未连接实际桌面。
 
 ## 启动控制面
 
@@ -60,6 +67,14 @@ server/bin/desk-server serve -config /etc/desk/desk.yaml
 (cd server && sh scripts/test-db.sh postgres)
 (cd server && sh scripts/test-db.sh mysql)
 ```
+
+## 会话与设备信令
+
+从 1b 升级时，先备份数据库和密钥，再用原配置执行 `serve`，服务自动创建 `sessions` 表。使用反向代理时，请允许 `/signal/device` 升级 WebSocket，并保留双向心跳。设备认证使用 [Protobuf 二进制消息](proto/desk/v1/signal.proto)。每 20 秒发起心跳，60 秒无回应视为离线。只有已批准且在线的设备能获得新会话。
+
+桌面端用访问令牌调用 `POST /api/client/sessions`，传入目标设备、权限和每次会话新生成的临时公钥。后台可查询 `GET /api/admin/sessions`，有管理权限的账号还可调用 `POST /api/admin/sessions/{id}/terminate`。字段、编码和筛选条件见 [1c 接口约定](docs/superpowers/plans/2026-12-13-sp1c-session-signal.md)。
+
+会话的授权撤销时间 `revokedAtMs` 和实际结束时间 `endedAtMs` 独立记录。后者缺失时，服务尚未得到终止时间。若 `endEstimated` 为真，时间为服务端估计值，设备补报后可修正。授权已撤销的会话不会通过重连恢复。
 
 ## 修改协议
 
