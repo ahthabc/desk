@@ -53,6 +53,7 @@ func normalizeOrigin(value string) (string, error) {
 	if host == "" {
 		return "", errors.New("invalid https origin")
 	}
+	bracketed := strings.HasPrefix(u.Host, "[")
 	port := u.Port()
 	portNumber := 0
 	// URL.Port is empty for an explicitly empty port, so inspect the authority
@@ -67,7 +68,15 @@ func normalizeOrigin(value string) (string, error) {
 		}
 	}
 	canonicalHost := strings.ToLower(host)
-	if ip, err := netip.ParseAddr(host); err == nil {
+	ip, ipErr := netip.ParseAddr(host)
+	if bracketed {
+		if ipErr != nil || !ip.Is6() || ip.Zone() != "" {
+			return "", errors.New("invalid https origin")
+		}
+	} else if strings.Contains(host, ":") || ipErr == nil && ip.Is6() {
+		return "", errors.New("invalid https origin")
+	}
+	if ipErr == nil {
 		if ip.Zone() != "" {
 			return "", errors.New("invalid https origin")
 		}
@@ -77,7 +86,12 @@ func normalizeOrigin(value string) (string, error) {
 			canonicalHost = "::ffff:" + strconv.FormatUint(uint64(b[12])<<8|uint64(b[13]), 16) + ":" + strconv.FormatUint(uint64(b[14])<<8|uint64(b[15]), 16)
 		}
 	} else {
-		if strings.Contains(host, ":") || !validDNSHost(canonicalHost) {
+		for i := 0; i < len(host); i++ {
+			if host[i] > 127 {
+				return "", errors.New("invalid https origin")
+			}
+		}
+		if bracketed || !validDNSHost(canonicalHost) {
 			return "", errors.New("invalid https origin")
 		}
 	}
@@ -101,19 +115,35 @@ func validDNSHost(host string) bool {
 		}
 	}
 	// Browsers interpret a numeric final label as an IPv4 address candidate.
-	last := host[strings.LastIndex(host, ".")+1:]
+	withoutRoot := strings.TrimSuffix(host, ".")
+	if withoutRoot == "" {
+		return false
+	}
+	last := withoutRoot[strings.LastIndex(withoutRoot, ".")+1:]
 	if last == "" {
 		return false
 	}
-	if _, err := strconv.ParseUint(last, 10, 32); err == nil || strings.HasPrefix(strings.ToLower(last), "0x") {
-		return false
-	}
-	if len(last) > 1 && last[0] == '0' {
-		if _, err := strconv.ParseUint(last, 8, 32); err == nil {
-			return false
+	allDecimal := true
+	for i := range last {
+		if last[i] < '0' || last[i] > '9' {
+			allDecimal = false
+			break
 		}
 	}
-	labels := strings.Split(strings.TrimSuffix(host, "."), ".")
+	allHex := len(last) > 2 && strings.HasPrefix(last, "0x")
+	if allHex {
+		for i := 2; i < len(last); i++ {
+			c := last[i]
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+				allHex = false
+				break
+			}
+		}
+	}
+	if allDecimal || allHex {
+		return false
+	}
+	labels := strings.Split(withoutRoot, ".")
 	for _, label := range labels {
 		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return false
