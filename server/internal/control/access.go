@@ -1,0 +1,166 @@
+package control
+
+import (
+	"net/http"
+	"slices"
+	"strings"
+
+	deskv1 "desk/server/internal/pb/desk/v1"
+	"gorm.io/gorm"
+)
+
+func (s *Server) accessRoutes(r *http.ServeMux) {
+	const path = "/api/admin/policies"
+	s.route(r, "GET "+path, "staff", func(c *Call) (any, error) {
+		return list[Policy](c, c.DB.Model(&Policy{}))
+	})
+	s.route(r, "GET "+path+"/{id}", "staff", func(c *Call) (any, error) {
+		var p Policy
+		err := c.DB.Take(&p, "id = ?", c.R.PathValue("id")).Error
+		return p, found(err)
+	})
+	s.route(r, "POST "+path, "manage", writePolicy)
+	s.route(r, "PUT "+path+"/{id}", "manage", writePolicy)
+	s.route(r, "DELETE "+path+"/{id}", "manage", func(c *Call) (any, error) {
+		var p Policy
+		if err := c.DB.Take(&p, "id = ?", c.R.PathValue("id")).Error; err != nil {
+			return nil, found(err)
+		}
+		if err := c.DB.Delete(&p).Error; err != nil {
+			return nil, err
+		}
+		c.Audit("policy.delete", p.ID, p, nil)
+		c.Changed()
+		return nil, nil
+	})
+	s.route(r, "GET /api/client/devices", "login", func(c *Call) (any, error) {
+		rows, err := deviceGrants(c.DB, c.User.ID, "")
+		if err != nil {
+			return nil, err
+		}
+		for i := range rows {
+			rows[i].Online = s.Online(rows[i].ID)
+		}
+		return paginate(c, rows)
+	})
+}
+
+func writePolicy(c *Call) (any, error) {
+	var in struct {
+		Name        string `json:"name"`
+		SubjectType string `json:"subjectType"`
+		SubjectID   string `json:"subjectId"`
+		TargetType  string `json:"targetType"`
+		TargetID    string `json:"targetId"`
+		Permission  string `json:"permission"`
+	}
+	if err := decode(c, &in); err != nil {
+		return nil, err
+	}
+	in.Name = strings.TrimSpace(in.Name)
+	if in.Name == "" || len(in.Name) > 128 || strings.ContainsRune(in.Name, '\x00') || (in.Permission != "view" && in.Permission != "control") {
+		return nil, fail(400, "策略名称或权限无效")
+	}
+	subject := map[string]any{"user": &User{}, "user_group": &UserGroup{}}[in.SubjectType]
+	target := map[string]any{"device": &Device{}, "device_group": &DeviceGroup{}}[in.TargetType]
+	if subject == nil || target == nil {
+		return nil, fail(400, "主体或目标类型无效")
+	}
+	for _, ref := range []struct {
+		model any
+		id    *string
+	}{{subject, &in.SubjectID}, {target, &in.TargetID}} {
+		var row struct{ ID string }
+		if err := c.DB.Model(ref.model).Select("id").Where("id = ?", *ref.id).Take(&row).Error; err != nil {
+			return nil, found(err)
+		}
+		*ref.id = row.ID
+	}
+	p := Policy{Name: in.Name, SubjectType: in.SubjectType, SubjectID: in.SubjectID, TargetType: in.TargetType, TargetID: in.TargetID, Permission: in.Permission}
+	if c.R.Method == "POST" {
+		p.ID, p.CreatedBy = randomID(), c.User.ID
+		if err := c.DB.Create(&p).Error; err != nil {
+			return nil, err
+		}
+		c.Audit("policy.create", p.ID, nil, p)
+	} else {
+		var old Policy
+		if err := c.DB.Take(&old, "id = ?", c.R.PathValue("id")).Error; err != nil {
+			return nil, found(err)
+		}
+		p.ID, p.CreatedBy = old.ID, old.CreatedBy
+		if err := c.DB.Model(&p).Updates(&p).Error; err != nil {
+			return nil, err
+		}
+		c.Audit("policy.update", p.ID, old, p)
+	}
+	c.Changed()
+	return p, nil
+}
+
+type deviceGrant struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Online     bool   `json:"online"`
+	Permission string `json:"permission"`
+}
+
+// deviceGrants 供列表和单设备判定共用。一次检查账号，每级权限一次批量查询，
+// 按从低到高的次序覆盖。调用方在同一事务内读取账号、组关系和策略。
+func deviceGrants(db *gorm.DB, userID, deviceID string) ([]deviceGrant, error) {
+	rows := make([]deviceGrant, 0)
+	var enabled int64
+	if err := db.Model(&User{}).Where("id = ? AND disabled = ?", userID, false).Count(&enabled).Error; err != nil {
+		return nil, err
+	}
+	if enabled == 0 {
+		return rows, nil
+	}
+	userGroups := db.Model(&UserGroupMember{}).Select("group_id").Where("user_id = ?", userID)
+	grants := make(map[string]deviceGrant)
+	for _, level := range []string{"view", "control"} {
+		targets := func(kind string) *gorm.DB {
+			return db.Model(&Policy{}).Select("target_id").
+				Where("target_type = ? AND permission = ?", kind, level).
+				Where("((subject_type = ? AND subject_id = ?) OR (subject_type = ? AND subject_id IN (?)))", "user", userID, "user_group", userGroups)
+		}
+		groupDevices := db.Model(&DeviceGroupMember{}).Select("device_id").Where("group_id IN (?)", targets("device_group"))
+		q := db.Model(&Device{}).Select("id", "name").Where("state = ?", "active").
+			Where("(id IN (?) OR id IN (?))", targets("device"), groupDevices)
+		if deviceID != "" {
+			q = q.Where("id = ?", deviceID)
+		}
+		var devices []Device
+		if err := q.Find(&devices).Error; err != nil {
+			return nil, err
+		}
+		for _, d := range devices {
+			grants[d.ID] = deviceGrant{ID: d.ID, Name: d.Name, Permission: level}
+		}
+	}
+	for _, g := range grants {
+		rows = append(rows, g)
+	}
+	slices.SortFunc(rows, func(a, b deviceGrant) int { return strings.Compare(a.ID, b.ID) })
+	return rows, nil
+}
+
+// Authorize 返回当前最高权限。未知主体、未知设备及无匹配策略均拒绝。
+func Authorize(db *gorm.DB, userID, deviceID string) (deskv1.Permission, error) {
+	const deny = deskv1.Permission_PERMISSION_UNSPECIFIED
+	if userID == "" || deviceID == "" {
+		return deny, nil
+	}
+	rows, err := deviceGrants(db, userID, deviceID)
+	if err != nil || len(rows) != 1 {
+		return deny, err
+	}
+	switch rows[0].Permission {
+	case "view":
+		return deskv1.Permission_PERMISSION_VIEW, nil
+	case "control":
+		return deskv1.Permission_PERMISSION_CONTROL, nil
+	default:
+		return deny, nil
+	}
+}
