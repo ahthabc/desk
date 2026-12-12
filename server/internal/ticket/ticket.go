@@ -49,16 +49,17 @@ func NewSignerFromSeed(seed []byte) (*Signer, error) {
 // LoadOrCreateSigner 从 path 读取签名密钥。文件不存在时生成并原子发布新密钥。
 // 文件内容是种子的十六进制。在 POSIX 系统上，密钥文件的权限必须为 0600。
 func LoadOrCreateSigner(path string) (*Signer, error) {
-	signer, err := loadSigner(path)
+	signer, err := LoadSigner(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return createSigner(path)
 	}
 	return signer, err
 }
 
-func loadSigner(path string) (*Signer, error) {
+// LoadSigner 从已有的普通文件读取签名密钥。
+func LoadSigner(path string) (*Signer, error) {
 	// 先排除管道等特殊文件，打开后再次检查实际读取的文件。
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, fmt.Errorf("ticket: stat signing key: %w", err)
 	}
@@ -72,15 +73,15 @@ func loadSigner(path string) (*Signer, error) {
 	}
 	defer f.Close()
 
-	info, err = f.Stat()
+	opened, err := f.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("ticket: stat open signing key: %w", err)
 	}
-	if !info.Mode().IsRegular() {
+	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
 		return nil, errors.New("ticket: signing key must be a regular file")
 	}
-	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
-		return nil, fmt.Errorf("ticket: signing key permissions must be 0600, got %04o", info.Mode().Perm())
+	if runtime.GOOS != "windows" && opened.Mode().Perm() != 0o600 {
+		return nil, fmt.Errorf("ticket: signing key permissions must be 0600, got %04o", opened.Mode().Perm())
 	}
 	raw, err := io.ReadAll(f)
 	if err != nil {
@@ -144,7 +145,7 @@ func createSigner(path string) (*Signer, error) {
 		}
 	}
 	if linkErr != nil {
-		return loadSigner(path)
+		return LoadSigner(path)
 	}
 	return NewSignerFromSeed(seed)
 }

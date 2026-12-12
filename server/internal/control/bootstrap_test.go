@@ -1,0 +1,146 @@
+package control
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+)
+
+func TestInitAdmin(t *testing.T) {
+	db := testDB(t)
+	if err := InitAdmin(db, "Root", testPassword); err != nil {
+		t.Fatal(err)
+	}
+	if err := InitAdmin(db, "other", testPassword); err == nil {
+		t.Fatal("second init")
+	}
+	var users []User
+	if db.Find(&users).Error != nil || len(users) != 1 || users[0].Role != "super_admin" || users[0].Username != "root" || !verifyPassword(users[0].PasswordHash, testPassword) {
+		t.Fatal("wrong bootstrap account")
+	}
+}
+func TestKeyRecovery(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	c := Config{DataDir: dir, RequireTOTP: true, Origin: "https://desk.test"}
+	c.Database.Driver = "sqlite"
+	c.Database.DSN = filepath.Join(dir, "desk.db")
+	s, err := OpenServer(c, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = InitAdmin(s.DB, "root", testPassword); err != nil {
+		t.Fatal(err)
+	}
+	pool, _ := s.DB.DB()
+	pool.Close()
+	reopened, err := OpenServer(c, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Master != reopened.Master || s.JWT != reopened.JWT || s.Signer.KeyID() != reopened.Signer.KeyID() {
+		t.Fatal("replaced an existing key")
+	}
+	pool, _ = reopened.DB.DB()
+	pool.Close()
+	for _, name := range []string{"ticket.key", "jwt.key", "master.key"} {
+		p := filepath.Join(dir, name)
+		if err = os.Rename(p, p+".backup"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = OpenServer(c, false); err == nil {
+			t.Fatal("silently recreated", name)
+		}
+		if _, err = os.Stat(p); !os.IsNotExist(err) {
+			t.Fatal("key should be absent")
+		}
+		if err = os.Rename(p+".backup", p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("initialized database with no users", func(t *testing.T) {
+		db, err := OpenDatabase(c.Database.Driver, c.Database.DSN, c.RequireTOTP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dbPool, err := db.DB()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dbPool.Close()
+		if err := db.Where("username = ?", "root").Delete(&User{}).Error; err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(dir, "master.key")
+		if err := os.Rename(p, p+".backup"); err != nil {
+			t.Fatal(err)
+		}
+		opened, err := OpenServer(c, true)
+		if err == nil {
+			pool, _ := opened.DB.DB()
+			pool.Close()
+			t.Error("accepted initialization of a previously initialized database")
+		}
+		if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("key must remain missing: %v", err)
+		}
+	})
+}
+
+func TestOpenServerRejectsTicketKeySymlink(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	c := Config{DataDir: dir}
+	c.Database.Driver = "sqlite"
+	c.Database.DSN = filepath.Join(dir, "desk.db")
+	s, err := OpenServer(c, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := s.DB.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := InitAdmin(s.DB, "root", testPassword); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Close(); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "ticket.key")
+	if err := os.Rename(p, p+".backup"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(p+".backup", p); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	opened, err := OpenServer(c, false)
+	if err == nil {
+		pool, _ := opened.DB.DB()
+		pool.Close()
+		t.Fatal("accepted a symbolic link for the ticket key")
+	}
+}
+
+func TestOpenServerRejectsDataDirectoryWithoutOwnerAccess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix permission bits")
+	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0300); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0700)
+	c := Config{DataDir: dir}
+	c.Database.Driver = "sqlite"
+	c.Database.DSN = filepath.Join(dir, "desk.db")
+	if _, err := OpenServer(c, true); err == nil || err.Error() != "use a private data directory (0700)" {
+		t.Fatalf("expected error for non-0700 data directory, got %v", err)
+	}
+	if _, err := os.Lstat(c.Database.DSN); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("database should not exist: %v", err)
+	}
+}
