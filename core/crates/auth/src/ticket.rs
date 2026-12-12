@@ -82,6 +82,7 @@ pub struct TicketVerifier {
     boot_baseline_ms: Option<i64>,
     /// ticket_id -> 这条记录可以清理的时间。
     seen: HashMap<[u8; TICKET_ID_LEN], i64>,
+    max_purge_time_ms: i64,
 }
 
 struct CheckedTicket {
@@ -97,6 +98,7 @@ impl TicketVerifier {
             keys,
             boot_baseline_ms: None,
             seen: HashMap::new(),
+            max_purge_time_ms: 0,
         }
     }
 
@@ -144,10 +146,11 @@ impl TicketVerifier {
         Ok(checked.ticket)
     }
 
-    /// 清理已过保留时间的防重放记录。
+    /// 清理已过保留时间的防重放记录，并保留历次清理时间的最大值。
     pub fn purge(&mut self, now_ms: i64) {
+        self.max_purge_time_ms = self.max_purge_time_ms.max(now_ms);
         self.seen
-            .retain(|_, retain_until_ms| *retain_until_ms >= now_ms);
+            .retain(|_, retain_until_ms| *retain_until_ms >= self.max_purge_time_ms);
     }
 
     #[cfg(test)]
@@ -224,7 +227,8 @@ impl TicketVerifier {
         if now_ms < ticket.issued_at_ms - CLOCK_SKEW_MS {
             return Err(TicketError::NotYetValid);
         }
-        if now_ms > latest_acceptance_ms {
+        // 即使校正后的时间回拨，清理过防重放记录的票据也保持过期。
+        if now_ms.max(self.max_purge_time_ms) > latest_acceptance_ms {
             return Err(TicketError::Expired);
         }
 
@@ -597,6 +601,47 @@ mod tests {
 
         v.purge(EXPIRES + REPLAY_RETENTION_MS + 1);
         assert_eq!(v.seen_len(), 0);
+    }
+
+    #[test]
+    fn a_purged_ticket_cannot_be_reused_after_the_clock_moves_back() {
+        let mut verifier = verifier();
+        let signed = sign(&signing_key(1), &base_ticket());
+        assert!(verifier.accept(&signed, T0).is_ok());
+
+        verifier.purge(EXPIRES + REPLAY_RETENTION_MS + 1);
+        assert_eq!(verifier.seen_len(), 0);
+        verifier.purge(T0);
+
+        let check_error = verifier.check(&signed, T0).err();
+        let mut called = false;
+        let accept_error = verifier
+            .accept_if(&signed, T0, |_| {
+                called = true;
+                Ok::<(), ()>(())
+            })
+            .err();
+
+        assert_eq!(
+            (check_error, accept_error, called),
+            (
+                Some(TicketError::Expired),
+                Some(TicketAcceptanceError::Ticket(TicketError::Expired)),
+                false,
+            )
+        );
+    }
+
+    #[test]
+    fn purge_does_not_make_a_future_ticket_valid() {
+        let mut verifier = verifier();
+        let signed = sign(&signing_key(1), &base_ticket());
+        verifier.purge(T0);
+
+        assert_eq!(
+            verifier.check(&signed, T0 - CLOCK_SKEW_MS - 1),
+            Err(TicketError::NotYetValid)
+        );
     }
 
     #[test]
