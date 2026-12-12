@@ -5,6 +5,7 @@ import "net/http"
 func (s *Server) Handler() http.Handler {
 	r := http.NewServeMux()
 	s.authRoutes(r)
+	s.adminRoutes(r)
 	r.HandleFunc("/", func(w http.ResponseWriter, req *http.Request) { respond(w, nil, fail(404, "not found")) })
 	return r
 }
