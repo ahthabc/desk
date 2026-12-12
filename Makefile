@@ -2,7 +2,7 @@ PROTOC_GEN_GO_VERSION := v1.36.12
 TOOL_BIN := server/bin/$(PROTOC_GEN_GO_VERSION)
 PROTOC_GEN_GO := $(TOOL_BIN)/protoc-gen-go
 
-.PHONY: tools proto proto-lint test-go test-rust test vectors
+.PHONY: tools proto proto-lint test-go test-rust test-control test vectors
 
 tools: $(PROTOC_GEN_GO)
 
@@ -24,5 +24,8 @@ vectors:
 
 test-rust:
 	cd core && cargo test --locked --workspace
+
+test-control:
+	sh server/scripts/test-control.sh
 
 test: proto-lint test-go test-rust
