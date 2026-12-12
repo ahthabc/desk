@@ -34,4 +34,25 @@ func TestConfig(t *testing.T) {
 	if _, err = load(base + tls + "database: {driver: mysql, dsn: do-not-log, unknown: x}"); err == nil || strings.Contains(err.Error(), "do-not-log") {
 		t.Fatal("invalid config diagnostics")
 	}
+	for input, want := range map[string]string{
+		"HTTPS://Desk.Test:443":      "https://desk.test",
+		"https://desk.test:0443":     "https://desk.test",
+		"https://desk.test:8443":     "https://desk.test:8443",
+		"https://[2001:DB8::1]:443":  "https://[2001:db8::1]",
+		"https://[2001:db8::1]:9443": "https://[2001:db8::1]:9443",
+		"https://[::ffff:192.0.2.1]": "https://[::ffff:192.0.2.1]",
+	} {
+		got, err := load("origin: " + input + "\ndata_dir: " + dir + "\n" + tls)
+		if err != nil || got.Origin != want {
+			t.Errorf("origin %q normalized to %q, error %v; want %q", input, got.Origin, err, want)
+		}
+	}
+	for _, input := range []string{
+		"https://desk.test:", "https://desk.test:0", "https://desk.test:65536",
+		"https://desk.test/path", "https://user@desk.test", "https://desk.test?x=1", "https://desk.test#frag", "https://desk.test#",
+	} {
+		if _, err := load("origin: " + input + "\ndata_dir: " + dir + "\n" + tls); err == nil {
+			t.Errorf("accepted invalid origin %q", input)
+		}
+	}
 }

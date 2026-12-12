@@ -4,10 +4,12 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -41,6 +43,43 @@ func validAddr(address string) bool {
 	return err == nil && e == nil && n > 0 && n <= 65535
 }
 
+func normalizeOrigin(value string) (string, error) {
+	u, err := url.Parse(value)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil || u.Opaque != "" ||
+		u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" || strings.ContainsAny(value, "?#") {
+		return "", errors.New("invalid https origin")
+	}
+	host := u.Hostname()
+	if host == "" {
+		return "", errors.New("invalid https origin")
+	}
+	port := u.Port()
+	portNumber := 0
+	// URL.Port is empty for an explicitly empty port, so inspect the authority
+	// to distinguish that invalid form from an origin without a port.
+	if strings.HasSuffix(u.Host, ":") {
+		return "", errors.New("invalid https origin")
+	}
+	if port != "" {
+		portNumber, err = strconv.Atoi(port)
+		if err != nil || portNumber < 1 || portNumber > 65535 {
+			return "", errors.New("invalid https origin")
+		}
+	}
+	canonicalHost := strings.ToLower(host)
+	if ip, err := netip.ParseAddr(host); err == nil {
+		canonicalHost = ip.String()
+	}
+	if strings.Contains(canonicalHost, ":") {
+		canonicalHost = "[" + canonicalHost + "]"
+	}
+	result := "https://" + canonicalHost
+	if portNumber != 0 && portNumber != 443 {
+		result += ":" + strconv.Itoa(portNumber)
+	}
+	return result, nil
+}
+
 func LoadConfig(path string) (Config, error) {
 	c := Config{Listen: ":443", UDPListen: ":443", Roles: []string{"control"}, RequireTOTP: true}
 	c.TLS.Enabled = true
@@ -55,9 +94,9 @@ func LoadConfig(path string) (Config, error) {
 	if d.Decode(&c) != nil || d.Decode(new(any)) != io.EOF {
 		return Config{}, errors.New("invalid YAML configuration")
 	}
-	u, err := url.Parse(c.Origin)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || c.Origin != "https://"+u.Host {
-		return Config{}, errors.New("invalid https origin")
+	c.Origin, err = normalizeOrigin(c.Origin)
+	if err != nil {
+		return Config{}, err
 	}
 	if !validAddr(c.Listen) || !validAddr(c.UDPListen) || !filepath.IsAbs(c.DataDir) {
 		return Config{}, errors.New("invalid listen address or absolute data_dir required")
