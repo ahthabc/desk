@@ -1,6 +1,6 @@
 # Desk
 
-Desk 是面向企业内网的跨平台远程桌面项目。子项目 1 包括 [1a 协议与票据](docs/superpowers/plans/2026-12-13-sp1a-protocol-and-ticket.md)、[1b 账号与设备管理](docs/superpowers/plans/2026-12-13-sp1b-control-plane.md) 和 [1c 会话与信令](docs/superpowers/plans/2026-12-13-sp1c-session-signal.md)。目前可以在本机验证从设备入网到签发、验票、撤销和审计的完整控制面流程。Web 管理界面、QUIC 通道、中继和桌面客户端按[设计文档](docs/superpowers/specs/2026-12-13-remote-desktop-design.md)后续交付。
+Desk 是面向企业内网的跨平台远程桌面项目。子项目 1 包括 [1a 协议与票据](docs/superpowers/plans/2026-12-13-sp1a-protocol-and-ticket.md)、[1b 账号与设备管理](docs/superpowers/plans/2026-12-13-sp1b-control-plane.md) 和 [1c 会话与信令](docs/superpowers/plans/2026-12-13-sp1c-session-signal.md)。[子项目 2](docs/superpowers/plans/2026-12-13-sp2-web-admin.md) 的 [Web 管理后台](web/README.md) 已嵌入服务端，可在浏览器中完成账号、设备、授权、会话和审计管理。QUIC 通道、中继和桌面客户端按[设计文档](docs/superpowers/specs/2026-12-13-remote-desktop-design.md)后续交付。
 
 ## 开发环境
 
@@ -15,6 +15,10 @@ Desk 是面向企业内网的跨平台远程桌面项目。子项目 1 包括 [1
 | `make proto-lint` | 用 buf 检查协议定义 |
 | `make test-go`、`make test-rust` | 单独测试 Go 或 Rust |
 | `make test-control` | 使用临时证书和 SQLite 运行本地 HTTPS、WSS 及 Rust 验票联调 |
+| `make build-server` | 构建 Web 管理后台并嵌入服务端二进制 |
+| `make test-web` | 检查前端类型及行为测试 |
+| `make test-web-e2e` | 用浏览器和真实 HTTPS 服务验证三种后台角色与普通用户限制 |
+| `make dev-web` | 按 [Web 手册](web/README.md) 启动本机开发代理 |
 | `make vectors` | 使用固定测试密钥重新生成跨语言向量 |
 
 ## 在本机验收控制面
@@ -25,10 +29,10 @@ Desk 是面向企业内网的跨平台远程桌面项目。子项目 1 包括 [1
 
 ## 启动控制面
 
-在仓库根目录执行。Go 构建无需 CGO。服务只运行一个 `control` 实例。
+在仓库根目录执行。含 Web 后台的构建需要 Node.js 22.18+（22.x）或 24.x，以及 Corepack。仓库锁定 pnpm 10.33.4。Go 构建无需 CGO。服务只运行一个 `control` 实例。
 
 ```sh
-(cd server && CGO_ENABLED=0 go build -o bin/desk-server ./cmd/desk-server)
+make build-server
 ```
 
 将下面的配置保存到仓库外的 `desk.yaml`，示例命令使用 `/etc/desk/desk.yaml`。替换域名和绝对路径，确保 TLS 证书覆盖该域名。配置文件只允许服务账户读取。主密钥、JWT 密钥、票据签名密钥和默认 SQLite 数据库放在 `data_dir`。Unix 下使用权限为 `0700` 的私有数据目录，目录所在文件系统须支持硬链接。
@@ -57,6 +61,8 @@ require_totp: true
 server/bin/desk-server admin init -config /etc/desk/desk.yaml -username admin
 server/bin/desk-server serve -config /etc/desk/desk.yaml
 ```
+
+浏览器访问配置的 HTTPS 地址，使用刚创建的超级管理员登录。首次绑定时用身份验证器扫描二维码，或手动输入密钥并提交动态验证码。建议先建立用户和设备组、审批设备或签发入网令牌，再配置授权策略。后台角色与远控权限分开管理。
 
 初始配置默认要求 TOTP。Web 认证请求须带匹配的 `Origin`。第一次调用 `POST /api/auth/login` 发送 `username`、`password` 和 `client`（`web` 或 `desktop`）。收到 `step=setup` 后，把 `challengeToken` 交给 `POST /api/auth/totp/setup`，用验证器添加返回的 `uri`。再把新挑战和验证码 `code` 发到 `POST /api/auth/totp/activate`。以后收到 `step=totp` 时用 `POST /api/auth/login/totp`。管理接口使用 `Authorization: Bearer <accessToken>`。`require_totp` 采用首次成功创建超级管理员时的配置。以后以数据库中的设置为准，修改 YAML 后重启不会覆盖它。
 
