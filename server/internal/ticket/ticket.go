@@ -158,7 +158,6 @@ func EnsureKeyDirectory(dir string) error {
 		}
 		return nil
 	}
-	dir = filepath.Clean(dir)
 	info, err := os.Stat(dir)
 	if err == nil {
 		if info.IsDir() {
