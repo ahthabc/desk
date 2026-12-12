@@ -1,11 +1,12 @@
 //! 设备密钥：一台设备一对 Ed25519 密钥，入网时生成。设计 4.1 节。
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 use ed25519_dalek::{Signer, SigningKey};
 use rand_core::OsRng;
+use tempfile::NamedTempFile;
 
 /// 设备向信令服务器证明身份时，签名内容是这个前缀加上服务端给的随机数。
 pub const SIGNAL_AUTH_CONTEXT: &[u8] = b"desk-signal-v1";
@@ -47,30 +48,56 @@ impl DeviceKey {
     /// 文件内容是种子的十六进制。Unix 上以 0600 创建文件。
     /// Windows 文件继承父目录权限。系统服务的目录 ACL 与机器级 DPAPI 加密由子项目 4 实现。
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let mut file = NamedTempFile::new_in(parent)?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            use std::os::unix::fs::PermissionsExt;
+            file.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))?;
         }
-        let mut file = options.open(path)?;
         let mut seed = hex::encode(self.signing.to_bytes());
         seed.push('\n');
-        if let Err(error) = file.write_all(seed.as_bytes()) {
-            drop(file);
-            let _ = fs::remove_file(path);
-            return Err(error);
-        }
+        file.write_all(seed.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(path).map_err(|error| error.error)?;
         Ok(())
     }
 
-    /// 从 `path` 读取私钥。
+    /// 从 `path` 读取私钥。Unix 上拒绝组或其他用户有读写权限的文件。
     pub fn load(path: &Path) -> io::Result<Self> {
-        let text = fs::read_to_string(path)?;
+        #[cfg(unix)]
+        if !fs::metadata(path)?.is_file() {
+            // 打开命名管道可能阻塞，因此先排除路径当前指向的特殊文件。
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "device key must be a regular file",
+            ));
+        }
+        let mut file = fs::File::open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "device key must be a regular file",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o066 != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "device key must not be readable or writable by group or others",
+                ));
+            }
+        }
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
         let bytes =
             hex::decode(text.trim()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let seed: [u8; 32] = bytes.try_into().map_err(|_| {
@@ -145,6 +172,60 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_saves_keep_the_winning_key_and_leave_no_temporary_files() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.key");
+        let barrier = Barrier::new(2);
+        let (first, second) = thread::scope(|scope| {
+            let save = |seed| {
+                let key = DeviceKey::from_seed([seed; 32]);
+                barrier.wait();
+                key.save(&path).map(|()| key.public_key_bytes())
+            };
+            let first = scope.spawn(move || save(1));
+            let second = scope.spawn(move || save(2));
+            (first.join().unwrap(), second.join().unwrap())
+        });
+
+        let (winner, error) = match (first, second) {
+            (Ok(key), Err(error)) | (Err(error), Ok(key)) => (key, error),
+            results => panic!("expected exactly one successful save, got {results:?}"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(DeviceKey::load(&path).unwrap().public_key_bytes(), winner);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_rejects_group_or_other_read_or_write_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.key");
+        DeviceKey::generate().save(&path).unwrap();
+
+        for mode in [0o640, 0o620, 0o604, 0o602] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            let error = DeviceKey::load(&path).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_rejects_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let error = DeviceKey::load(dir.path()).err().unwrap();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
     fn load_reports_a_missing_file() {
         let dir = tempfile::tempdir().unwrap();
 
@@ -159,6 +240,7 @@ mod tests {
     fn load_rejects_a_corrupt_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("device.key");
+        DeviceKey::generate().save(&path).unwrap();
         fs::write(&path, "not hex").unwrap();
 
         let error = DeviceKey::load(&path).err().unwrap();

@@ -10,9 +10,9 @@ desk-proto = { path = "../proto" }
 ed25519-dalek = { version = "2.2", features = ["rand_core"] }
 hex = "0.4.3"
 rand_core = { version = "0.6", features = ["getrandom"] }
+tempfile = "3"
 thiserror = "2"
 
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tempfile = "3"

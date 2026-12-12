@@ -182,6 +182,81 @@ func TestLoadOrCreateSignerPersistsKey(t *testing.T) {
 	}
 }
 
+func TestLoadOrCreateSignerConcurrentFirstUse(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ticket_signing.key")
+	start := make(chan struct{})
+	type loadResult struct {
+		signer *Signer
+		err    error
+	}
+
+	const callers = 16
+	results := make(chan loadResult, callers)
+	for range callers {
+		go func() {
+			<-start
+			signer, err := LoadOrCreateSigner(path)
+			results <- loadResult{signer, err}
+		}()
+	}
+	close(start)
+
+	var publicKey ed25519.PublicKey
+	for range callers {
+		result := <-results
+		if result.err != nil {
+			t.Errorf("concurrent LoadOrCreateSigner: %v", result.err)
+			continue
+		}
+		if publicKey == nil {
+			publicKey = result.signer.PublicKey()
+		}
+		if !result.signer.PublicKey().Equal(publicKey) {
+			t.Error("concurrent callers loaded different keys")
+		}
+	}
+
+	persisted, err := LoadOrCreateSigner(path)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if !persisted.PublicKey().Equal(publicKey) {
+		t.Error("reloading produced a different key from concurrent first use")
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read key directory: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != filepath.Base(path) {
+		t.Errorf("key directory = %v, want only the published key", entries)
+	}
+}
+
+func TestLoadOrCreateSignerRejectsInsecurePermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows file permissions are controlled by ACLs")
+	}
+	path := filepath.Join(t.TempDir(), "ticket_signing.key")
+	if err := os.WriteFile(path, []byte(strings.Repeat("01", ed25519.SeedSize)), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+
+	if _, err := LoadOrCreateSigner(path); err == nil || !strings.Contains(err.Error(), "permissions") {
+		t.Fatalf("LoadOrCreateSigner with a 0644 key = %v, want permissions error", err)
+	}
+}
+
+func TestLoadOrCreateSignerRejectsDirectory(t *testing.T) {
+	if _, err := LoadOrCreateSigner(t.TempDir()); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("LoadOrCreateSigner on a directory = %v, want regular file error", err)
+	}
+}
+
 func TestLoadOrCreateSignerRejectsCorruptFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ticket_signing.key")
 	if err := os.WriteFile(path, []byte("not hex"), 0o600); err != nil {

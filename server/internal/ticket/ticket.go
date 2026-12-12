@@ -9,9 +9,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"google.golang.org/protobuf/proto"
@@ -44,13 +46,43 @@ func NewSignerFromSeed(seed []byte) (*Signer, error) {
 	return &Signer{keyID: KeyID(priv.Public().(ed25519.PublicKey)), priv: priv}, nil
 }
 
-// LoadOrCreateSigner 从 path 读取签名密钥；文件不存在时生成一把新的并写入。
-// 文件内容是种子的十六进制，权限 0600。
+// LoadOrCreateSigner 从 path 读取签名密钥。文件不存在时生成并原子发布新密钥。
+// 文件内容是种子的十六进制。在 POSIX 系统上，密钥文件的权限必须为 0600。
 func LoadOrCreateSigner(path string) (*Signer, error) {
-	raw, err := os.ReadFile(path)
+	signer, err := loadSigner(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return createSigner(path)
 	}
+	return signer, err
+}
+
+func loadSigner(path string) (*Signer, error) {
+	// 先排除管道等特殊文件，打开后再次检查实际读取的文件。
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("ticket: stat signing key: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("ticket: signing key must be a regular file")
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("ticket: open signing key: %w", err)
+	}
+	defer f.Close()
+
+	info, err = f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("ticket: stat open signing key: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("ticket: signing key must be a regular file")
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		return nil, fmt.Errorf("ticket: signing key permissions must be 0600, got %04o", info.Mode().Perm())
+	}
+	raw, err := io.ReadAll(f)
 	if err != nil {
 		return nil, fmt.Errorf("ticket: read signing key: %w", err)
 	}
@@ -66,20 +98,38 @@ func createSigner(path string) (*Signer, error) {
 	if _, err := rand.Read(seed); err != nil {
 		return nil, fmt.Errorf("ticket: generate signing key: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("ticket: create key directory: %w", err)
 	}
-	// O_EXCL：如果另一个进程抢先创建了文件，这里报错而不是覆盖它。
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := os.CreateTemp(dir, ".ticket-signing-*")
 	if err != nil {
-		return nil, fmt.Errorf("ticket: create signing key file: %w", err)
+		return nil, fmt.Errorf("ticket: create temporary signing key: %w", err)
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+
+	if runtime.GOOS != "windows" {
+		if err := f.Chmod(0o600); err != nil {
+			return nil, fmt.Errorf("ticket: set signing key permissions: %w", err)
+		}
 	}
 	if _, err := f.WriteString(hex.EncodeToString(seed) + "\n"); err != nil {
-		f.Close()
 		return nil, fmt.Errorf("ticket: write signing key: %w", err)
 	}
+	if err := f.Sync(); err != nil {
+		return nil, fmt.Errorf("ticket: sync signing key: %w", err)
+	}
 	if err := f.Close(); err != nil {
-		return nil, fmt.Errorf("ticket: close signing key file: %w", err)
+		return nil, fmt.Errorf("ticket: close signing key: %w", err)
+	}
+
+	// 硬链接在最终路径上一次性发布完整文件，已存在的密钥会保留。
+	if err := os.Link(f.Name(), path); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return loadSigner(path)
+		}
+		return nil, fmt.Errorf("ticket: publish signing key: %w", err)
 	}
 	return NewSignerFromSeed(seed)
 }
