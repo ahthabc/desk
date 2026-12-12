@@ -1,0 +1,188 @@
+syntax = "proto3";
+
+package desk.v1;
+
+import "desk/v1/common.proto";
+import "desk/v1/ticket.proto";
+
+option go_package = "desk/server/internal/pb/desk/v1;deskv1";
+
+// 信令连接上的每一个 WebSocket 二进制帧都是一个 SignalMessage。设计 5.4 节。
+message SignalMessage {
+  oneof body {
+    Challenge challenge = 1;
+    DeviceAuth device_auth = 2;
+    AuthOk auth_ok = 3;
+    AuthRejected auth_rejected = 4;
+    ControllerAuth controller_auth = 5;
+    ConnectRequest connect_request = 6;
+    ConnectResponse connect_response = 7;
+    RelayRequest relay_request = 8;
+    RelayInfo relay_info = 9;
+    SessionEvent session_event = 10;
+    SessionReport session_report = 11;
+    SessionVerdict session_verdict = 12;
+    Revoke revoke = 13;
+    DeviceApproved device_approved = 14;
+    AgentStatus agent_status = 15;
+    SessionEventAck session_event_ack = 16;
+  }
+}
+
+// 服务端 -> 设备：认证挑战。
+message Challenge {
+  bytes nonce = 1;
+  int64 server_time_ms = 2;
+}
+
+// 设备 -> 服务端：signature 是设备私钥对 "desk-signal-v1" || nonce 的签名。
+message DeviceAuth {
+  string device_id = 1;
+  bytes signature = 2;
+}
+
+enum DeviceState {
+  DEVICE_STATE_UNSPECIFIED = 0;
+  DEVICE_STATE_PENDING = 1;
+  DEVICE_STATE_ACTIVE = 2;
+}
+
+// 服务端 -> 设备：认证成功。
+// 进程启动后第一次收到的 server_time_ms 就是票据校验用的启动基准时间（设计 4.5 节）。
+message AuthOk {
+  int64 server_time_ms = 1;
+  DeviceState device_state = 2;
+}
+
+enum AuthRejectReason {
+  AUTH_REJECT_REASON_UNSPECIFIED = 0;
+  // 设备不存在或已被删除。设备应清除本地入网信息。
+  AUTH_REJECT_REASON_UNKNOWN_DEVICE = 1;
+  AUTH_REJECT_REASON_DISABLED = 2;
+  AUTH_REJECT_REASON_BAD_SIGNATURE = 3;
+}
+
+message AuthRejected {
+  AuthRejectReason reason = 1;
+}
+
+// 主控 -> 服务端：主控连接的第一条消息。
+message ControllerAuth {
+  string access_token = 1;
+}
+
+// 主控 -> 服务端 -> 被控。relay_addr 由服务端在转发时填入。
+message ConnectRequest {
+  SignedTicket ticket = 1;
+  // 候选地址，形如 "192.168.1.5:40000" 或 "[fe80::1]:40000"。
+  repeated string candidates = 2;
+  string relay_addr = 3;
+}
+
+// 被控 -> 服务端 -> 主控。
+message ConnectResponse {
+  string session_id = 1;
+  bool accepted = 2;
+  // accepted 为 false 时的原因。
+  Reason reason = 3;
+  repeated string candidates = 4;
+}
+
+message RelayRequest {
+  string session_id = 1;
+}
+
+// 服务端 -> 两端：中继通道的绑定信息。设计 5.5 节。
+message RelayInfo {
+  string session_id = 1;
+  fixed64 channel_id = 2;
+  // 0 表示主控端，1 表示被控端。
+  uint32 side = 3;
+  int64 expires_at_ms = 4;
+  // HMAC-SHA256(共享密钥, channel_id || side || expires_at_ms)。
+  bytes bind_token = 5;
+}
+
+enum SessionEventType {
+  SESSION_EVENT_TYPE_UNSPECIFIED = 0;
+  SESSION_EVENT_TYPE_RESERVED = 1;
+  SESSION_EVENT_TYPE_ESTABLISHED = 2;
+  SESSION_EVENT_TYPE_ENDED = 3;
+  SESSION_EVENT_TYPE_FAILED = 4;
+}
+
+enum ConnectionPath {
+  CONNECTION_PATH_UNSPECIFIED = 0;
+  CONNECTION_PATH_DIRECT = 1;
+  CONNECTION_PATH_RELAY = 2;
+}
+
+// 被控 -> 服务端：会话状态变化，用于审计。可重复发送。设计 4.8 节。
+message SessionEvent {
+  string session_id = 1;
+  SessionEventType type = 2;
+  // 事件发生的时间，按服务端时间校正。
+  int64 at_ms = 3;
+  ConnectionPath path = 4;
+  Reason reason = 5;
+}
+
+// 服务端 -> 被控：确认已处理该会话的指定类型事件。
+message SessionEventAck {
+  string session_id = 1;
+  SessionEventType type = 2;
+}
+
+enum ReportedState {
+  REPORTED_STATE_UNSPECIFIED = 0;
+  REPORTED_STATE_RESERVED = 1;
+  REPORTED_STATE_ESTABLISHED = 2;
+}
+
+message ReportedSession {
+  string session_id = 1;
+  ReportedState state = 2;
+}
+
+// 被控 -> 服务端：当前已预留和已建立的会话。设计 4.7 节。
+message SessionReport {
+  repeated ReportedSession sessions = 1;
+}
+
+message Verdict {
+  string session_id = 1;
+  // true 表示会话可以继续，这是一次授权确认。
+  bool proceed = 2;
+  // proceed 为 false 时的原因。
+  Reason reason = 3;
+}
+
+// 服务端 -> 被控：对 SessionReport 的答复。
+message SessionVerdict {
+  repeated Verdict verdicts = 1;
+}
+
+// 服务端 -> 被控：立即结束指定会话。
+message Revoke {
+  string session_id = 1;
+  Reason reason = 2;
+}
+
+// 服务端 -> 被控：待审批的设备已被批准。
+message DeviceApproved {}
+
+enum MacosPermissionStatus {
+  // 状态未知，或本机不使用此权限。
+  MACOS_PERMISSION_STATUS_UNSPECIFIED = 0;
+  MACOS_PERMISSION_STATUS_GRANTED = 1;
+  MACOS_PERMISSION_STATUS_DENIED = 2;
+}
+
+// 被控 -> 服务端：本机能否提供桌面。设计 8.7 节。
+message AgentStatus {
+  bool desktop_available = 1;
+  // desktop_available 为 false 时的原因。
+  Reason unavailable_reason = 2;
+  MacosPermissionStatus macos_screen_recording = 3;
+  MacosPermissionStatus macos_accessibility = 4;
+}

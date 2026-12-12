@@ -1,0 +1,131 @@
+syntax = "proto3";
+
+package desk.v1;
+
+import "desk/v1/common.proto";
+
+option go_package = "desk/server/internal/pb/desk/v1;deskv1";
+
+// 通道上每条流的业务类型。设计第 7 节。
+enum Service {
+  SERVICE_UNSPECIFIED = 0;
+  SERVICE_CONTROL = 1;
+  SERVICE_VIDEO = 2;
+  SERVICE_INPUT = 3;
+}
+
+// 每条流的第一条消息。
+message StreamHeader {
+  Service service = 1;
+}
+
+enum VideoCodec {
+  VIDEO_CODEC_UNSPECIFIED = 0;
+  VIDEO_CODEC_H264 = 1;
+  VIDEO_CODEC_VP9 = 2;
+}
+
+// 控制流上的消息。
+message ControlMessage {
+  oneof body {
+    Hello hello = 1;
+    HelloAck hello_ack = 2;
+    RequestKeyframe request_keyframe = 3;
+    DesktopState desktop_state = 4;
+    Bye bye = 5;
+    SessionEnd session_end = 6;
+  }
+}
+
+// 主控 -> 被控。收到有效的 Hello 是会话进入「已建立」的触发点。
+message Hello {
+  uint32 protocol_version = 1;
+  string client_version = 2;
+}
+
+// 被控 -> 主控。
+message HelloAck {
+  bool ok = 1;
+  // ok 为 false 时的原因，例如 REASON_VERSION_MISMATCH。
+  Reason reason = 2;
+  Permission permission = 3;
+  VideoCodec codec = 4;
+  uint32 width = 5;
+  uint32 height = 6;
+  // 初始桌面代次，固定为 1。
+  uint32 desktop_epoch = 7;
+}
+
+message RequestKeyframe {}
+
+// 被控 -> 主控：桌面可用或暂不可用。设计 8.7 节。
+message DesktopState {
+  bool available = 1;
+  // available 为 false 时的原因。
+  Reason reason = 2;
+  // available 为 true 时带新的桌面代次。
+  uint32 desktop_epoch = 3;
+}
+
+// 任意一端主动结束会话。
+message Bye {
+  Reason reason = 1;
+}
+
+// 被控 -> 主控：会话被被控端结束。
+message SessionEnd {
+  Reason reason = 1;
+}
+
+// 视频流上每一帧的帧头，后面紧跟 payload_len 字节的码流。
+message FrameHeader {
+  uint64 seq = 1;
+  // 相对本次会话开始时刻的单调时钟微秒数。
+  uint64 timestamp_us = 2;
+  bool keyframe = 3;
+  VideoCodec codec = 4;
+  uint32 width = 5;
+  uint32 height = 6;
+  uint32 desktop_epoch = 7;
+  uint32 payload_len = 8;
+}
+
+enum MouseButtonKind {
+  MOUSE_BUTTON_KIND_UNSPECIFIED = 0;
+  MOUSE_BUTTON_KIND_LEFT = 1;
+  MOUSE_BUTTON_KIND_RIGHT = 2;
+  MOUSE_BUTTON_KIND_MIDDLE = 3;
+}
+
+// 输入流上的消息。被控端丢弃 desktop_epoch 不等于当前代次的事件。
+message InputEvent {
+  uint32 desktop_epoch = 1;
+  oneof event {
+    MouseMove mouse_move = 2;
+    MouseButton mouse_button = 3;
+    MouseWheel mouse_wheel = 4;
+    KeyEvent key = 5;
+  }
+}
+
+// 坐标是相对于被采集显示器的归一化值，范围 0 到 1。
+message MouseMove {
+  float x = 1;
+  float y = 2;
+}
+
+message MouseButton {
+  MouseButtonKind button = 1;
+  bool down = 2;
+}
+
+message MouseWheel {
+  float dx = 1;
+  float dy = 2;
+}
+
+// 物理键位，用 USB HID 用途码表示。
+message KeyEvent {
+  uint32 usb_hid_usage = 1;
+  bool down = 2;
+}

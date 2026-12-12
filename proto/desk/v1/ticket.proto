@@ -1,0 +1,35 @@
+syntax = "proto3";
+
+package desk.v1;
+
+import "desk/v1/common.proto";
+
+option go_package = "desk/server/internal/pb/desk/v1;deskv1";
+
+// 会话票据。设计 4.5 节。
+message SessionTicket {
+  // 16 字节随机数，同时用于防重放。
+  bytes ticket_id = 1;
+  // 签名密钥编号。
+  string key_id = 2;
+  string session_id = 3;
+  string user_id = 4;
+  string username = 5;
+  // 主控端为本次会话临时生成的 Ed25519 公钥，32 字节。
+  bytes controller_pubkey = 6;
+  string device_id = 7;
+  Permission permission = 8;
+  // 服务端时间，Unix 毫秒。
+  int64 issued_at_ms = 9;
+  int64 expires_at_ms = 10;
+  // 自动重连时填原会话的编号，否则为空。
+  string reconnect_of = 11;
+}
+
+// 签名后的票据。signature 是对 "desk-ticket-v1" || ticket 的 Ed25519 签名。
+// 校验方必须先对 ticket 的原始字节验签，通过之后才解析。
+message SignedTicket {
+  // SessionTicket 序列化后的字节。
+  bytes ticket = 1;
+  bytes signature = 2;
+}
