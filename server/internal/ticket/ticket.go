@@ -99,14 +99,19 @@ func createSigner(path string) (*Signer, error) {
 		return nil, fmt.Errorf("ticket: generate signing key: %w", err)
 	}
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("ticket: create key directory: %w", err)
+	if err := ensureKeyDirectory(dir); err != nil {
+		return nil, err
 	}
 	f, err := os.CreateTemp(dir, ".ticket-signing-*")
 	if err != nil {
 		return nil, fmt.Errorf("ticket: create temporary signing key: %w", err)
 	}
-	defer os.Remove(f.Name())
+	tempPath := f.Name()
+	defer func() {
+		if tempPath != "" {
+			os.Remove(tempPath)
+		}
+	}()
 	defer f.Close()
 
 	if runtime.GOOS != "windows" {
@@ -125,13 +130,60 @@ func createSigner(path string) (*Signer, error) {
 	}
 
 	// 硬链接在最终路径上一次性发布完整文件，已存在的密钥会保留。
-	if err := os.Link(f.Name(), path); err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return loadSigner(path)
+	linkErr := os.Link(tempPath, path)
+	if linkErr != nil && !errors.Is(linkErr, os.ErrExist) {
+		return nil, fmt.Errorf("ticket: publish signing key: %w", linkErr)
+	}
+	// 在同步目录前尝试移除临时名称，只保留发布后的密钥路径。
+	if err := os.Remove(tempPath); err == nil {
+		tempPath = ""
+	}
+	if runtime.GOOS != "windows" {
+		if err := syncKeyDirectory(dir); err != nil {
+			return nil, err
 		}
-		return nil, fmt.Errorf("ticket: publish signing key: %w", err)
+	}
+	if linkErr != nil {
+		return loadSigner(path)
 	}
 	return NewSignerFromSeed(seed)
+}
+
+func ensureKeyDirectory(dir string) error {
+	parent := filepath.Dir(dir)
+	syncParent := false
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(dir)
+		if err == nil && info.IsDir() {
+			return nil
+		}
+		// 只追溯到最近一层已有目录。并发创建同一目录时也同步其目录项。
+		syncParent = errors.Is(err, os.ErrNotExist) && parent != dir
+		if syncParent {
+			if err := ensureKeyDirectory(parent); err != nil {
+				return err
+			}
+		}
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("ticket: create key directory: %w", err)
+	}
+	if syncParent {
+		return syncKeyDirectory(parent)
+	}
+	return nil
+}
+
+func syncKeyDirectory(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("ticket: sync key directory: %w", err)
+	}
+	defer f.Close()
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("ticket: sync key directory: %w", err)
+	}
+	return nil
 }
 
 // KeyID 由公钥算出密钥编号：SHA-256 的前 8 字节，十六进制。

@@ -3,6 +3,7 @@ package ticket
 import (
 	"bytes"
 	"crypto/ed25519"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -157,7 +158,7 @@ func TestKeyIDIsStableForAKey(t *testing.T) {
 }
 
 func TestLoadOrCreateSignerPersistsKey(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "keys", "ticket_signing.key")
+	path := filepath.Join(t.TempDir(), "keys", "nested", "ticket_signing.key")
 
 	first, err := LoadOrCreateSigner(path)
 	if err != nil {
@@ -183,7 +184,7 @@ func TestLoadOrCreateSignerPersistsKey(t *testing.T) {
 }
 
 func TestLoadOrCreateSignerConcurrentFirstUse(t *testing.T) {
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "keys", "nested")
 	path := filepath.Join(dir, "ticket_signing.key")
 	start := make(chan struct{})
 	type loadResult struct {
@@ -231,6 +232,52 @@ func TestLoadOrCreateSignerConcurrentFirstUse(t *testing.T) {
 	}
 	if len(entries) != 1 || entries[0].Name() != filepath.Base(path) {
 		t.Errorf("key directory = %v, want only the published key", entries)
+	}
+}
+
+func TestLoadOrCreateSignerReportsDirectorySyncErrors(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory syncing is not used on Windows")
+	}
+
+	for _, tc := range []struct {
+		name      string
+		nested    string
+		published bool
+	}{
+		{name: "published key", published: true},
+		{name: "new parent directory", nested: filepath.Join("keys", "nested")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0o300); err != nil {
+				t.Fatalf("chmod: %v", err)
+			}
+			t.Cleanup(func() {
+				if err := os.Chmod(dir, 0o700); err != nil {
+					t.Errorf("restore directory permissions: %v", err)
+				}
+			})
+			// Permit creating entries while denying the read-open needed for syncing.
+			if f, err := os.Open(dir); err == nil {
+				f.Close()
+				t.Skip("process can open the directory despite its permissions")
+			}
+
+			path := filepath.Join(dir, tc.nested, "ticket_signing.key")
+			_, err := LoadOrCreateSigner(path)
+			if !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), "sync key directory") {
+				t.Fatalf("LoadOrCreateSigner = %v, want directory sync permission error", err)
+			}
+
+			_, err = os.Stat(path)
+			if tc.published && err != nil {
+				t.Errorf("stat published signing key: %v", err)
+			}
+			if !tc.published && !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("stat signing key = %v, want a missing key", err)
+			}
+		})
 	}
 }
 

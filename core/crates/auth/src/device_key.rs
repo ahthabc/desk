@@ -48,10 +48,10 @@ impl DeviceKey {
     /// 文件内容是种子的十六进制。Unix 上以 0600 创建文件。
     /// Windows 文件继承父目录权限。系统服务的目录 ACL 与机器级 DPAPI 加密由子项目 4 实现。
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
+        let parent = key_parent(path);
+        #[cfg(unix)]
+        ensure_key_directory(parent)?;
+        #[cfg(not(unix))]
         fs::create_dir_all(parent)?;
         let mut file = NamedTempFile::new_in(parent)?;
         #[cfg(unix)]
@@ -65,6 +65,8 @@ impl DeviceKey {
         file.write_all(seed.as_bytes())?;
         file.as_file().sync_all()?;
         file.persist_noclobber(path).map_err(|error| error.error)?;
+        #[cfg(unix)]
+        sync_key_directory(parent)?;
         Ok(())
     }
 
@@ -107,6 +109,43 @@ impl DeviceKey {
     }
 }
 
+fn key_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+#[cfg(unix)]
+fn ensure_key_directory(dir: &Path) -> io::Result<()> {
+    let parent = key_parent(dir);
+    let sync_parent = match fs::metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => parent != dir,
+        _ => false,
+    };
+    // 只追溯到最近一层已有目录。并发创建同一目录时也同步其目录项。
+    if sync_parent {
+        ensure_key_directory(parent)?;
+    }
+    fs::create_dir_all(dir)?;
+    if sync_parent {
+        sync_key_directory(parent)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_key_directory(dir: &Path) -> io::Result<()> {
+    fs::File::open(dir)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("sync key directory {}: {error}", dir.display()),
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,7 +167,7 @@ mod tests {
         let signature = Signature::from_bytes(&key.sign_signal_challenge(nonce));
 
         let verifying = VerifyingKey::from_bytes(&key.public_key_bytes()).unwrap();
-        let mut message = SIGNAL_AUTH_CONTEXT.to_vec();
+        let mut message = b"desk-signal-v1".to_vec();
         message.extend_from_slice(nonce);
         assert!(verifying.verify_strict(&message, &signature).is_ok());
         // 不带前缀的随机数不能通过验签。
@@ -138,13 +177,40 @@ mod tests {
     #[test]
     fn save_then_load_returns_the_same_key() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nested").join("device.key");
+        let path = dir.path().join("keys").join("nested").join("device.key");
         let key = DeviceKey::generate();
 
         key.save(&path).unwrap();
         let loaded = DeviceKey::load(&path).unwrap();
 
         assert_eq!(key.public_key_bytes(), loaded.public_key_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_reports_directory_sync_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for (nested, published) in [("", true), ("keys/nested", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let parent = dir.path();
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o300)).unwrap();
+            // Permit creating entries while denying the read-open needed for syncing.
+            let can_open = fs::File::open(parent).is_ok();
+            let path = parent.join(nested).join("device.key");
+            let result = if can_open {
+                None
+            } else {
+                Some(DeviceKey::generate().save(&path))
+            };
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let Some(result) = result else { return };
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().contains("sync key directory"), "{error}");
+            assert_eq!(path.is_file(), published);
+        }
     }
 
     #[cfg(unix)]
@@ -176,8 +242,9 @@ mod tests {
         use std::sync::Barrier;
         use std::thread;
 
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("device.key");
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("keys").join("nested");
+        let path = dir.join("device.key");
         let barrier = Barrier::new(2);
         let (first, second) = thread::scope(|scope| {
             let save = |seed| {
@@ -196,7 +263,7 @@ mod tests {
         };
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(DeviceKey::load(&path).unwrap().public_key_bytes(), winner);
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
     }
 
     #[cfg(unix)]

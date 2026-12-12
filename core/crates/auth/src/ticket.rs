@@ -177,7 +177,7 @@ impl TicketVerifier {
 
         let ticket =
             SessionTicket::decode(signed.ticket.as_slice()).map_err(|_| TicketError::Malformed)?;
-        if ticket.key_id != signer.key_id {
+        if ticket.key_id.is_empty() || ticket.key_id != signer.key_id {
             return Err(TicketError::UnknownKey);
         }
 
@@ -216,7 +216,7 @@ impl TicketVerifier {
             .ok_or(TicketError::BadField("expires_at_ms"))?;
 
         // 规则 2：目标设备是本机。
-        if ticket.device_id != self.device_id {
+        if ticket.device_id.is_empty() || ticket.device_id != self.device_id {
             return Err(TicketError::WrongDevice);
         }
 
@@ -396,6 +396,18 @@ mod tests {
     }
 
     #[test]
+    fn rejects_an_empty_key_id_even_when_the_trusted_key_id_is_empty() {
+        let mut ticket = base_ticket();
+        ticket.key_id.clear();
+
+        let mut verifier = verifier();
+        verifier.keys[0].key_id.clear();
+
+        let result = verifier.accept(&sign(&signing_key(1), &ticket), T0 + 1_000);
+        assert_eq!(result, Err(TicketError::UnknownKey));
+    }
+
+    #[test]
     fn rejects_bad_fields() {
         type BadFieldCase = (&'static str, fn(&mut SessionTicket));
 
@@ -468,6 +480,18 @@ mod tests {
     #[test]
     fn rejects_a_ticket_for_another_device() {
         let result = accept_with(|t| t.device_id = "dev-other".into(), T0 + 1_000);
+        assert_eq!(result, Err(TicketError::WrongDevice));
+    }
+
+    #[test]
+    fn rejects_an_empty_device_id_even_when_the_local_device_id_is_empty() {
+        let mut ticket = base_ticket();
+        ticket.device_id.clear();
+
+        let mut verifier = verifier();
+        verifier.device_id.clear();
+
+        let result = verifier.accept(&sign(&signing_key(1), &ticket), T0 + 1_000);
         assert_eq!(result, Err(TicketError::WrongDevice));
     }
 
