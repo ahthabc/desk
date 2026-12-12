@@ -130,7 +130,7 @@ func validDNSHost(host string) bool {
 			break
 		}
 	}
-	allHex := len(last) > 2 && strings.HasPrefix(last, "0x")
+	allHex := strings.HasPrefix(last, "0x")
 	if allHex {
 		for i := 2; i < len(last); i++ {
 			c := last[i]

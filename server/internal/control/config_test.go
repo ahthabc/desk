@@ -54,6 +54,7 @@ func TestConfig(t *testing.T) {
 		"https://desk.test/path", "https://user@desk.test", "https://desk.test?x=1", "https://desk.test#frag", "https://desk.test#",
 		"https://127.1", "https://café.test", "https://İ.test", "https://[desk.test]", "https://[127.0.0.1]",
 		"https://[fe80::1%25en0]", "https://2001:db8::1", "https://host.123.",
+		"https://0x", "https://host.0x",
 	} {
 		if _, err := load("origin: " + input + "\ndata_dir: " + dir + "\n" + tls); err == nil {
 			t.Errorf("accepted invalid origin %q", input)
