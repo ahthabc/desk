@@ -18,6 +18,11 @@ const (
 	refreshCookie = "desk_refresh"
 )
 
+func init() {
+	// 令牌时间源使用毫秒。库以浮点秒解析 NumericDate，微秒精度避免再次截断一毫秒。
+	jwt.TimePrecision = time.Microsecond
+}
+
 func (s *Server) authRoutes(r *http.ServeMux) {
 	s.route(r, "POST /api/auth/login", "public", loginWith(localAccount))
 	s.route(r, "POST /api/auth/totp/setup", "public", challengeStep("setup"))

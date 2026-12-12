@@ -2,25 +2,31 @@ package control
 
 import (
 	"bytes"
-	"desk/server/internal/ticket"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
-	"gorm.io/gorm"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"desk/server/internal/ticket"
+	"gorm.io/gorm"
 )
 
 const testPassword = "test-password-42"
 
 func testServer(t *testing.T) *Server {
 	t.Helper()
-	signer, err := ticket.NewSignerFromSeed(bytes.Repeat([]byte{3}, 32))
+	var seed, masterKey, jwtKey [32]byte
+	rand.Read(seed[:])
+	rand.Read(masterKey[:])
+	rand.Read(jwtKey[:])
+	signer, err := ticket.NewSignerFromSeed(seed[:])
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := NewServer(testDB(t), signer, [32]byte{1}, [32]byte{2}, "https://desk.test")
+	s := NewServer(testDB(t), signer, masterKey, jwtKey, "https://desk.test")
 	s.Now = func() time.Time { return time.Unix(1800000000, 0) }
 	return s
 }
@@ -95,7 +101,7 @@ func TestWriteRollback(t *testing.T) {
 	const path = "/api/admin/probe"
 	for _, mode := range []string{"missing", "recheck", "success"} {
 		t.Run(mode, func(t *testing.T) {
-			notified := false
+			notified, afterCalled := false, false
 			s.Recheck = func(tx *gorm.DB, now int64) (func(), error) {
 				if mode == "recheck" {
 					return nil, errors.New("recheck failed")
@@ -104,6 +110,7 @@ func TestWriteRollback(t *testing.T) {
 			}
 			mux := http.NewServeMux()
 			s.route(mux, "POST "+path, "manage", func(c *Call) (any, error) {
+				c.After(func() { afterCalled = true })
 				g := UserGroup{ID: randomID(), Name: "probe"}
 				if err := c.DB.Create(&g).Error; err != nil {
 					return nil, err
@@ -125,8 +132,11 @@ func TestWriteRollback(t *testing.T) {
 			}
 			var logs []AdminAuditLog
 			var groups []UserGroup
-			if s.DB.Find(&logs).Error != nil || s.DB.Find(&groups).Error != nil || len(logs) != want || len(groups) != want || notified != (want == 1) || w.Code != status {
-				t.Fatal(w.Code, len(groups), len(logs), notified)
+			if s.DB.Find(&logs).Error != nil || s.DB.Find(&groups).Error != nil || len(logs) != want || len(groups) != want || w.Code != status {
+				t.Fatalf("status=%d groups=%d logs=%d", w.Code, len(groups), len(logs))
+			}
+			if notified != (want == 1) || afterCalled != (want == 1) {
+				t.Fatalf("recheck notification executed=%v, handler callback executed=%v", notified, afterCalled)
 			}
 			if want == 1 && logs[0].IP != "192.0.2.1" {
 				t.Fatal("trusted a forwarded header")

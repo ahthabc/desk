@@ -207,6 +207,25 @@ func TestAuthIssuedAt(t *testing.T) {
 	}
 }
 
+func TestAuthTokenLifetimeAtFractionalSeconds(t *testing.T) {
+	s := testServer(t)
+	u := seedUser(t, s, "alice", "user")
+	authRequire(t, s, false)
+	base := s.Now()
+	for _, offset := range []time.Duration{time.Millisecond, 123 * time.Millisecond, 999 * time.Millisecond} {
+		t.Run(offset.String(), func(t *testing.T) {
+			now := base.Add(offset)
+			s.Now = func() time.Time { return now }
+			access := authLogin(t, s, u, "desktop", 200)["accessToken"].(string)
+			request(t, s, "GET", "/api/user/info", access, nil, 200)
+			now = now.Add(accessTTL - time.Millisecond)
+			request(t, s, "GET", "/api/user/info", access, nil, 200)
+			now = now.Add(time.Millisecond)
+			request(t, s, "GET", "/api/user/info", access, nil, 401)
+		})
+	}
+}
+
 func TestAuthRefreshAndLogout(t *testing.T) {
 	s := testServer(t)
 	u := seedUser(t, s, "alice", "user")
