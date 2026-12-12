@@ -28,6 +28,13 @@ Desk 是面向企业内网的跨平台远程桌面项目。当前实现覆盖 [�
 (cd core && cargo fmt --all --check && cargo clippy --locked --workspace --all-targets -- -D warnings)
 ```
 
+## 接入签发与验票
+
+- 服务端调用 `ticket.LoadOrCreateSigner` 加载签名密钥，用 `Signer.Sign` 签发有效期固定为 60,000 毫秒的票据。`ticket.Verify` 只核实签名并解码，设备端还要检查目标、时间窗口和使用状态。
+- 密钥放在仅服务账户能写入的目录。服务端首次创建签名密钥需要文件系统支持硬链接。Unix 下两种私钥均以 `0600` 创建。Windows 设备密钥的目录 ACL 与 DPAPI 加密留到系统服务阶段实现。
+- 被控端在同一进程内为每台设备保留一个 `TicketVerifier`。首次通过信令认证后，用 `AuthOk.server_time_ms` 调用 `set_boot_baseline_once`。信令重连时保留原实例与基准时间。
+- 只读检查用 `check`。预留会话用 `accept_if`，在回调内根据验签后的票据检查桌面、重连条件与名额，并完成预留。回调成功才消耗票据。校正时间回拨时，过期判断仍以历次清理时间的最大值为下限。
+
 ## 单张票据校验
 
 `core/crates/auth/` 的 `desk-ticket-verify` 用于联调。公钥、票据原始字节和签名用十六进制传入，两个时间参数使用服务端的 Unix 毫秒。以下示例使用测试向量，需安装 `jq`。
@@ -44,4 +51,4 @@ cargo run --quiet --locked --manifest-path core/Cargo.toml --bin desk-ticket-ver
   --signature "$(jq -r '.vectors[0].signature_hex' "$file")"
 ```
 
-每次命令单独启动一个校验器，成功时输出解码字段，失败时以非零状态退出。设备端需要在同一服务进程内持续使用同一个校验器，才能识别重复票据。Windows 的设备密钥保护安排在系统服务阶段实现。
+每次命令都新建一个校验器，无法跨进程检测重放。成功时输出八行 `字段=值`，文本中的反斜线与控制字符会被转义。失败时错误写到标准错误，退出码为 1。

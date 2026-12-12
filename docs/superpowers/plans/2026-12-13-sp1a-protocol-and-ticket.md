@@ -1,6 +1,12 @@
 # 子项目 1a：仓库、协议与票据 Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **执行记录（2026-12-13）**　1a 的 11 项任务已完成。勾选表示相应结果已交付，关联步骤有合并提交。下方分步代码保留执行前的方案，包含测试占位实现。后续开发从[仓库说明](../../../README.md)、[协议定义](../../../proto/desk/v1/)和已提交的代码开始，无需重新执行建库命令。
+>
+> - 构建时先创建 Rust 库入口，再添加依赖。Go 模块声明 1.24.0，生成器和运行库固定为 v1.36.12。`make test` 禁用 Go 测试缓存并锁定 Rust 依赖。
+> - 信令增加 `SessionEventAck`，并分别报告 macOS 屏幕录制和辅助功能权限。视频帧时间戳使用相对会话开始时刻的单调时钟微秒。
+> - Go 签发和 Rust 验票都要求有效期恰好为 60,000 毫秒并检查溢出。设备端用 `accept_if` 在预留成功后消耗票据。清理时间回拨不会重新放行已清理的票据。
+> - `make vectors` 生成 18 组跨语言向量，包含 59 秒、61 秒和溢出用例。成功向量同时核对权限和 `reconnect_of`。
+> - 两端私钥先完整写入临时文件，再以不覆盖已有文件的方式发布。Rust 的 `tempfile` 为运行时依赖。命令行校验器转义文本中的控制字符，并支持 `--device-id=--node`。
 
 **Goal:** 建好仓库骨架，定义全部 Protobuf 消息，实现 Go 一侧的票据签发和 Rust 一侧的票据校验，并用一组跨语言测试向量证明两边行为一致。
 
@@ -62,8 +68,8 @@ core/
 
 - Go 模块名是 `desk/server`，生成代码的包路径是 `desk/server/internal/pb/desk/v1`，包名 `deskv1`。
 - Rust crate 名是 `desk-proto` 和 `desk-auth`。其他 crate 通过 `desk_proto::prost` 使用 prost，不单独依赖它，避免版本不一致。
-- 所有时间都是服务端时间，Unix 毫秒，类型 `int64` / `i64`，字段名以 `_ms` 结尾。
-- 所有命令都从仓库根目录 `/Users/tanhu/code/desk` 执行，除非步骤里写了 `cd`。
+- 绝对时间采用服务端 Unix 毫秒，类型为 `int64` / `i64`，字段名以 `_ms` 结尾。视频帧的 `timestamp_us` 是相对时间。
+- 所有命令都从当前工作树的仓库根目录执行，除非步骤里写了 `cd`。
 
 ---
 
@@ -74,7 +80,7 @@ core/
 - Create: `README.md`
 - Modify: `.gitignore`
 
-- [ ] **Step 1: 确认工具版本**
+- [x] **Step 1: 确认工具版本**
 
 Run: `go version && cargo --version && buf --version`
 
@@ -88,7 +94,7 @@ cargo 1.96.0 (30a34c682 2026-05-25)
 
 任何一个缺失或版本过低就停下来，先安装。
 
-- [ ] **Step 2: 写 `.gitignore`**
+- [x] **Step 2: 写 `.gitignore`**
 
 把 `.gitignore` 的内容替换为：
 
@@ -102,7 +108,7 @@ server/bin/
 .DS_Store
 ```
 
-- [ ] **Step 3: 写 `Makefile`**
+- [x] **Step 3: 写 `Makefile`**
 
 注意：Makefile 的命令行必须用 Tab 缩进，不能用空格。
 
@@ -131,7 +137,7 @@ test-rust:
 test: proto-lint test-go test-rust
 ```
 
-- [ ] **Step 4: 写 `README.md`**
+- [x] **Step 4: 写 `README.md`**
 
 ```markdown
 # Desk
@@ -165,7 +171,7 @@ Rust 的协议代码在构建时自动生成，不需要手动执行命令。
     cd server && UPDATE_VECTORS=1 go test ./internal/ticket/ -run TestVectorsFile
 ```
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add Makefile README.md .gitignore
@@ -185,7 +191,7 @@ git commit -m "chore: add repository skeleton"
 - Create: `server/internal/pb/desk/v1/common.pb.go`、`ticket.pb.go`（由命令生成）
 - Test: `server/internal/pb/pb_test.go`
 
-- [ ] **Step 1: 写 `proto/buf.yaml`**
+- [x] **Step 1: 写 `proto/buf.yaml`**
 
 ```yaml
 version: v2
@@ -199,7 +205,7 @@ breaking:
     - FILE
 ```
 
-- [ ] **Step 2: 写 `proto/buf.gen.yaml`**
+- [x] **Step 2: 写 `proto/buf.gen.yaml`**
 
 ```yaml
 version: v2
@@ -210,7 +216,7 @@ plugins:
       - paths=source_relative
 ```
 
-- [ ] **Step 3: 写 `proto/desk/v1/common.proto`**
+- [x] **Step 3: 写 `proto/desk/v1/common.proto`**
 
 ```protobuf
 syntax = "proto3";
@@ -253,7 +259,7 @@ enum Reason {
 }
 ```
 
-- [ ] **Step 4: 写 `proto/desk/v1/ticket.proto`**
+- [x] **Step 4: 写 `proto/desk/v1/ticket.proto`**
 
 ```protobuf
 syntax = "proto3";
@@ -293,13 +299,13 @@ message SignedTicket {
 }
 ```
 
-- [ ] **Step 5: 检查协议定义**
+- [x] **Step 5: 检查协议定义**
 
 Run: `make proto-lint`
 
 Expected: 没有任何输出，退出码 0。
 
-- [ ] **Step 6: 初始化 Go 模块**
+- [x] **Step 6: 初始化 Go 模块**
 
 ```bash
 mkdir -p server && cd server && go mod init desk/server && go get google.golang.org/protobuf@latest
@@ -307,7 +313,7 @@ mkdir -p server && cd server && go mod init desk/server && go get google.golang.
 
 Expected: 生成 `server/go.mod` 和 `server/go.sum`，`go.mod` 第一行是 `module desk/server`。
 
-- [ ] **Step 7: 写失败的测试 `server/internal/pb/pb_test.go`**
+- [x] **Step 7: 写失败的测试 `server/internal/pb/pb_test.go`**
 
 ```go
 package pb_test
@@ -349,25 +355,25 @@ func TestSessionTicketRoundTrip(t *testing.T) {
 }
 ```
 
-- [ ] **Step 8: 运行测试，确认失败**
+- [x] **Step 8: 运行测试，确认失败**
 
 Run: `cd server && go test ./internal/pb/`
 
 Expected: FAIL，错误信息包含 `package desk/server/internal/pb/desk/v1 is not in std` 或 `no required module provides package`。
 
-- [ ] **Step 9: 生成 Go 代码**
+- [x] **Step 9: 生成 Go 代码**
 
 Run: `make tools && make proto`
 
 Expected: 出现 `server/internal/pb/desk/v1/common.pb.go` 和 `server/internal/pb/desk/v1/ticket.pb.go`。
 
-- [ ] **Step 10: 运行测试，确认通过**
+- [x] **Step 10: 运行测试，确认通过**
 
 Run: `cd server && go mod tidy && go test ./internal/pb/`
 
 Expected: `ok  	desk/server/internal/pb`
 
-- [ ] **Step 11: Commit**
+- [x] **Step 11: Commit**
 
 ```bash
 git add proto server
@@ -386,7 +392,7 @@ git commit -m "feat(proto): add common and ticket messages with Go bindings"
 - Create: `server/internal/pb/desk/v1/signal.pb.go`、`channel.pb.go`（由命令生成）
 - Modify: `server/internal/pb/pb_test.go`
 
-- [ ] **Step 1: 写 `proto/desk/v1/signal.proto`**
+- [x] **Step 1: 写 `proto/desk/v1/signal.proto`**
 
 ```protobuf
 syntax = "proto3";
@@ -563,7 +569,7 @@ message AgentStatus {
 }
 ```
 
-- [ ] **Step 2: 写 `proto/desk/v1/channel.proto`**
+- [x] **Step 2: 写 `proto/desk/v1/channel.proto`**
 
 ```protobuf
 syntax = "proto3";
@@ -698,13 +704,13 @@ message KeyEvent {
 }
 ```
 
-- [ ] **Step 3: 检查协议定义**
+- [x] **Step 3: 检查协议定义**
 
 Run: `make proto-lint`
 
 Expected: 没有任何输出，退出码 0。
 
-- [ ] **Step 4: 在 `server/internal/pb/pb_test.go` 末尾追加失败的测试**
+- [x] **Step 4: 在 `server/internal/pb/pb_test.go` 末尾追加失败的测试**
 
 ```go
 func TestSignalMessageOneof(t *testing.T) {
@@ -756,25 +762,25 @@ func TestInputEventCarriesDesktopEpoch(t *testing.T) {
 }
 ```
 
-- [ ] **Step 5: 运行测试，确认失败**
+- [x] **Step 5: 运行测试，确认失败**
 
 Run: `cd server && go test ./internal/pb/`
 
 Expected: FAIL，错误信息包含 `undefined: deskv1.SignalMessage`。
 
-- [ ] **Step 6: 重新生成 Go 代码**
+- [x] **Step 6: 重新生成 Go 代码**
 
 Run: `make proto`
 
 Expected: 出现 `server/internal/pb/desk/v1/signal.pb.go` 和 `channel.pb.go`。
 
-- [ ] **Step 7: 运行测试，确认通过**
+- [x] **Step 7: 运行测试，确认通过**
 
 Run: `cd server && go test ./internal/pb/`
 
 Expected: `ok  	desk/server/internal/pb`
 
-- [ ] **Step 8: Commit**
+- [x] **Step 8: Commit**
 
 ```bash
 git add proto server
@@ -792,7 +798,7 @@ git commit -m "feat(proto): add signal and channel messages"
 - Create: `core/crates/proto/src/lib.rs`
 - Test: `core/crates/proto/tests/roundtrip.rs`
 
-- [ ] **Step 1: 写 `core/Cargo.toml`**
+- [x] **Step 1: 写 `core/Cargo.toml`**
 
 ```toml
 [workspace]
@@ -805,7 +811,7 @@ edition = "2024"
 publish = false
 ```
 
-- [ ] **Step 2: 写 `core/crates/proto/Cargo.toml`**
+- [x] **Step 2: 写 `core/crates/proto/Cargo.toml`**
 
 ```toml
 [package]
@@ -819,7 +825,7 @@ publish.workspace = true
 [build-dependencies]
 ```
 
-- [ ] **Step 3: 添加依赖**
+- [x] **Step 3: 添加依赖**
 
 ```bash
 cd core/crates/proto && cargo add prost && cargo add --build prost-build protoc-bin-vendored
@@ -827,7 +833,7 @@ cd core/crates/proto && cargo add prost && cargo add --build prost-build protoc-
 
 Expected: `Cargo.toml` 的 `[dependencies]` 里出现 `prost`，`[build-dependencies]` 里出现 `prost-build` 和 `protoc-bin-vendored`。`prost` 和 `prost-build` 的主次版本号必须相同（例如都是 0.14）；不同的话，把较新的那个改成与另一个一致。
 
-- [ ] **Step 4: 写失败的测试 `core/crates/proto/tests/roundtrip.rs`**
+- [x] **Step 4: 写失败的测试 `core/crates/proto/tests/roundtrip.rs`**
 
 ```rust
 use desk_proto::prost::Message;
@@ -880,7 +886,7 @@ fn signal_message_oneof_round_trip() {
 }
 ```
 
-- [ ] **Step 5: 写一个空的 `core/crates/proto/src/lib.rs`，运行测试，确认失败**
+- [x] **Step 5: 写一个空的 `core/crates/proto/src/lib.rs`，运行测试，确认失败**
 
 `core/crates/proto/src/lib.rs`：
 
@@ -892,7 +898,7 @@ Run: `cd core && cargo test -p desk-proto`
 
 Expected: 编译失败，错误信息包含 `unresolved import `desk_proto::prost`` 或 `could not find `v1` in `desk_proto``。
 
-- [ ] **Step 6: 写 `core/crates/proto/build.rs`**
+- [x] **Step 6: 写 `core/crates/proto/build.rs`**
 
 ```rust
 //! 构建时由 `proto/` 生成 Rust 代码。
@@ -917,7 +923,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- [ ] **Step 7: 写 `core/crates/proto/src/lib.rs`**
+- [x] **Step 7: 写 `core/crates/proto/src/lib.rs`**
 
 ```rust
 //! 由 `proto/` 生成的消息类型。
@@ -933,13 +939,13 @@ pub mod v1 {
 }
 ```
 
-- [ ] **Step 8: 运行测试，确认通过**
+- [x] **Step 8: 运行测试，确认通过**
 
 Run: `cd core && cargo test -p desk-proto`
 
 Expected: `test result: ok. 2 passed`
 
-- [ ] **Step 9: Commit**
+- [x] **Step 9: Commit**
 
 `Cargo.lock` 要提交，因为这个 workspace 最终产出可执行文件。
 
@@ -958,7 +964,7 @@ git commit -m "feat(core): add workspace and desk-proto crate"
 
 这个包只负责三件事：管理签名密钥、给票据签名、验签。票据里填什么内容由 1c 的会话模块决定。
 
-- [ ] **Step 1: 写失败的测试 `server/internal/ticket/ticket_test.go`**
+- [x] **Step 1: 写失败的测试 `server/internal/ticket/ticket_test.go`**
 
 ```go
 package ticket
@@ -1143,13 +1149,13 @@ func TestLoadOrCreateSignerRejectsCorruptFile(t *testing.T) {
 }
 ```
 
-- [ ] **Step 2: 运行测试，确认失败**
+- [x] **Step 2: 运行测试，确认失败**
 
 Run: `cd server && go test ./internal/ticket/`
 
 Expected: FAIL，错误信息包含 `undefined: NewSignerFromSeed`。
 
-- [ ] **Step 3: 写实现 `server/internal/ticket/ticket.go`**
+- [x] **Step 3: 写实现 `server/internal/ticket/ticket.go`**
 
 ```go
 // Package ticket 管理票据签名密钥，并对会话票据签名和验签。
@@ -1311,13 +1317,13 @@ func validate(t *deskv1.SessionTicket) error {
 }
 ```
 
-- [ ] **Step 4: 运行测试，确认通过**
+- [x] **Step 4: 运行测试，确认通过**
 
 Run: `cd server && go test ./internal/ticket/`
 
 Expected: `ok  	desk/server/internal/ticket`
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add server
@@ -1336,7 +1342,7 @@ git commit -m "feat(server): sign and verify session tickets"
 - Create: `core/crates/auth/src/lib.rs`
 - Create: `core/crates/auth/src/ticket.rs`
 
-- [ ] **Step 1: 把 `desk-auth` 加进 workspace**
+- [x] **Step 1: 把 `desk-auth` 加进 workspace**
 
 `core/Cargo.toml` 的 `members` 改为：
 
@@ -1344,7 +1350,7 @@ git commit -m "feat(server): sign and verify session tickets"
 members = ["crates/proto", "crates/auth"]
 ```
 
-- [ ] **Step 2: 写 `core/crates/auth/Cargo.toml`**
+- [x] **Step 2: 写 `core/crates/auth/Cargo.toml`**
 
 ```toml
 [package]
@@ -1359,7 +1365,7 @@ desk-proto = { path = "../proto" }
 [dev-dependencies]
 ```
 
-- [ ] **Step 3: 添加依赖**
+- [x] **Step 3: 添加依赖**
 
 ```bash
 cd core/crates/auth \
@@ -1372,7 +1378,7 @@ cd core/crates/auth \
 
 Expected: 命令成功，`Cargo.toml` 里出现这些依赖。`ed25519-dalek` 必须是 2.x，`rand_core` 必须是 0.6.x，两者要配套。
 
-- [ ] **Step 4: 写 `core/crates/auth/src/lib.rs`**
+- [x] **Step 4: 写 `core/crates/auth/src/lib.rs`**
 
 ```rust
 //! 设备密钥与票据校验。设计 4.1 节和 4.5 节。
@@ -1385,7 +1391,7 @@ pub use ticket::{
 };
 ```
 
-- [ ] **Step 5: 写带失败测试的 `core/crates/auth/src/ticket.rs`**
+- [x] **Step 5: 写带失败测试的 `core/crates/auth/src/ticket.rs`**
 
 先只写常量、类型和测试，`accept` 留空实现，让测试能编译并失败。
 
@@ -1615,13 +1621,13 @@ mod tests {
 }
 ```
 
-- [ ] **Step 6: 运行测试，确认失败**
+- [x] **Step 6: 运行测试，确认失败**
 
 Run: `cd core && cargo test -p desk-auth`
 
 Expected: 编译通过，多数测试 FAIL。例如 `accepts_a_valid_ticket` 报 `valid ticket: Malformed`。
 
-- [ ] **Step 7: 实现 `accept`**
+- [x] **Step 7: 实现 `accept`**
 
 把 `core/crates/auth/src/ticket.rs` 里 `impl TicketVerifier` 中的 `accept` 整个方法替换为下面两个方法：
 
@@ -1692,13 +1698,13 @@ Expected: 编译通过，多数测试 FAIL。例如 `accepts_a_valid_ticket` 报
     }
 ```
 
-- [ ] **Step 8: 运行测试，确认通过**
+- [x] **Step 8: 运行测试，确认通过**
 
 Run: `cd core && cargo test -p desk-auth`
 
 Expected: `test result: ok. 10 passed`。可能有 `boot_baseline_ms`、`seen`、`REPLAY_RETENTION_MS` 未使用的警告，Task 7 会用到它们。
 
-- [ ] **Step 9: Commit**
+- [x] **Step 9: Commit**
 
 ```bash
 git add core
@@ -1714,7 +1720,7 @@ git commit -m "feat(core): verify ticket signature, fields, device and time wind
 **Files:**
 - Modify: `core/crates/auth/src/ticket.rs`
 
-- [ ] **Step 1: 让已有测试使用启动基准时间**
+- [x] **Step 1: 让已有测试使用启动基准时间**
 
 规则 4 生效后，没有设置启动基准时间的校验器会拒绝所有票据，所以先改测试辅助函数。把 `tests` 模块里的 `verifier` 函数替换为：
 
@@ -1731,7 +1737,7 @@ git commit -m "feat(core): verify ticket signature, fields, device and time wind
     }
 ```
 
-- [ ] **Step 2: 在 `tests` 模块末尾追加失败的测试**
+- [x] **Step 2: 在 `tests` 模块末尾追加失败的测试**
 
 ```rust
     fn ticket_with_id(id: u8) -> SessionTicket {
@@ -1832,13 +1838,13 @@ git commit -m "feat(core): verify ticket signature, fields, device and time wind
     }
 ```
 
-- [ ] **Step 3: 运行测试，确认失败**
+- [x] **Step 3: 运行测试，确认失败**
 
 Run: `cd core && cargo test -p desk-auth`
 
 Expected: 编译失败，错误信息包含 `no method named `set_boot_baseline_once``。
 
-- [ ] **Step 4: 实现启动基准时间和防重放**
+- [x] **Step 4: 实现启动基准时间和防重放**
 
 在 `impl TicketVerifier` 中，把 Task 6 写的 `accept` 方法替换为下面这一组方法（`check` 方法保持不变，下一步再改）：
 
@@ -1887,7 +1893,7 @@ Expected: 编译失败，错误信息包含 `no method named `set_boot_baseline_
     }
 ```
 
-- [ ] **Step 5: 在 `check` 里加入规则 4**
+- [x] **Step 5: 在 `check` 里加入规则 4**
 
 在 `check` 方法末尾，把最后一行 `Ok(ticket)` 替换为：
 
@@ -1902,13 +1908,13 @@ Expected: 编译失败，错误信息包含 `no method named `set_boot_baseline_
         Ok(ticket)
 ```
 
-- [ ] **Step 6: 运行测试，确认通过**
+- [x] **Step 6: 运行测试，确认通过**
 
 Run: `cd core && cargo test -p desk-auth`
 
 Expected: `test result: ok. 19 passed`，没有未使用的警告。
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 git add core
@@ -1926,7 +1932,7 @@ Go 用固定的种子生成一组签名票据，写进 `proto/testdata/tickets.j
 - Create: `proto/testdata/tickets.json`（由测试生成）
 - Test: `core/crates/auth/tests/vectors.rs`
 
-- [ ] **Step 1: 写失败的 Rust 测试 `core/crates/auth/tests/vectors.rs`**
+- [x] **Step 1: 写失败的 Rust 测试 `core/crates/auth/tests/vectors.rs`**
 
 ```rust
 //! 读取 Go 生成的跨语言测试向量，确认 Rust 的校验结果与预期一致。
@@ -2001,13 +2007,13 @@ fn rust_agrees_with_the_go_generated_vectors() {
 }
 ```
 
-- [ ] **Step 2: 运行测试，确认失败**
+- [x] **Step 2: 运行测试，确认失败**
 
 Run: `cd core && cargo test -p desk-auth --test vectors`
 
 Expected: FAIL，错误信息包含 `read` 和 `No such file or directory`。
 
-- [ ] **Step 3: 写 Go 的向量生成与核对测试 `server/internal/ticket/vectors_test.go`**
+- [x] **Step 3: 写 Go 的向量生成与核对测试 `server/internal/ticket/vectors_test.go`**
 
 ```go
 package ticket
@@ -2228,25 +2234,25 @@ func TestVectorsMatchGoVerify(t *testing.T) {
 }
 ```
 
-- [ ] **Step 4: 运行 Go 测试，确认因为文件不存在而失败**
+- [x] **Step 4: 运行 Go 测试，确认因为文件不存在而失败**
 
 Run: `cd server && go test ./internal/ticket/ -run TestVectors`
 
 Expected: FAIL，`TestVectorsFile` 报 `read vectors (run with UPDATE_VECTORS=1 to create the file)`；`TestVectorsMatchGoVerify` PASS。
 
-- [ ] **Step 5: 生成测试向量文件**
+- [x] **Step 5: 生成测试向量文件**
 
 Run: `cd server && UPDATE_VECTORS=1 go test ./internal/ticket/ -run TestVectorsFile`
 
 Expected: `ok  	desk/server/internal/ticket`，并且出现 `proto/testdata/tickets.json`，里面有 15 个向量。
 
-- [ ] **Step 6: 不带环境变量再跑一遍 Go 测试，确认通过**
+- [x] **Step 6: 不带环境变量再跑一遍 Go 测试，确认通过**
 
 Run: `cd server && go test ./internal/ticket/`
 
 Expected: `ok  	desk/server/internal/ticket`
 
-- [ ] **Step 7: 运行 Rust 测试，确认通过**
+- [x] **Step 7: 运行 Rust 测试，确认通过**
 
 Run: `cd core && cargo test -p desk-auth --test vectors`
 
@@ -2254,7 +2260,7 @@ Expected: `test result: ok. 1 passed`
 
 如果某个向量的结果与预期不符，说明 Go 的签发和 Rust 的校验对格式的理解不一致。先确认两边的 `SignContext` / `TICKET_SIGN_CONTEXT` 相同，再对照 `ticket.proto` 的字段编号，不要修改预期值来让测试通过。
 
-- [ ] **Step 8: Commit**
+- [x] **Step 8: Commit**
 
 ```bash
 git add proto/testdata server core
@@ -2271,7 +2277,7 @@ git commit -m "test: add cross-language ticket vectors"
 - Create: `core/crates/auth/src/device_key.rs`
 - Modify: `core/crates/auth/src/lib.rs`
 
-- [ ] **Step 1: 写带失败测试的 `core/crates/auth/src/device_key.rs`**
+- [x] **Step 1: 写带失败测试的 `core/crates/auth/src/device_key.rs`**
 
 这一步只实现密钥的生成和公钥导出。签名、保存、读取三个方法先不写，测试会因为找不到它们而编译失败。
 
@@ -2393,7 +2399,7 @@ mod tests {
 }
 ```
 
-- [ ] **Step 2: 在 `core/crates/auth/src/lib.rs` 里导出**
+- [x] **Step 2: 在 `core/crates/auth/src/lib.rs` 里导出**
 
 把 `lib.rs` 的内容替换为：
 
@@ -2410,13 +2416,13 @@ pub use ticket::{
 };
 ```
 
-- [ ] **Step 3: 运行测试，确认失败**
+- [x] **Step 3: 运行测试，确认失败**
 
 Run: `cd core && cargo test -p desk-auth device_key`
 
 Expected: 编译失败，错误信息包含 ``no method named `sign_signal_challenge` found`` 和 ``no function or associated item named `load` found``。
 
-- [ ] **Step 4: 实现三个方法**
+- [x] **Step 4: 实现三个方法**
 
 在 `device_key.rs` 的 `impl DeviceKey` 里，`public_key_bytes` 方法之后加入：
 
@@ -2460,13 +2466,13 @@ Expected: 编译失败，错误信息包含 ``no method named `sign_signal_chall
     }
 ```
 
-- [ ] **Step 5: 运行测试，确认通过**
+- [x] **Step 5: 运行测试，确认通过**
 
 Run: `cd core && cargo test -p desk-auth`
 
 Expected: 全部通过。单元测试 26 个（Windows 上 25 个），`vectors` 测试 1 个。
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add core
@@ -2483,7 +2489,7 @@ git commit -m "feat(core): add device key generation, storage and challenge sign
 - Create: `core/crates/auth/src/bin/desk-ticket-verify.rs`
 - Test: `core/crates/auth/tests/cli.rs`
 
-- [ ] **Step 1: 写失败的测试 `core/crates/auth/tests/cli.rs`**
+- [x] **Step 1: 写失败的测试 `core/crates/auth/tests/cli.rs`**
 
 ```rust
 //! 用测试向量驱动命令行工具 `desk-ticket-verify`。
@@ -2567,13 +2573,13 @@ fn reports_a_missing_argument() {
 }
 ```
 
-- [ ] **Step 2: 运行测试，确认失败**
+- [x] **Step 2: 运行测试，确认失败**
 
 Run: `cd core && cargo test -p desk-auth --test cli`
 
 Expected: 编译失败，错误信息包含 `environment variable `CARGO_BIN_EXE_desk-ticket-verify` not defined`。
 
-- [ ] **Step 3: 写实现 `core/crates/auth/src/bin/desk-ticket-verify.rs`**
+- [x] **Step 3: 写实现 `core/crates/auth/src/bin/desk-ticket-verify.rs`**
 
 ```rust
 //! 校验一张签名票据，把票据内容打印出来。
@@ -2667,13 +2673,13 @@ fn parse_ms(name: &str, value: &str) -> Result<i64, String> {
 }
 ```
 
-- [ ] **Step 4: 运行测试，确认通过**
+- [x] **Step 4: 运行测试，确认通过**
 
 Run: `cd core && cargo test -p desk-auth --test cli`
 
 Expected: `test result: ok. 3 passed`
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add core
@@ -2686,7 +2692,7 @@ git commit -m "feat(core): add desk-ticket-verify command line tool"
 
 **Files:** 无新增。
 
-- [ ] **Step 1: 跑全部检查**
+- [x] **Step 1: 跑全部检查**
 
 Run: `make test`
 
@@ -2694,15 +2700,15 @@ Expected: 三段都成功：
 
 ```
 cd proto && buf lint
-cd server && go test ./...
+cd server && go test -count=1 ./...
 ok  	desk/server/internal/pb	...
 ok  	desk/server/internal/ticket	...
-cd core && cargo test --workspace
+cd core && cargo test --locked --workspace
 ...
 test result: ok. ...
 ```
 
-- [ ] **Step 2: 检查代码格式和静态检查**
+- [x] **Step 2: 检查代码格式和静态检查**
 
 Run: `cd server && gofmt -l . && go vet ./...`
 
@@ -2712,13 +2718,13 @@ Run: `cd core && cargo fmt --all --check && cargo clippy --workspace --all-targe
 
 Expected: 都没有报错。`cargo fmt --check` 报出差异时，执行 `cargo fmt --all` 后重新检查。
 
-- [ ] **Step 3: 确认生成的 Go 代码与协议定义一致**
+- [x] **Step 3: 确认生成的 Go 代码与协议定义一致**
 
 Run: `make proto && git status --short server/internal/pb`
 
 Expected: 没有输出，说明提交进仓库的生成代码是最新的。
 
-- [ ] **Step 4: 如果前两步改动了文件，提交**
+- [x] **Step 4: 如果前两步改动了文件，提交**（检查没有产生改动，跳过提交）
 
 ```bash
 git add -A server core
