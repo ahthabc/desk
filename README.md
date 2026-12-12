@@ -42,14 +42,16 @@ require_totp: true
 
 `origin` 填浏览器访问服务的 HTTPS 源，不含路径或末尾斜杠。国际化域名请填写 ASCII 形式。使用本机反向代理终止 TLS 时，可配置 `tls: {enabled: false}`，并改用 `listen: 127.0.0.1:8080`。审计默认记录 TCP 对端地址。仅当代理会覆盖客户端传入的 `X-Real-IP`，且后端只对可信代理开放时，才把 `trusted_proxy` 设为该代理的回环 IP。
 
-使用同一服务账户执行以下命令。首次初始化创建超级管理员，从终端读取 12–128 字节的密码。后续启动直接运行 `serve`。备份和恢复时同时保留数据库与三把密钥。Unix 下三把密钥都须使用普通文件，权限设为 `0600`。
+使用同一服务账户执行以下命令。首次部署时由一个进程运行 `admin init` 创建超级管理员。终端会隐藏输入，密码须为 12–128 字节的 UTF-8 文本。初始化成功后只需运行 `serve`。
+
+备份和恢复时请一起保留数据库和三把密钥。密钥文件须为普通文件，Unix 权限设为 `0600`。启动时缺少密钥会报错，请恢复原文件。
 
 ```sh
 server/bin/desk-server admin init -config /etc/desk/desk.yaml -username admin
 server/bin/desk-server serve -config /etc/desk/desk.yaml
 ```
 
-初始配置默认要求 TOTP。Web 认证请求须带匹配的 `Origin`。第一次调用 `POST /api/auth/login` 发送 `username`、`password` 和 `client`（`web` 或 `desktop`）。收到 `step=setup` 后，把 `challengeToken` 交给 `POST /api/auth/totp/setup`，用验证器添加返回的 `uri`。再把新挑战和验证码 `code` 发到 `POST /api/auth/totp/activate`。以后收到 `step=totp` 时用 `POST /api/auth/login/totp`。管理接口使用 `Authorization: Bearer <accessToken>`。数据库中的设置优先于 YAML 初始值。
+初始配置默认要求 TOTP。Web 认证请求须带匹配的 `Origin`。第一次调用 `POST /api/auth/login` 发送 `username`、`password` 和 `client`（`web` 或 `desktop`）。收到 `step=setup` 后，把 `challengeToken` 交给 `POST /api/auth/totp/setup`，用验证器添加返回的 `uri`。再把新挑战和验证码 `code` 发到 `POST /api/auth/totp/activate`。以后收到 `step=totp` 时用 `POST /api/auth/login/totp`。管理接口使用 `Authorization: Bearer <accessToken>`。`require_totp` 采用首次成功创建超级管理员时的配置。以后以数据库中的设置为准，修改 YAML 后重启不会覆盖它。
 
 数据库驱动也可以选择 `postgres` 或 `mysql`，并在 `database.dsn` 配置连接串。以下命令在临时环境运行同一组 Go 测试。后两条需要 Docker 和 OpenSSL，脚本会新建并清理各自的数据库容器。
 
@@ -73,7 +75,7 @@ server/bin/desk-server serve -config /etc/desk/desk.yaml
 
 ## 接入签发与验票
 
-- 服务端调用 `ticket.LoadOrCreateSigner` 加载签名密钥，用 `Signer.Sign` 签发有效期固定为 60,000 毫秒的票据。`ticket.Verify` 只核实签名并解码，设备端还要检查目标、时间窗口和使用状态。
+- 首次初始化用 `ticket.LoadOrCreateSigner` 加载或创建签名密钥，正常启动用 `ticket.LoadSigner` 只读加载。`Signer.Sign` 签发的票据有效期固定为 60,000 毫秒。`ticket.Verify` 只核实签名并解码，设备端还要检查目标、时间窗口和使用状态。
 - 密钥放在仅服务账户能写入的目录。服务端首次创建签名密钥需要文件系统支持硬链接。Unix 下两种私钥均以 `0600` 创建，发布后还会同步所在目录。若目录同步报错，密钥文件可能已经写入，重试前应先检查已有文件。Windows 设备密钥的目录 ACL 与 DPAPI 加密留到系统服务阶段实现。
 - 被控端在同一进程内为每台设备保留一个 `TicketVerifier`。首次通过信令认证后，用 `AuthOk.server_time_ms` 调用 `set_boot_baseline_once`。信令重连时保留原实例与基准时间。
 - 只读检查用 `check`。预留会话用 `accept_if`，在回调内根据验签后的票据检查桌面、重连条件与名额，并完成预留。回调成功才消耗票据。校正时间回拨时，过期判断仍以历次清理时间的最大值为下限。

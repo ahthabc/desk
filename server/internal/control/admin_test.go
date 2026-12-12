@@ -76,11 +76,19 @@ func TestAdminUserLifecycle(t *testing.T) {
 	if logs["total"] != float64(6) {
 		t.Fatal(logs)
 	}
+	reset := request(t, s, "GET", "/api/admin/audit-logs?action=user.reset_password", token, nil, 200)
+	if reset["total"] != float64(1) {
+		t.Fatal("missing password reset audit")
+	}
+	event := reset["items"].([]any)[0].(map[string]any)
+	if event["before"] == event["after"] {
+		t.Fatal("password reset audit summaries are identical")
+	}
 	raw, err := json.Marshal([]any{u, detail, all, logs})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, secret := range []string{stored.PasswordHash, testPassword, "encrypted-example", "passwordHash", "totpSecret"} {
+	for _, secret := range []string{stored.PasswordHash, current.PasswordHash, testPassword, "encrypted-example", "passwordHash", "totpSecret"} {
 		if strings.Contains(string(raw), secret) {
 			t.Fatal("returned credentials in a response or audit log")
 		}

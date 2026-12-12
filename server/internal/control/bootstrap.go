@@ -16,7 +16,17 @@ import (
 
 const adminInitializedSetting = "admin_initialized"
 
+// InitAdmin 保留数据库现有的 TOTP 设置。
 func InitAdmin(db *gorm.DB, username, password string) error {
+	return initAdmin(db, username, password, nil)
+}
+
+// InitAdminWithTOTP 在首次成功初始化时写入当次配置，覆盖空库迁移的临时值。
+func InitAdminWithTOTP(db *gorm.DB, username, password string, required bool) error {
+	return initAdmin(db, username, password, &required)
+}
+
+func initAdmin(db *gorm.DB, username, password string, required *bool) error {
 	name, err := normalizeUsername(username)
 	if err != nil {
 		return err
@@ -35,6 +45,11 @@ func InitAdmin(db *gorm.DB, username, password string) error {
 		}
 		if err := tx.Create(&Setting{Key: adminInitializedSetting, Value: "true"}).Error; err != nil {
 			return err
+		}
+		if required != nil {
+			if err := setRequireTOTP(tx, *required); err != nil {
+				return err
+			}
 		}
 		return tx.Create(&User{ID: randomID(), Username: name, Role: "super_admin", PasswordHash: hash, Version: 1}).Error
 	})

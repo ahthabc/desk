@@ -21,13 +21,19 @@ func TestHTTPControlFlow(t *testing.T) {
 		}
 		setup := request(t, s, "POST", "/api/auth/totp/setup", "", map[string]any{"challengeToken": login["challengeToken"]}, 200)
 		secret := setup["secret"].(string)
-		session := request(t, s, "POST", "/api/auth/totp/activate", "", map[string]any{
+		session, response := requestWithRecorder(t, s, "POST", "/api/auth/totp/activate", "", map[string]any{
 			"challengeToken": setup["challengeToken"], "code": authOTP(t, secret, s.Now()),
 		}, 200)
 		access := session["accessToken"].(string)
 		private = append(private, secret, access, login["challengeToken"].(string), setup["challengeToken"].(string))
 		if client == "desktop" {
 			private = append(private, session["refreshToken"].(string))
+		} else {
+			cookies := response.Result().Cookies()
+			if len(cookies) != 1 || cookies[0].Name != refreshCookie || cookies[0].Value == "" {
+				t.Fatal("未收到 Web 刷新 Cookie")
+			}
+			private = append(private, cookies[0].Value)
 		}
 		return access
 	}
@@ -93,8 +99,9 @@ func TestHTTPControlFlow(t *testing.T) {
 	for _, row := range auditItems {
 		entry := row.(map[string]any)
 		action := entry["action"].(string)
+		object, ok := entry["object"].(string)
 		if pending[action] == 0 || entry["actorId"] != actor || entry["atMs"] != float64(s.Now().UnixMilli()) ||
-			entry["ip"] != "192.0.2.1" || entry["object"] == "" {
+			entry["ip"] != "192.0.2.1" || !ok || object == "" {
 			t.Fatal("管理写入的审计记录不完整或重复")
 		}
 		pending[action]--

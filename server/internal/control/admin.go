@@ -64,7 +64,7 @@ func passwordForAdmin(raw string) (string, error) {
 	return hashPassword(raw)
 }
 
-func userSummary(u User) any {
+func userSummary(u User) map[string]any {
 	return map[string]any{"username": u.Username, "role": u.Role, "disabled": u.Disabled, "totpBound": u.TOTPSecret != ""}
 }
 
@@ -189,7 +189,11 @@ func changeUser(c *Call, action string) (any, error) {
 	if err := c.DB.Save(&u).Error; err != nil {
 		return nil, err
 	}
-	c.Audit("user."+action, u.ID, userSummary(before), userSummary(u))
+	after := userSummary(u)
+	if action == "reset_password" {
+		after["passwordReset"] = true
+	}
+	c.Audit("user."+action, u.ID, userSummary(before), after)
 	c.Changed()
 	return u, nil
 }
@@ -213,7 +217,7 @@ func settings(c *Call) (any, error) {
 		return nil, fail(400, "需要 requireTotp")
 	}
 	after := *in.RequireTOTP
-	if err = c.DB.Save(&Setting{Key: "require_totp", Value: strconv.FormatBool(after)}).Error; err != nil {
+	if err = setRequireTOTP(c.DB, after); err != nil {
 		return nil, err
 	}
 	updated := map[string]bool{"requireTotp": after}

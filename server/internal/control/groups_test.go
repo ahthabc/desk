@@ -61,7 +61,9 @@ func TestGroupReferencesAndRoles(t *testing.T) {
 	dg := DeviceGroup{ID: randomID(), Name: "Lab"}
 	policy := Policy{ID: randomID(), SubjectType: "user_group", SubjectID: ug.ID, TargetType: "device_group", TargetID: dg.ID, Permission: "view"}
 	token := EnrollmentToken{ID: randomID(), GroupID: dg.ID, TokenHash: digest(randomToken()), ExpiresAtMS: s.Now().UnixMilli() + 60000, MaxUses: 1}
-	for _, row := range []any{&ug, &dg, &policy, &token} {
+	expired := EnrollmentToken{ID: randomID(), GroupID: dg.ID, TokenHash: digest(randomToken()), ExpiresAtMS: s.Now().UnixMilli(), MaxUses: 1}
+	exhausted := EnrollmentToken{ID: randomID(), GroupID: dg.ID, TokenHash: digest(randomToken()), ExpiresAtMS: token.ExpiresAtMS, MaxUses: 1, Uses: 1}
+	for _, row := range []any{&ug, &dg, &policy, &token, &expired, &exhausted} {
 		if err := s.DB.Create(row).Error; err != nil {
 			t.Fatal(err)
 		}
@@ -82,8 +84,11 @@ func TestGroupReferencesAndRoles(t *testing.T) {
 		t.Fatal(err)
 	}
 	request(t, s, "DELETE", devices+dg.ID, super, nil, 200)
-	if err := s.DB.First(&token).Error; err != nil || token.GroupID != "" {
-		t.Fatal("revoked token still references deleted group", err)
+	for kind, id := range map[string]string{"revoked": token.ID, "expired": expired.ID, "exhausted": exhausted.ID} {
+		var stored EnrollmentToken
+		if err := s.DB.First(&stored, "id = ?", id).Error; err != nil || stored.GroupID != "" {
+			t.Fatal(kind, "token missing or still references deleted group", err)
+		}
 	}
 }
 

@@ -84,7 +84,7 @@ func run(args []string, in *os.File) error {
 		if err != nil {
 			return err
 		}
-		return control.InitAdmin(s.DB, user, password)
+		return control.InitAdminWithTOTP(s.DB, user, password, c.RequireTOTP)
 	}
 	srv := http.Server{
 		Addr:              c.Listen,

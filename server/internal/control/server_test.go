@@ -64,6 +64,12 @@ func accessFor(t *testing.T, s *Server, u User) string {
 }
 func request(t *testing.T, s *Server, method, path, bearer string, body any, want int) map[string]any {
 	t.Helper()
+	data, _ := requestWithRecorder(t, s, method, path, bearer, body, want)
+	return data
+}
+
+func requestWithRecorder(t *testing.T, s *Server, method, path, bearer string, body any, want int) (map[string]any, *httptest.ResponseRecorder) {
+	t.Helper()
 	var raw []byte
 	if body != nil {
 		var err error
@@ -90,9 +96,9 @@ func request(t *testing.T, s *Server, method, path, bearer string, body any, wan
 		t.Fatalf("%s %s: got %d/%d %s, want %d: %v", method, path, w.Code, out.Code, out.Message, want, err)
 	}
 	if m, ok := out.Data.(map[string]any); ok {
-		return m
+		return m, w
 	}
-	return map[string]any{}
+	return map[string]any{}, w
 }
 
 func TestWriteRollback(t *testing.T) {

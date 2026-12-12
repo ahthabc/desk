@@ -9,6 +9,7 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pquerna/otp/totp"
 	"golang.org/x/crypto/argon2"
@@ -24,6 +25,9 @@ func hashPassword(password string) (string, error) {
 	if len(password) < 12 || len(password) > 128 {
 		return "", errors.New("password must be 12–128 bytes")
 	}
+	if !utf8.ValidString(password) {
+		return "", errors.New("password must be valid UTF-8")
+	}
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
@@ -37,9 +41,13 @@ func verifyPassword(encoded, password string) bool {
 	raw, prefix := strings.CutPrefix(encoded, phcPrefix)
 	a, b, ok := strings.Cut(raw, "$")
 	enc := base64.RawStdEncoding.Strict()
+	// Strict 仍会跳过 CR/LF，解码前先核对无填充编码长度。
+	if !prefix || !ok || len(a) != enc.EncodedLen(16) || len(b) != enc.EncodedLen(32) || len(password) > 128 {
+		return false
+	}
 	salt, e1 := enc.DecodeString(a)
 	hash, e2 := enc.DecodeString(b)
-	if !prefix || !ok || e1 != nil || e2 != nil || len(salt) != 16 || len(hash) != 32 || len(password) > 128 {
+	if e1 != nil || e2 != nil || len(salt) != 16 || len(hash) != 32 {
 		return false
 	}
 	return subtle.ConstantTimeCompare(derive(password, salt), hash) == 1

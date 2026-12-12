@@ -18,6 +18,9 @@ func TestPasswordFormat(t *testing.T) {
 	if verifyPassword(a, "wrong") || verifyPassword("bad", password) || verifyPassword(a+"x", password) {
 		t.Fatal("malformed password hash accepted")
 	}
+	if verifyPassword(phcPrefix+"\r"+strings.TrimPrefix(a, phcPrefix), password) || verifyPassword(a+"\n", password) {
+		t.Fatal("accepted line breaks in PHC salt or digest")
+	}
 	for _, n := range []int{11, 12, 128, 129} {
 		_, err := hashPassword(strings.Repeat("a", n))
 		if (err == nil) != (n == 12 || n == 128) {
@@ -47,12 +50,16 @@ func TestEncryptedTOTP(t *testing.T) {
 		t.Fatal("tampered ciphertext")
 	}
 	// RFC 6238 附录 B，SHA-1 测试向量 94287082 的末六位。
-	if step, ok := totpStep(secret, "287082", 59_000, 0); !ok || step != 1 {
-		t.Fatal("valid TOTP")
-	}
-	for _, tc := range [][2]int64{{59_000, 1}, {90_000, 0}} {
-		if _, ok := totpStep(secret, "287082", tc[0], tc[1]); ok {
-			t.Fatal("old TOTP accepted")
+	for _, now := range []int64{29_000, 59_000, 89_000} {
+		step, ok := totpStep(secret, "287082", now, 0)
+		if !ok || step != 1 {
+			t.Fatalf("valid step 1 rejected at %d", now)
 		}
+		if _, ok := totpStep(secret, "287082", now, step); ok {
+			t.Fatalf("replayed step 1 accepted at %d", now)
+		}
+	}
+	if _, ok := totpStep(secret, "287082", 90_000, 0); ok {
+		t.Fatal("old TOTP accepted")
 	}
 }

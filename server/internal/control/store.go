@@ -67,6 +67,11 @@ func migrate(db *gorm.DB, initial bool) error {
 	row := Setting{Key: "require_totp", Value: strconv.FormatBool(initial)}
 	return db.Where(&Setting{Key: row.Key}).FirstOrCreate(&row).Error
 }
+
+func setRequireTOTP(db *gorm.DB, required bool) error {
+	return db.Save(&Setting{Key: "require_totp", Value: strconv.FormatBool(required)}).Error
+}
+
 func requireTOTP(db *gorm.DB) (bool, error) {
 	var row Setting
 	if err := db.First(&row, &Setting{Key: "require_totp"}).Error; err != nil {

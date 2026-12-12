@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"gorm.io/gorm"
 )
 
 func TestInitAdmin(t *testing.T) {
@@ -22,6 +24,37 @@ func TestInitAdmin(t *testing.T) {
 		t.Fatal("wrong bootstrap account")
 	}
 }
+
+func TestInitAdminTOTPTransaction(t *testing.T) {
+	db := testDB(t)
+	reject := errors.New("reject user insert")
+	if err := db.Callback().Create().Before("gorm:create").Register("test:reject_user", func(tx *gorm.DB) {
+		if _, ok := tx.Statement.Dest.(*User); ok {
+			tx.AddError(reject)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := InitAdminWithTOTP(db, "root", testPassword, false); !errors.Is(err, reject) {
+		t.Fatal("expected user insert failure", err)
+	}
+	if required, err := requireTOTP(db); err != nil || !required {
+		t.Fatal("failed insert changed TOTP setting", err)
+	}
+	if err := db.Callback().Create().Remove("test:reject_user"); err != nil {
+		t.Fatal(err)
+	}
+	if err := InitAdminWithTOTP(db, "root", testPassword, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := InitAdminWithTOTP(db, "other", testPassword, true); err == nil {
+		t.Fatal("second init succeeded")
+	}
+	if required, err := requireTOTP(db); err != nil || required {
+		t.Fatal("expected TOTP setting from successful init", err)
+	}
+}
+
 func TestKeyRecovery(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "instance", "data")
 	c := Config{DataDir: dir, RequireTOTP: true, Origin: "https://desk.test"}
