@@ -89,6 +89,10 @@ func revokeEnrollmentToken(c *Call) (any, error) {
 	return nil, nil
 }
 
+func validDeviceText(value string, maxBytes int) bool {
+	return len(value) <= maxBytes && !strings.ContainsRune(value, '\x00')
+}
+
 func enrollDevice(c *Call) (any, error) {
 	var in struct {
 		PublicKey     string  `json:"publicKey"`
@@ -107,7 +111,9 @@ func enrollDevice(c *Call) (any, error) {
 	}
 	in.Hostname = strings.TrimSpace(in.Hostname)
 	in.OS = strings.TrimSpace(in.OS)
-	if in.Hostname == "" || len(in.Hostname) > 128 || in.OS == "" || len(in.OS) > 64 || len(in.OSVersion) > 64 || len(in.ClientVersion) > 64 {
+	if in.Hostname == "" || !validDeviceText(in.Hostname, 128) ||
+		in.OS == "" || !validDeviceText(in.OS, 64) ||
+		!validDeviceText(in.OSVersion, 64) || !validDeviceText(in.ClientVersion, 64) {
 		return nil, fail(400, "设备信息无效")
 	}
 	d := Device{ID: randomID(), Name: in.Hostname, Hostname: in.Hostname, OS: in.OS, OSVersion: in.OSVersion, ClientVersion: in.ClientVersion, PublicKey: hex.EncodeToString(key), State: "pending", Method: "approval", EnrolledAtMS: c.Now}
@@ -191,7 +197,7 @@ func withDevice(action string) func(*Call) (any, error) {
 				return nil, err
 			}
 			d.Name = strings.TrimSpace(in.Name)
-			if d.Name == "" || len(d.Name) > 128 {
+			if d.Name == "" || !validDeviceText(d.Name, 128) {
 				return nil, fail(400, "设备名称无效")
 			}
 		case "delete":

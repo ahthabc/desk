@@ -14,9 +14,17 @@ import (
 	"gorm.io/gorm"
 )
 
-func deviceInput(key byte, token string) map[string]any {
-	pub := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{key}, 32)).Public().(ed25519.PublicKey)
-	body := map[string]any{"hostname": "desk", "os": "macOS", "osVersion": "15", "clientVersion": "1", "publicKey": hex.EncodeToString(pub)}
+func testDevicePublicKey(t *testing.T) string {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hex.EncodeToString(pub)
+}
+
+func deviceInput(key, token string) map[string]any {
+	body := map[string]any{"hostname": "desk", "os": "macOS", "osVersion": "15", "clientVersion": "1", "publicKey": key}
 	if token != "" {
 		body["token"] = token
 	}
@@ -26,9 +34,8 @@ func deviceInput(key byte, token string) map[string]any {
 func TestPendingDeviceLifecycle(t *testing.T) {
 	s := testServer(t)
 	admin := accessFor(t, s, seedUser(t, s, "admin", "admin"))
-	body := deviceInput(1, "")
-	bad := deviceInput(1, "")
-	bad["publicKey"] = "00"
+	body := deviceInput(testDevicePublicKey(t), "")
+	bad := deviceInput("00", "")
 	request(t, s, "POST", "/api/device/enroll", "", bad, 400)
 	d := request(t, s, "POST", "/api/device/enroll", "", body, 200)
 	if d["state"] != "pending" || d["keyId"] != s.Signer.KeyID() || d["ticketPublicKey"] != hex.EncodeToString(s.Signer.PublicKey()) {
@@ -72,9 +79,11 @@ func TestEnrollmentTokenQuotaAndRollback(t *testing.T) {
 	out := request(t, s, "POST", tokens, admin, config, 200)
 	raw := out["token"].(string)
 	const enroll = "/api/device/enroll"
-	request(t, s, "POST", enroll, "", deviceInput(1, ""), 200)
+	pendingKey := testDevicePublicKey(t)
+	retryKey := testDevicePublicKey(t)
+	request(t, s, "POST", enroll, "", deviceInput(pendingKey, ""), 200)
 	// 已消耗一次条件更新的尝试在检测到重复公钥后必须回滚。
-	request(t, s, "POST", enroll, "", deviceInput(1, raw), 409)
+	request(t, s, "POST", enroll, "", deviceInput(pendingKey, raw), 409)
 
 	// 重判失败时，刚写入的设备、自动入组以及使用次数必须一起回滚。
 	recheck := s.Recheck
@@ -85,7 +94,7 @@ func TestEnrollmentTokenQuotaAndRollback(t *testing.T) {
 		}
 		return nil, errors.New("injected recheck failure")
 	}
-	request(t, s, "POST", enroll, "", deviceInput(2, raw), 500)
+	request(t, s, "POST", enroll, "", deviceInput(retryKey, raw), 500)
 	s.Recheck = recheck
 	var n int64
 	if err := s.DB.Model(&Device{}).Where("state = ?", "active").Count(&n).Error; err != nil || n != 0 {
@@ -95,7 +104,7 @@ func TestEnrollmentTokenQuotaAndRollback(t *testing.T) {
 	handler := s.Handler()
 	start := make(chan struct{})
 	results := make(chan int, 2)
-	for _, key := range []byte{2, 3} {
+	for _, key := range []string{retryKey, testDevicePublicKey(t)} {
 		payload, err := json.Marshal(deviceInput(key, raw))
 		if err != nil {
 			t.Fatal(err)
@@ -144,6 +153,7 @@ func TestEnrollmentTokenExpirationAndRevocation(t *testing.T) {
 	const tokens = "/api/admin/enrollment-tokens"
 	expiry := s.Now().UnixMilli() + 1
 	config := map[string]any{"maxUses": 2, "expiresAtMs": expiry}
+	deviceKey := testDevicePublicKey(t)
 	for _, revoke := range []bool{true, false} {
 		key := request(t, s, "POST", tokens, admin, config, 200)
 		if revoke {
@@ -153,12 +163,34 @@ func TestEnrollmentTokenExpirationAndRevocation(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		request(t, s, "POST", "/api/device/enroll", "", deviceInput(4, key["token"].(string)), 403)
+		request(t, s, "POST", "/api/device/enroll", "", deviceInput(deviceKey, key["token"].(string)), 403)
 	}
 	var n int64
 	if err := s.DB.Model(&Device{}).Count(&n).Error; err != nil || n != 0 {
 		t.Fatalf("invalid tokens created devices: %d %v", n, err)
 	}
+}
+
+func TestDeviceTextRejectsNUL(t *testing.T) {
+	s := testServer(t)
+	const enroll = "/api/device/enroll"
+	for _, field := range []string{"hostname", "os", "osVersion", "clientVersion"} {
+		t.Run(field, func(t *testing.T) {
+			input := deviceInput(testDevicePublicKey(t), "")
+			input[field] = "before\x00after"
+			request(t, s, "POST", enroll, "", input, 400)
+		})
+	}
+	t.Run("name", func(t *testing.T) {
+		admin := accessFor(t, s, seedUser(t, s, "admin", "admin"))
+		device := request(t, s, "POST", enroll, "", deviceInput(testDevicePublicKey(t), ""), 200)
+		path := "/api/admin/devices/" + device["deviceId"].(string)
+		request(t, s, "PATCH", path, admin, map[string]string{"name": "before\x00after"}, 400)
+		view := request(t, s, "GET", path, admin, nil, 200)
+		if view["name"] != "desk" {
+			t.Fatalf("device name after rejected update: %v", view["name"])
+		}
+	})
 }
 
 func TestDeviceInventoryReadsOnlyCurrentPage(t *testing.T) {
