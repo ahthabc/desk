@@ -1,5 +1,11 @@
 # 子项目 1b 控制面、设备入网与授权 Implementation Plan
 
+> **执行记录（2026-12-13）**　1b 的 10 项任务已完成。后续开发请从[启动说明](../../../README.md)、[服务端代码](../../../server/internal/control/)和文末的 1c 交接表开始。以下补丁保留计划时的参考实现，基于 `29f9b65` 可重放，已交付的分支无需再次应用。
+>
+> 各任务在隔离副本先验证预期失败，再合入实现。集成人按顺序装配路由。实现补充了 HTTPS 源规范化、毫秒级令牌到期判断、事务回调的回滚验证、设备分页和跨库文本校验。启动时通过 `ticket.LoadSigner` 只读打开票据密钥，缺失时停止启动。命令行参数解析失败时不会回显误传的密码。
+>
+> 在 macOS arm64 上验证了 Go 1.24.13 和 1.27.1，运行 SQLite、PostgreSQL 16、MySQL 8.0 测试、Go 竞态检测和根目录 `make test`。以真实进程验证回环代理后端与 HTTPS 启动、TOTP 首次绑定、刷新、退出、重启和拒绝重复初始化。另在 PostgreSQL、MySQL 实例上逐一移走三把密钥，确认每次启动都报错且不重新生成密钥。Linux 和 Windows amd64 仅做了禁用 CGO 的交叉构建。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 启动单实例 `desk-server`，通过 HTTPS 管理账号、设备和授权，完成两种入网流程，并让桌面用户只看见当前获权的设备。
@@ -33,7 +39,7 @@
 
 ## 工程师从哪里开始
 
-本计划和[分步补丁](2026-12-13-sp1b-samples/)一起交付。补丁是可复现的完整参考代码，尚未应用到产品目录。每个任务的 `NN-test.patch` 包含完整测试，`NN-code.patch` 包含实现及所需的路由改动。先审阅、后应用，各执行一次。下文提供命令及要核对的断言，实际测试中包含相应分支和错误处理。
+本计划和[分步补丁](2026-12-13-sp1b-samples/)一起交付。补丁是计划编写时的完整参考代码，下面的步骤供从原始基线复现。每个任务的 `NN-test.patch` 包含完整测试，`NN-code.patch` 包含实现及所需的路由改动。先审阅、后应用，各执行一次。下文提供命令及要核对的断言，实际测试中包含相应分支和错误处理。
 
 在包含 1a 和本计划的干净工作树根目录执行。保留现有 `server/go.mod` 的模块名 `desk/server`。先确认基线。任务 2 和 10 的数据库验收另需 Docker、OpenSSL、PostgreSQL 16 和 MySQL 8.0 镜像，进程冒烟示例使用 Python 3。
 
@@ -110,17 +116,17 @@ test_sp1b_server() {
 - Consumes: 无。先应用固定依赖图，延后到 Task 10 做最终 tidy。
 - Produces: `LoadConfig(path string) (Config, error)`。`Config` 公开 `Listen, UDPListen, Origin, TrustedProxy, DataDir string`、`Database.{Driver,DSN}`、`TLS.{Enabled,Cert,Key}`、`Roles []string`、`Relays`、`RequireTOTP bool`。
 
-- [ ] **准备依赖。** 执行 `apply_sp1b_sample 00-deps`，再运行 `(cd server && go mod download && go mod verify)`。预期为 `all modules verified`。各步共用该依赖图，最后一步再对全部源码执行 `go mod tidy -diff`。
+- [x] **准备依赖。** 执行 `apply_sp1b_sample 00-deps`，再运行 `(cd server && go mod download && go mod verify)`。预期为 `all modules verified`。各步共用该依赖图，最后一步再对全部源码执行 `go mod tidy -diff`。
 
-- [ ] **加入[完整测试](2026-12-13-sp1b-samples/01-test.patch)。** 执行 `apply_sp1b_sample 01-test`。`TestConfig` 要求两处端口默认 `:443`，`TLS.Enabled` 和 `RequireTOTP` 为真。拒绝未知字段、第二个 YAML 文档、缺少证书、非法角色、明文监听非回环地址。错误不能回显 DSN。
+- [x] **加入[完整测试](2026-12-13-sp1b-samples/01-test.patch)。** 执行 `apply_sp1b_sample 01-test`。`TestConfig` 要求两处端口默认 `:443`，`TLS.Enabled` 和 `RequireTOTP` 为真。拒绝未知字段、第二个 YAML 文档、缺少证书、非法角色、明文监听非回环地址。错误不能回显 DSN。
 
-- [ ] **确认失败。** 运行 `test_sp1b_server`，预期出现 `undefined: Config` 或 `undefined: LoadConfig`。
+- [x] **确认失败。** 运行 `test_sp1b_server`，预期出现 `undefined: Config` 或 `undefined: LoadConfig`。
 
-- [ ] **加入[完整实现](2026-12-13-sp1b-samples/01-code.patch)。** 执行 `apply_sp1b_sample 01-code`。使用 `yaml.Decoder.KnownFields(true)`，读完首份配置再确认 EOF。`origin` 必须是无路径的 HTTPS 源，`data_dir` 必须是绝对路径。SQLite 的 `dsn` 为文件路径，省略时取 `<data_dir>/desk.db`。MySQL 和 PostgreSQL 必须显式给连接串。`relays` 每项包含 `address` 与 `secret`，1b 只校验配置。
+- [x] **加入[完整实现](2026-12-13-sp1b-samples/01-code.patch)。** 执行 `apply_sp1b_sample 01-code`。使用 `yaml.Decoder.KnownFields(true)`，读完首份配置再确认 EOF。`origin` 必须是无路径的 HTTPS 源，`data_dir` 必须是绝对路径。SQLite 的 `dsn` 为文件路径，省略时取 `<data_dir>/desk.db`。MySQL 和 PostgreSQL 必须显式给连接串。`relays` 每项包含 `address` 与 `secret`，1b 只校验配置。
 
-- [ ] **确认通过。** 重跑 `test_sp1b_server`。`TestConfig` 通过。
+- [x] **确认通过。** 重跑 `test_sp1b_server`。`TestConfig` 通过。
 
-- [ ] **提交本任务。**
+- [x] **提交本任务。**
 
 ```sh
 git add -- server/go.mod server/go.sum server/internal/control/config.go server/internal/control/config_test.go
@@ -140,17 +146,17 @@ git commit -m "feat(server): parse control configuration and validate listener s
 - Consumes: Task 1 的 `Config.Database.Driver`、`Config.Database.DSN` 与 `Config.RequireTOTP`。
 - Produces: `OpenDatabase(driver, dsn string, initialTOTP bool) (*gorm.DB, error)`、`requireTOTP(db *gorm.DB) (bool, error)`、`testDB(t *testing.T) *gorm.DB`。
 
-- [ ] **加入[完整测试](2026-12-13-sp1b-samples/02-test.patch)。** 执行 `apply_sp1b_sample 02-test`。`TestStore` 连续迁移两次，显式保存的 `false` 不能被初始化值 `true` 覆盖。SQLite 断言 `journal_mode == "wal"` 且 `busy_timeout == 5000`。`TestStoreURI` 要求 Windows 盘符、空格、`#` 和 `?` 都留在路径里。
+- [x] **加入[完整测试](2026-12-13-sp1b-samples/02-test.patch)。** 执行 `apply_sp1b_sample 02-test`。`TestStore` 连续迁移两次，显式保存的 `false` 不能被初始化值 `true` 覆盖。SQLite 断言 `journal_mode == "wal"` 且 `busy_timeout == 5000`。`TestStoreURI` 要求 Windows 盘符、空格、`#` 和 `?` 都留在路径里。
 
-- [ ] **确认失败。** 运行 `test_sp1b_server`，预期出现 `undefined: OpenDatabase`。
+- [x] **确认失败。** 运行 `test_sp1b_server`，预期出现 `undefined: OpenDatabase`。
 
-- [ ] **加入[完整实现](2026-12-13-sp1b-samples/02-code.patch)。** 执行 `apply_sp1b_sample 02-code`。按 §5.2 建立账号与刷新凭据、用户组与成员、设备与组成员、入网令牌、策略、审计、设置共 11 张表。另建 `challenges` 存一次性挑战，不建 1c 的 `sessions`。复合主键防止重复入组。挑战和刷新摘要、用户名和设备公钥各自唯一。用 `FirstOrCreate` 初始化 `require_totp`。
+- [x] **加入[完整实现](2026-12-13-sp1b-samples/02-code.patch)。** 执行 `apply_sp1b_sample 02-code`。按 §5.2 建立账号与刷新凭据、用户组与成员、设备与组成员、入网令牌、策略、审计、设置共 11 张表。另建 `challenges` 存一次性挑战，不建 1c 的 `sessions`。复合主键防止重复入组。挑战和刷新摘要、用户名和设备公钥各自唯一。用 `FirstOrCreate` 初始化 `require_totp`。
 
 用 `sqlite.New(sqlite.Config{DriverName:"sqlite", DSN:...})` 显式选用注册的 `modernc.org/sqlite`。`go.mod` 仍可能出现间接依赖 `go-sqlite3`。以下无 CGO 构建及实际打开数据库是验收依据。用 [modernc 的 `_pragma` 参数](https://pkg.go.dev/modernc.org/sqlite) 设置 WAL、超时，连接池上限为 1。Windows 盘符转成 `file:///C:/...`，遵循 [SQLite URI 文件名规则](https://www.sqlite.org/uri.html)。业务代码不拼接 SQL。
 
-- [ ] **确认通过。** 重跑 `test_sp1b_server`。`TestStore`、`TestStoreURI` 通过。执行 `(cd server && sh scripts/test-db.sh postgres && sh scripts/test-db.sh mysql)`，两次都应看到 `ok`。
+- [x] **确认通过。** 重跑 `test_sp1b_server`。`TestStore`、`TestStoreURI` 通过。执行 `(cd server && sh scripts/test-db.sh postgres && sh scripts/test-db.sh mysql)`，两次都应看到 `ok`。
 
-- [ ] **提交本任务。**
+- [x] **提交本任务。**
 
 ```sh
 git add -- server/internal/control/store.go server/internal/control/models.go server/scripts/test-db.sh server/internal/control/store_test.go
@@ -170,17 +176,17 @@ git commit -m "feat(server): migrate control tables and verify all three databas
 - Consumes: 固定依赖 `golang.org/x/crypto/argon2`、`crypto/cipher` 和 `github.com/pquerna/otp/totp`。
 - Produces: `hashPassword(password string) (string, error)`、`verifyPassword(encoded, password string) bool`、`sealTOTP(key [32]byte, userID, secret string) (string, error)`、`openTOTP(key [32]byte, userID, encrypted string) (string, error)`、`totpStep(secret, code string, nowMS, last int64) (int64, bool)`。
 
-- [ ] **加入[完整测试](2026-12-13-sp1b-samples/03-test.patch)。** 执行 `apply_sp1b_sample 03-test`。`TestPasswordFormat` 对 11、12、128、129 字节逐一断言，只有中间两项合法。同密码两次哈希不同。`TestEncryptedTOTP` 断言不同用户不能解同一密文，并用 `totpStep(secret,"287082",59000,0)` 得到 `(1,true)`，`last=1` 时失败。
+- [x] **加入[完整测试](2026-12-13-sp1b-samples/03-test.patch)。** 执行 `apply_sp1b_sample 03-test`。`TestPasswordFormat` 对 11、12、128、129 字节逐一断言，只有中间两项合法。同密码两次哈希不同。`TestEncryptedTOTP` 断言不同用户不能解同一密文，并用 `totpStep(secret,"287082",59000,0)` 得到 `(1,true)`，`last=1` 时失败。
 
-- [ ] **确认失败。** 运行 `test_sp1b_server`，预期出现 `undefined: hashPassword`。
+- [x] **确认失败。** 运行 `test_sp1b_server`，预期出现 `undefined: hashPassword`。
 
-- [ ] **加入[完整实现](2026-12-13-sp1b-samples/03-code.patch)。** 执行 `apply_sp1b_sample 03-code`。密码使用 Argon2id，设内存 19 MiB、迭代 2 次、并行度 1、16 字节盐和 32 字节输出，参数参照 [OWASP 密码存储指南](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)。校验前检查参数格式和长度，再做恒定时间比较。
+- [x] **加入[完整实现](2026-12-13-sp1b-samples/03-code.patch)。** 执行 `apply_sp1b_sample 03-code`。密码使用 Argon2id，设内存 19 MiB、迭代 2 次、并行度 1、16 字节盐和 32 字节输出，参数参照 [OWASP 密码存储指南](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)。校验前检查参数格式和长度，再做恒定时间比较。
 
 主密钥与 AES-256-GCM 配合，随机 nonce，附加认证数据为 `desk-totp-v1:` 加用户 ID。TOTP 为 SHA-1、6 位、30 秒，允许前后各一步，只接受大于 `last` 的时间步。参照 [RFC 6238 §5.2 与附录 B](https://www.rfc-editor.org/rfc/rfc6238.html#section-5.2)。
 
-- [ ] **确认通过。** 重跑 `test_sp1b_server`。`TestPasswordFormat`、`TestEncryptedTOTP` 通过。
+- [x] **确认通过。** 重跑 `test_sp1b_server`。`TestPasswordFormat`、`TestEncryptedTOTP` 通过。
 
-- [ ] **提交本任务。**
+- [x] **提交本任务。**
 
 ```sh
 git add -- server/internal/control/credentials.go server/internal/control/credentials_test.go
@@ -200,11 +206,11 @@ git commit -m "feat(server): protect passwords and bind encrypted TOTP secrets t
 - Consumes: Task 2 的 `*gorm.DB` 与模型，Task 3 的密码、TOTP 函数，1a 的 `*ticket.Signer`。
 - Produces: `NewServer(db *gorm.DB, signer *ticket.Signer, master, jwt [32]byte, origin string) *Server`、`(*Server).Handler() http.Handler`、`(*Server).authenticate(db *gorm.DB, bearer string, now int64) (User, string, error)`。注册与审计接口见下表。
 
-- [ ] **加入[完整测试](2026-12-13-sp1b-samples/04-test.patch)。** 执行 `apply_sp1b_sample 04-test`。`TestWriteRollback` 让测试写操作漏写审计、再让 `Recheck` 报错，分别断言 HTTP 500、业务行和日志行均为 0、回调未执行。`TestAuditProxy` 断言未信任来源不能覆盖审计 IP。`TestAuthBinding`、`TestAuthLockAndChallengeExpiry`、`TestAuthTokenLifetime`、`TestAuthRefreshAndLogout`、`TestAuthWebCookie`、`TestAuthCodes` 断言绑定、失败计数、边界、轮换和角色。
+- [x] **加入[完整测试](2026-12-13-sp1b-samples/04-test.patch)。** 执行 `apply_sp1b_sample 04-test`。`TestWriteRollback` 让测试写操作漏写审计、再让 `Recheck` 报错，分别断言 HTTP 500、业务行和日志行均为 0、回调未执行。`TestAuditProxy` 断言未信任来源不能覆盖审计 IP。`TestAuthBinding`、`TestAuthLockAndChallengeExpiry`、`TestAuthTokenLifetime`、`TestAuthRefreshAndLogout`、`TestAuthWebCookie`、`TestAuthCodes` 断言绑定、失败计数、边界、轮换和角色。
 
-- [ ] **确认失败。** 运行 `test_sp1b_server`，预期出现 `undefined: Server` 或 `undefined: NewServer`。
+- [x] **确认失败。** 运行 `test_sp1b_server`，预期出现 `undefined: Server` 或 `undefined: NewServer`。
 
-- [ ] **加入[完整实现](2026-12-13-sp1b-samples/04-code.patch)。** 执行 `apply_sp1b_sample 04-code`。先装配 `server.go` 的请求事务，再在 `auth.go` 实现下节流程。`routes.go` 此时只挂 `s.authRoutes(r)` 与 JSON 404。认证适配器 `type credentialVerifier func(c *Call, username, password string) (User, error)` 由 `loginWith` 注入，本期实现 `localAccount`。对照 [RFC 8725 §3](https://www.rfc-editor.org/rfc/rfc8725.html#section-3) 固定 JWT 验签算法与受众。
+- [x] **加入[完整实现](2026-12-13-sp1b-samples/04-code.patch)。** 执行 `apply_sp1b_sample 04-code`。先装配 `server.go` 的请求事务，再在 `auth.go` 实现下节流程。`routes.go` 此时只挂 `s.authRoutes(r)` 与 JSON 404。认证适配器 `type credentialVerifier func(c *Call, username, password string) (User, error)` 由 `loginWith` 注入，本期实现 `localAccount`。对照 [RFC 8725 §3](https://www.rfc-editor.org/rfc/rfc8725.html#section-3) 固定 JWT 验签算法与受众。
 
 #### 处理器共用接口
 
@@ -231,9 +237,9 @@ git commit -m "feat(server): protect passwords and bind encrypted TOTP secrets t
 
 登录完成和刷新成功都返回 `accessToken`。JWT 固定 HS256、`iss=desk`、`aud=desk-api`，`sub` 为用户 ID，`jti` 指向该次签发的刷新记录。校验 `exp`、签名、签发时间、刷新记录和当前用户。刷新或退出使旧访问令牌立即失效。Web 只通过 `desk_refresh` Cookie 返回刷新凭据，设置 `HttpOnly`、`Secure`、`SameSite=Strict`、`Path=/api/auth`。桌面端在响应 JSON 中取得 `refreshToken`。
 
-- [ ] **确认通过。** 重跑 `test_sp1b_server`。并发争用同一时间步或同一刷新令牌的两次响应各为一个 200、一个 401。首次绑定解密失败后还原主密钥，同一挑战仍可成功。
+- [x] **确认通过。** 重跑 `test_sp1b_server`。并发争用同一时间步或同一刷新令牌的两次响应各为一个 200、一个 401。首次绑定解密失败后还原主密钥，同一挑战仍可成功。
 
-- [ ] **提交本任务。**
+- [x] **提交本任务。**
 
 ```sh
 git add -- server/internal/control/server.go server/internal/control/auth.go server/internal/control/routes.go server/internal/control/server_test.go server/internal/control/auth_test.go
@@ -254,17 +260,17 @@ git commit -m "feat(server): authenticate web and desktop sessions with transact
 - Consumes: Task 4 的 `(*Server).route`、`(*Call).Audit`、`(*Call).Changed`、`normalizeUsername(raw string) (string,error)` 与 Task 3 的 `hashPassword`。
 - Produces: `(*Server).adminRoutes(r *http.ServeMux)`、`allowRole(actor User, role string) error`。
 
-- [ ] **加入[完整测试](2026-12-13-sp1b-samples/05-test.patch)。** 执行 `apply_sp1b_sample 05-test`。`TestAdminUserLifecycle` 断言停用再启用不恢复旧 JWT，重置凭据递增代次，审计与响应无哈希、口令和密钥。`TestAdminRoleBoundaries` 断言不能越权或移除最后一位超级管理员。`TestAdminSettingsAuditOverview` 检查设置、时间筛选和概览。
+- [x] **加入[完整测试](2026-12-13-sp1b-samples/05-test.patch)。** 执行 `apply_sp1b_sample 05-test`。`TestAdminUserLifecycle` 断言停用再启用不恢复旧 JWT，重置凭据递增代次，审计与响应无哈希、口令和密钥。`TestAdminRoleBoundaries` 断言不能越权或移除最后一位超级管理员。`TestAdminSettingsAuditOverview` 检查设置、时间筛选和概览。
 
-- [ ] **确认失败。** 运行 `test_sp1b_server`，预期出现 `TestAdminUserLifecycle` 的 `POST /api/admin/users` 得到 404。
+- [x] **确认失败。** 运行 `test_sp1b_server`，预期出现 `TestAdminUserLifecycle` 的 `POST /api/admin/users` 得到 404。
 
-- [ ] **加入[完整实现](2026-12-13-sp1b-samples/05-code.patch)。** 执行 `apply_sp1b_sample 05-code`。`/admin/users` 支持 GET、POST，`/{id}` 支持 GET、PATCH、DELETE，另提供 POST `/{id}/reset-password` 与 `/{id}/reset-totp`。创建传 `{username,password,role}`。PATCH 只认 `username,role,disabled`。用户名去除两端空白并转小写，限定 `[a-z0-9_.-]{3,64}`。检查原角色和目标角色，`admin` 只可管理 `user`。修改时清除挑战和刷新记录，递增版本。删除有直接策略引用的账号返回 409，否则清除成员关系。
+- [x] **加入[完整实现](2026-12-13-sp1b-samples/05-code.patch)。** 执行 `apply_sp1b_sample 05-code`。`/admin/users` 支持 GET、POST，`/{id}` 支持 GET、PATCH、DELETE，另提供 POST `/{id}/reset-password` 与 `/{id}/reset-totp`。创建传 `{username,password,role}`。PATCH 只认 `username,role,disabled`。用户名去除两端空白并转小写，限定 `[a-z0-9_.-]{3,64}`。检查原角色和目标角色，`admin` 只可管理 `user`。修改时清除挑战和刷新记录，递增版本。删除有直接策略引用的账号返回 409，否则清除成员关系。
 
 `GET/PUT /admin/settings` 只处理 `requireTotp`，HEAD 不得写入。`GET /admin/audit-logs` 支持 `actorId,action,fromMs,toMs`，时间区间两端包含。`GET /admin/overview` 返回 `onlineDevices,activeSessions,pendingDevices`，前两项待 1c 注入运行状态。
 
-- [ ] **确认通过。** 重跑 `test_sp1b_server`。三个 `TestAdmin...` 通过。只有超级管理员能读写设置，审计员只能读允许的列表与详情。
+- [x] **确认通过。** 重跑 `test_sp1b_server`。三个 `TestAdmin...` 通过。只有超级管理员能读写设置，审计员只能读允许的列表与详情。
 
-- [ ] **提交本任务。**
+- [x] **提交本任务。**
 
 ```sh
 git add -- server/internal/control/routes.go server/internal/control/admin.go server/internal/control/admin_test.go
@@ -285,15 +291,15 @@ git commit -m "feat(server): manage users, system settings and read-only audit l
 - Consumes: Task 5 的 `allowRole(actor User, role string) error`、Task 4 的路由与事务，Task 2 的四张组表。
 - Produces: `(*Server).groupRoutes(r *http.ServeMux)`、`registerGroup[T UserGroup | DeviceGroup](s *Server, r *http.ServeMux, path, kind string)`。
 
-- [ ] **加入[完整测试](2026-12-13-sp1b-samples/06-test.patch)。** 执行 `apply_sp1b_sample 06-test`。`TestGroupLifecycle` 对两类组分别执行增删改查、加成员、重复加入和移除。`TestGroupReferencesAndRoles` 检查后台账号成员的操作权限，以及策略和令牌引用。
+- [x] **加入[完整测试](2026-12-13-sp1b-samples/06-test.patch)。** 执行 `apply_sp1b_sample 06-test`。`TestGroupLifecycle` 对两类组分别执行增删改查、加成员、重复加入和移除。`TestGroupReferencesAndRoles` 检查后台账号成员的操作权限，以及策略和令牌引用。
 
-- [ ] **确认失败。** 运行 `test_sp1b_server`，预期出现 `TestGroupLifecycle` 的 `POST /api/admin/user-groups` 得到 404。
+- [x] **确认失败。** 运行 `test_sp1b_server`，预期出现 `TestGroupLifecycle` 的 `POST /api/admin/user-groups` 得到 404。
 
-- [ ] **加入[完整实现](2026-12-13-sp1b-samples/06-code.patch)。** 执行 `apply_sp1b_sample 06-code`。`/admin/user-groups`、`/admin/device-groups` 都支持 GET 和 POST，`/{id}` 支持 GET、PATCH、DELETE。组名去空白后 1–128 个字符，同类组不可重名。GET `/{id}/members` 分页，PUT 或 DELETE `/{id}/members/{memberId}` 变更成员。组内仍有成员、策略引用或未撤销且尚有配额的有效令牌时拒绝删除，返回 409。只有失效令牌引用时清除其 `group_id` 再删组。同一事务审计并调用 `Changed()`。
+- [x] **加入[完整实现](2026-12-13-sp1b-samples/06-code.patch)。** 执行 `apply_sp1b_sample 06-code`。`/admin/user-groups`、`/admin/device-groups` 都支持 GET 和 POST，`/{id}` 支持 GET、PATCH、DELETE。组名去空白后 1–128 个字符，同类组不可重名。GET `/{id}/members` 分页，PUT 或 DELETE `/{id}/members/{memberId}` 变更成员。组内仍有成员、策略引用或未撤销且尚有配额的有效令牌时拒绝删除，返回 409。只有失效令牌引用时清除其 `group_id` 再删组。同一事务审计并调用 `Changed()`。
 
-- [ ] **确认通过。** 重跑 `test_sp1b_server`。两类组行为一致，正常增删返回 200，重复加入 409，移除不存在的成员 404。
+- [x] **确认通过。** 重跑 `test_sp1b_server`。两类组行为一致，正常增删返回 200，重复加入 409，移除不存在的成员 404。
 
-- [ ] **提交本任务。**
+- [x] **提交本任务。**
 
 ```sh
 git add -- server/internal/control/routes.go server/internal/control/groups.go server/internal/control/groups_test.go
@@ -314,19 +320,19 @@ git commit -m "feat(server): manage groups and validate membership changes"
 - Consumes: Task 4 的 `Server.Signer`、`Online`、`AgentStatus`、`Call`，Task 2 的设备、设备组和令牌模型。
 - Produces: `(*Server).deviceRoutes(r *http.ServeMux)`、`enrollDevice(c *Call) (any,error)`。入网响应 `{deviceId,state,keyId,ticketPublicKey}`。
 
-- [ ] **加入[完整测试](2026-12-13-sp1b-samples/07-test.patch)。** 执行 `apply_sp1b_sample 07-test`。`TestPendingDeviceLifecycle` 检查同一公钥大小写不同仍视为重复、审批不可绕过、两项 macOS 权限独立。`TestEnrollmentTokenQuotaAndRollback` 覆盖并发仅成功一次和重判失败回滚。`TestEnrollmentTokenExpirationAndRevocation` 要求到期及撤销一律拒绝。
+- [x] **加入[完整测试](2026-12-13-sp1b-samples/07-test.patch)。** 执行 `apply_sp1b_sample 07-test`。`TestPendingDeviceLifecycle` 检查同一公钥大小写不同仍视为重复、审批不可绕过、两项 macOS 权限独立。`TestEnrollmentTokenQuotaAndRollback` 覆盖并发仅成功一次和重判失败回滚。`TestEnrollmentTokenExpirationAndRevocation` 要求到期及撤销一律拒绝。
 
-- [ ] **确认失败。** 运行 `test_sp1b_server`，预期出现 `TestPendingDeviceLifecycle` 的 `POST /api/device/enroll` 得到 404。
+- [x] **确认失败。** 运行 `test_sp1b_server`，预期出现 `TestPendingDeviceLifecycle` 的 `POST /api/device/enroll` 得到 404。
 
-- [ ] **加入[完整实现](2026-12-13-sp1b-samples/07-code.patch)。** 执行 `apply_sp1b_sample 07-code`。POST `/admin/enrollment-tokens` 收 `{groupId?,maxUses,expiresAtMs}`，次数至少为 1，过期时间严格大于当前时间。只在创建时返回 `{id,token}`。GET 列表和 POST `/{id}/revoke` 不返回摘要或原文。
+- [x] **加入[完整实现](2026-12-13-sp1b-samples/07-code.patch)。** 执行 `apply_sp1b_sample 07-code`。POST `/admin/enrollment-tokens` 收 `{groupId?,maxUses,expiresAtMs}`，次数至少为 1，过期时间严格大于当前时间。只在创建时返回 `{id,token}`。GET 列表和 POST `/{id}/revoke` 不返回摘要或原文。
 
 公开 POST `/device/enroll` 接受 `{publicKey,hostname,os,osVersion,clientVersion,token?}`。公钥解码后必须是 32 字节，再用小写十六进制存储。无令牌时登记 `pending`。带令牌时用一次有条件的 GORM 更新，要求摘要匹配、未撤销、未过期、`uses < max_uses`，仅当 `RowsAffected == 1` 才继续。将 `active` 设备、默认组成员和扣次放在同一事务。重复公钥返回 409。
 
 `GET /admin/devices` 与 `GET /admin/devices/{id}` 返回 `online` 及 `macosScreenRecording,macosAccessibility`。PATCH `/{id}` 仅改名，DELETE 有直接策略引用时返回 409，其余清除成员再删除。POST `/{id}/approve` 仅 `pending → active`，`disable` 仅 `active → disabled`，`enable` 仅 `disabled → active`。
 
-- [ ] **确认通过。** 重跑 `test_sp1b_server`。并发的两个入网请求返回 200 与 403，重判报错时设备、组成员、使用次数全部回滚。返回的 `keyId`、`ticketPublicKey` 等于 1a 签名器的实际值。
+- [x] **确认通过。** 重跑 `test_sp1b_server`。并发的两个入网请求返回 200 与 403，重判报错时设备、组成员、使用次数全部回滚。返回的 `keyId`、`ticketPublicKey` 等于 1a 签名器的实际值。
 
-- [ ] **提交本任务。**
+- [x] **提交本任务。**
 
 ```sh
 git add -- server/internal/control/routes.go server/internal/control/devices.go server/internal/control/devices_test.go
@@ -347,17 +353,17 @@ git commit -m "feat(server): enroll devices and consume enrollment quotas atomic
 - Consumes: Task 2 的策略、主体、目标和成员表，Task 4 的 `Call`，1a 的 `deskv1.Permission`。
 - Produces: `Authorize(db *gorm.DB, userID, deviceID string) (deskv1.Permission,error)`、`(*Server).accessRoutes(r *http.ServeMux)`、`deviceGrants(db *gorm.DB,userID,deviceID string) ([]deviceGrant,error)`。
 
-- [ ] **加入[完整测试](2026-12-13-sp1b-samples/08-test.patch)。** 执行 `apply_sp1b_sample 08-test`。`TestAuthorizeCombinations` 穷举四种主体与目标组合，覆盖禁用、待审批、成员变化和无授权。`TestPolicyLifecycleAndVisibility` 验证权限更新、列表去重、角色不隐含远控授权。
+- [x] **加入[完整测试](2026-12-13-sp1b-samples/08-test.patch)。** 执行 `apply_sp1b_sample 08-test`。`TestAuthorizeCombinations` 穷举四种主体与目标组合，覆盖禁用、待审批、成员变化和无授权。`TestPolicyLifecycleAndVisibility` 验证权限更新、列表去重、角色不隐含远控授权。
 
-- [ ] **确认失败。** 运行 `test_sp1b_server`，预期出现 `undefined: Authorize`。
+- [x] **确认失败。** 运行 `test_sp1b_server`，预期出现 `undefined: Authorize`。
 
-- [ ] **加入[完整实现](2026-12-13-sp1b-samples/08-code.patch)。** 执行 `apply_sp1b_sample 08-code`。`/admin/policies` 支持 GET、POST，`/{id}` 支持 GET、PUT、DELETE。写入体 `{name,subjectType,subjectId,targetType,targetId,permission}`。只接受 `user|user_group`、`device|device_group`、`view|control`，必须验证引用并保留原创建人。每次变更都要审计和重判。
+- [x] **加入[完整实现](2026-12-13-sp1b-samples/08-code.patch)。** 执行 `apply_sp1b_sample 08-code`。`/admin/policies` 支持 GET、POST，`/{id}` 支持 GET、PUT、DELETE。写入体 `{name,subjectType,subjectId,targetType,targetId,permission}`。只接受 `user|user_group`、`device|device_group`、`view|control`，必须验证引用并保留原创建人。每次变更都要审计和重判。
 
 `GET /client/devices` 返回 `{id,name,online,permission}` 列表。先核对账号启用，再按 `view`、`control` 的顺序批量查直授或经组授予的 `active` 设备，按 ID 覆盖去重，排序后分页。`Authorize` 要求两端 ID 非空。无权时返回 `PERMISSION_UNSPECIFIED,nil`，数据库故障时返回错误并拒绝，不能继续签发。
 
-- [ ] **确认通过。** 重跑 `test_sp1b_server`。控制权限覆盖查看权限，撤销较高授权后仍保留其余来源的查看权限。无授权的管理员也看不到任何设备。
+- [x] **确认通过。** 重跑 `test_sp1b_server`。控制权限覆盖查看权限，撤销较高授权后仍保留其余来源的查看权限。无授权的管理员也看不到任何设备。
 
-- [ ] **提交本任务。**
+- [x] **提交本任务。**
 
 ```sh
 git add -- server/internal/control/routes.go server/internal/control/access.go server/internal/control/access_test.go
@@ -377,15 +383,15 @@ git commit -m "feat(server): evaluate direct and group grants for active devices
 - Consumes: Task 1 的 `Config`、Task 2 的 `OpenDatabase`、Task 3 的 `hashPassword`、Task 4 的 `NewServer` 和 1a 的 `ticket.LoadOrCreateSigner(path string) (*ticket.Signer,error)`。
 - Produces: `InitAdmin(db *gorm.DB, username,password string) error`、`OpenServer(c Config, init bool) (*Server,error)`。
 
-- [ ] **加入[完整测试](2026-12-13-sp1b-samples/09-test.patch)。** 执行 `apply_sp1b_sample 09-test`。`TestInitAdmin` 连续建两次只能有一位超级管理员。`TestKeyRecovery` 重启后比较三把密钥，逐个移走文件时均要求启动失败且不能重新生成。
+- [x] **加入[完整测试](2026-12-13-sp1b-samples/09-test.patch)。** 执行 `apply_sp1b_sample 09-test`。`TestInitAdmin` 连续建两次只能有一位超级管理员。`TestKeyRecovery` 重启后比较三把密钥，逐个移走文件时均要求启动失败且不能重新生成。
 
-- [ ] **确认失败。** 运行 `test_sp1b_server`，预期出现 `undefined: InitAdmin` 或 `undefined: OpenServer`。
+- [x] **确认失败。** 运行 `test_sp1b_server`，预期出现 `undefined: InitAdmin` 或 `undefined: OpenServer`。
 
-- [ ] **加入[完整实现](2026-12-13-sp1b-samples/09-code.patch)。** 执行 `apply_sp1b_sample 09-code`。仅首次初始化可建立密钥。主密钥 `master.key` 和 JWT 密钥 `jwt.key` 分别随机生成 32 字节，用十六进制保存。`ticket.key` 沿用 1a 的格式与权限检查。临时文件与最终路径同目录，完整同步后无覆盖发布。已有账号时不再执行初始化，初始化事务用唯一的 `admin_initialized` 设置项防并发重复创建。数据库不能恢复密钥，备份与还原必须同时覆盖密钥目录。
+- [x] **加入[完整实现](2026-12-13-sp1b-samples/09-code.patch)。** 执行 `apply_sp1b_sample 09-code`。仅首次初始化可建立密钥。主密钥 `master.key` 和 JWT 密钥 `jwt.key` 分别随机生成 32 字节，用十六进制保存。`ticket.key` 沿用 1a 的格式与权限检查。临时文件与最终路径同目录，完整同步后无覆盖发布。已有账号时不再执行初始化，初始化事务用唯一的 `admin_initialized` 设置项防并发重复创建。数据库不能恢复密钥，备份与还原必须同时覆盖密钥目录。
 
-- [ ] **确认通过。** 重跑 `test_sp1b_server`。首次管理员角色 `super_admin`，后续初始化报错。已存在的库丢失密钥时启动报错。
+- [x] **确认通过。** 重跑 `test_sp1b_server`。首次管理员角色 `super_admin`，后续初始化报错。已存在的库丢失密钥时启动报错。
 
-- [ ] **提交本任务。**
+- [x] **提交本任务。**
 
 ```sh
 git add -- server/internal/control/bootstrap.go server/internal/control/bootstrap_test.go
@@ -405,17 +411,17 @@ git commit -m "feat(server): initialize control secrets and the first super admi
 - Consumes: Task 9 的 `OpenServer` 和 `InitAdmin`、Task 4 的 `(*Server).Handler()`、Task 5–8 注册的业务接口。
 - Produces: `cmd/desk-server/main.go` 中 `run(args []string, in *os.File) error`，命令 `desk-server admin init` 与 `desk-server serve`。
 
-- [ ] **加入[完整测试](2026-12-13-sp1b-samples/10-test.patch)。** 执行 `apply_sp1b_sample 10-test`。`TestAdminCommand` 从标准输入读取测试密码，重复执行返回错误。`TestHTTPControlFlow` 除初始化外只走 HTTP，依次绑定两名用户、建组、入网、授权、移除成员、查询审计。
+- [x] **加入[完整测试](2026-12-13-sp1b-samples/10-test.patch)。** 执行 `apply_sp1b_sample 10-test`。`TestAdminCommand` 从标准输入读取测试密码，重复执行返回错误。`TestHTTPControlFlow` 除初始化外只走 HTTP，依次绑定两名用户、建组、入网、授权、移除成员、查询审计。
 
-- [ ] **确认失败。** 运行 `test_sp1b_server`，预期出现 `cmd/desk-server/main_test.go` 报 `undefined: run`。
+- [x] **确认失败。** 运行 `test_sp1b_server`，预期出现 `cmd/desk-server/main_test.go` 报 `undefined: run`。
 
-- [ ] **加入[完整实现](2026-12-13-sp1b-samples/10-code.patch)。** 执行 `apply_sp1b_sample 10-code`。两个命令都用 `-config` 指定 YAML，默认 `desk.yaml`。`admin init` 接受 `-username`，默认 `admin`。终端使用 `term.ReadPassword` 隐藏输入，管道读取一行，命令行不接受密码参数。`serve` 按配置启动 TLS 或本机代理后端。HTTP 读头、读请求、写响应、空闲超时分别为 5、15、30、60 秒。
+- [x] **加入[完整实现](2026-12-13-sp1b-samples/10-code.patch)。** 执行 `apply_sp1b_sample 10-code`。两个命令都用 `-config` 指定 YAML，默认 `desk.yaml`。`admin init` 接受 `-username`，默认 `admin`。终端使用 `term.ReadPassword` 隐藏输入，管道读取一行，命令行不接受密码参数。`serve` 按配置启动 TLS 或本机代理后端。HTTP 读头、读请求、写响应、空闲超时分别为 5、15、30、60 秒。
 
-- [ ] **确认通过。** 重跑 `test_sp1b_server`。命令行包和控制包都通过。`TestHTTPControlFlow` 中第一次设备列表仅一项且权限 `control`，移出用户组后原令牌看到 0 项。管理员的 8 条写日志均可查询，且无密码、TOTP 密钥、令牌明文。
+- [x] **确认通过。** 重跑 `test_sp1b_server`。命令行包和控制包都通过。`TestHTTPControlFlow` 中第一次设备列表仅一项且权限 `control`，移出用户组后原令牌看到 0 项。管理员的 8 条写日志均可查询，且无密码、TOTP 密钥、令牌明文。
 
-- [ ] **完成下文的集成验收和进程冒烟。** 三库、竞态检测、跨平台构建、根目录测试与命令行登录都成功后再提交。
+- [x] **完成下文的集成验收和进程冒烟。** 三库、竞态检测、跨平台构建、根目录测试与命令行登录都成功后再提交。
 
-- [ ] **提交本任务。**
+- [x] **提交本任务。**
 
 ```sh
 git add -- server/cmd/desk-server/main.go server/cmd/desk-server/main_test.go server/internal/control/flow_test.go

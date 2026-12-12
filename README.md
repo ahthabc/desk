@@ -1,6 +1,6 @@
 # Desk
 
-Desk 是面向企业内网的跨平台远程桌面项目。当前实现覆盖 [子项目 1a](docs/superpowers/plans/2026-12-13-sp1a-protocol-and-ticket.md)，包括协议、Go 票据签发、Rust 验票和设备密钥。控制面服务和桌面客户端将在后续子项目实现。整体架构与安全约定见[设计文档](docs/superpowers/specs/2026-12-13-remote-desktop-design.md)。
+Desk 是面向企业内网的跨平台远程桌面项目。当前已完成 [1a 协议与票据](docs/superpowers/plans/2026-12-13-sp1a-protocol-and-ticket.md) 和 [1b 控制面](docs/superpowers/plans/2026-12-13-sp1b-control-plane.md)。服务端支持登录、账号与设备管理、设备入网、按组授权和操作审计。设备实时在线状态、会话签发与撤销、信令属于 1c，桌面客户端和管理界面后续交付。架构与信任边界见[设计文档](docs/superpowers/specs/2026-12-13-remote-desktop-design.md)。
 
 ## 开发环境
 
@@ -15,6 +15,49 @@ Desk 是面向企业内网的跨平台远程桌面项目。当前实现覆盖 [�
 | `make proto-lint` | 用 buf 检查协议定义 |
 | `make test-go`、`make test-rust` | 单独测试 Go 或 Rust |
 | `make vectors` | 使用固定测试密钥重新生成跨语言向量 |
+
+## 启动控制面
+
+在仓库根目录执行。Go 构建无需 CGO。服务只运行一个 `control` 实例。
+
+```sh
+(cd server && CGO_ENABLED=0 go build -o bin/desk-server ./cmd/desk-server)
+```
+
+将下面的配置保存到仓库外的 `desk.yaml`，示例命令使用 `/etc/desk/desk.yaml`。替换域名和绝对路径，确保 TLS 证书覆盖该域名。配置文件只允许服务账户读取。主密钥、JWT 密钥、票据签名密钥和默认 SQLite 数据库放在 `data_dir`。Unix 下使用权限为 `0700` 的私有数据目录，目录所在文件系统须支持硬链接。
+
+```yaml
+listen: ":443"
+origin: https://desk.example.org
+tls:
+  enabled: true
+  cert: /etc/desk/tls.crt
+  key: /etc/desk/tls.key
+data_dir: /var/lib/desk
+database:
+  driver: sqlite
+roles: [control]
+require_totp: true
+```
+
+`origin` 填浏览器访问服务的 HTTPS 源，不含路径或末尾斜杠。国际化域名请填写 ASCII 形式。使用本机反向代理终止 TLS 时，可配置 `tls: {enabled: false}`，并改用 `listen: 127.0.0.1:8080`。审计默认记录 TCP 对端地址。仅当代理会覆盖客户端传入的 `X-Real-IP`，且后端只对可信代理开放时，才把 `trusted_proxy` 设为该代理的回环 IP。
+
+使用同一服务账户执行以下命令。首次初始化创建超级管理员，从终端读取 12–128 字节的密码。后续启动直接运行 `serve`。备份和恢复时同时保留数据库与三把密钥。Unix 下三把密钥都须使用普通文件，权限设为 `0600`。
+
+```sh
+server/bin/desk-server admin init -config /etc/desk/desk.yaml -username admin
+server/bin/desk-server serve -config /etc/desk/desk.yaml
+```
+
+初始配置默认要求 TOTP。Web 认证请求须带匹配的 `Origin`。第一次调用 `POST /api/auth/login` 发送 `username`、`password` 和 `client`（`web` 或 `desktop`）。收到 `step=setup` 后，把 `challengeToken` 交给 `POST /api/auth/totp/setup`，用验证器添加返回的 `uri`。再把新挑战和验证码 `code` 发到 `POST /api/auth/totp/activate`。以后收到 `step=totp` 时用 `POST /api/auth/login/totp`。管理接口使用 `Authorization: Bearer <accessToken>`。数据库中的设置优先于 YAML 初始值。
+
+数据库驱动也可以选择 `postgres` 或 `mysql`，并在 `database.dsn` 配置连接串。以下命令在临时环境运行同一组 Go 测试。后两条需要 Docker 和 OpenSSL，脚本会新建并清理各自的数据库容器。
+
+```sh
+(cd server && sh scripts/test-db.sh sqlite)
+(cd server && sh scripts/test-db.sh postgres)
+(cd server && sh scripts/test-db.sh mysql)
+```
 
 ## 修改协议
 
