@@ -1,6 +1,7 @@
 package control
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -86,11 +87,17 @@ func secretFile(path string, create bool) ([32]byte, error) {
 	if runtime.GOOS != "windows" && opened.Mode().Perm() != 0600 {
 		return key, errors.New("bad key file permissions")
 	}
-	data, err := io.ReadAll(io.LimitReader(f, 65))
+	// 允许恢复工具写入首尾空白。多读一字节，避免把截断后的前缀当作完整密钥。
+	const maxKeyFileSize = 4096
+	data, err := io.ReadAll(io.LimitReader(f, maxKeyFileSize+1))
 	if err != nil {
 		return key, err
 	}
-	if len(data) != 64 {
+	if len(data) > maxKeyFileSize {
+		return key, errors.New("bad key file size")
+	}
+	data = bytes.TrimSpace(data)
+	if len(data) != hex.EncodedLen(len(key)) {
 		return key, errors.New("bad key file size")
 	}
 	if _, err = hex.Decode(key[:], data); err != nil {

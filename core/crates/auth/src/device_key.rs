@@ -117,6 +117,8 @@ fn key_parent(path: &Path) -> &Path {
 
 #[cfg(unix)]
 fn ensure_key_directory(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
     let parent = key_parent(dir);
     let sync_parent = match fs::metadata(dir) {
         Ok(metadata) if metadata.is_dir() => return Ok(()),
@@ -127,7 +129,10 @@ fn ensure_key_directory(dir: &Path) -> io::Result<()> {
     if sync_parent {
         ensure_key_directory(parent)?;
     }
-    fs::create_dir_all(dir)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
     if sync_parent {
         sync_key_directory(parent)?;
     }
@@ -184,6 +189,27 @@ mod tests {
         let loaded = DeviceKey::load(&path).unwrap();
 
         assert_eq!(key.public_key_bytes(), loaded.public_key_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_key_directories_are_private_and_existing_parents_are_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("existing");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o750)).unwrap();
+        let keys = parent.join("keys");
+        let nested = keys.join("nested");
+        DeviceKey::generate()
+            .save(&nested.join("device.key"))
+            .unwrap();
+        for (path, mode) in [(&parent, 0o750), (&keys, 0o700), (&nested, 0o700)] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+        }
     }
 
     #[cfg(unix)]

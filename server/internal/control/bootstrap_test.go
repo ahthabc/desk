@@ -69,6 +69,17 @@ func TestKeyRecovery(t *testing.T) {
 	}
 	pool, _ := s.DB.DB()
 	pool.Close()
+	// 恢复时可能通过文本编辑器或命令行写入，不能改变实际密钥。
+	for name, suffix := range map[string]string{"master.key": "\n", "jwt.key": "\r\n"} {
+		p := filepath.Join(dir, name)
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(" \t"+string(raw)+suffix), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	reopened, err := OpenServer(c, false)
 	if err != nil {
 		t.Fatal(err)
@@ -215,5 +226,21 @@ func TestOpenServerRejectsDataDirectoryWithoutOwnerAccess(t *testing.T) {
 	}
 	if _, err := os.Lstat(c.Database.DSN); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("database should not exist: %v", err)
+	}
+}
+
+func TestSecretFileRejectsMalformedKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "master.key")
+	key := strings.Repeat("ab", 32)
+	for i, raw := range []string{
+		"\n", key[:63] + "\n", key + "0", key[:32] + " " + key[32:], key[:63] + "z",
+		key + "\ntrailing", key + strings.Repeat(" ", 4096) + "trailing",
+	} {
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := secretFile(path, false); err == nil {
+			t.Errorf("accepted malformed key, case %d", i)
+		}
 	}
 }
