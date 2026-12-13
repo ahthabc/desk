@@ -1,7 +1,8 @@
 package main
 
 import (
-	"crypto/ed25519"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -16,7 +17,8 @@ import (
 
 // HTTPS 和 WSS 共用这次运行生成的唯一信任根，不使用系统代理或重定向。
 func localClient(dir, host string) (*http.Client, string, error) {
-	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	// Flutter and rustls both support P-256 TLS certificates. Device keys remain Ed25519.
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, "", err
 	}
@@ -26,7 +28,7 @@ func localClient(dir, host string) (*http.Client, string, error) {
 		IPAddresses: []net.IP{net.ParseIP(host)},
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
-	der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, key)
+	der, err := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
 	if err != nil {
 		return nil, "", err
 	}

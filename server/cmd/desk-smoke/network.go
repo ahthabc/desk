@@ -16,12 +16,19 @@ import (
 
 type scenario struct {
 	server, program, mode string
+	clientProbe, caFile   string
 	nat, desktop          bool
 }
 
 func parseArgs(args []string) (scenario, error) {
-	if len(args) == 2 && args[0] != "--net" && args[0] != "--desktop" {
+	if len(args) == 2 && args[0] != "--net" && args[0] != "--desktop" && args[0] != "--client" {
 		return scenario{server: args[0], program: args[1]}, nil
+	}
+	if len(args) == 5 && args[0] == "--client" && args[4] != "" {
+		switch args[1] {
+		case "direct", "view", "relay":
+			return scenario{server: args[2], program: args[3], mode: args[1], clientProbe: args[4], desktop: true}, nil
+		}
 	}
 	if len(args) == 4 && args[0] == "--desktop" {
 		switch args[1] {
@@ -35,7 +42,7 @@ func parseArgs(args []string) (scenario, error) {
 			return scenario{server: args[2], program: args[3], mode: args[1], nat: os.Getenv("DESK_NAT") == "1"}, nil
 		}
 	}
-	return scenario{}, errors.New("usage: desk-smoke PATH_TO_DESK_SERVER PATH_TO_DESK_TICKET_VERIFY | desk-smoke --net direct|relay|lan PATH_TO_DESK_SERVER PATH_TO_PEER | desk-smoke --desktop MODE PATH_TO_DESK_SERVER PATH_TO_DESKTOP")
+	return scenario{}, errors.New("usage: desk-smoke PATH_TO_DESK_SERVER PATH_TO_DESK_TICKET_VERIFY | desk-smoke --net direct|relay|lan PATH_TO_DESK_SERVER PATH_TO_PEER | desk-smoke --desktop MODE PATH_TO_DESK_SERVER PATH_TO_DESKTOP | desk-smoke --client direct|view|relay SERVER AGENT PROBE")
 }
 
 func (s scenario) host() string {
@@ -196,4 +203,35 @@ func (s scenario) connect(ctx context.Context, agent *peer, origin, cert, token 
 		return fmt.Errorf("agent: %w", err)
 	}
 	return nil
+}
+
+// clientProbe drives the real Dart bindings against a one-use local server.
+// Never pass tokens on the command line or trust the test CA system-wide.
+func (s scenario) runClient(ctx context.Context, agent *peer, origin, token, id string) (string, error) {
+	cmd := exec.CommandContext(ctx, s.clientProbe)
+	cmd.Env = append(os.Environ(), "SSL_CERT_FILE="+s.caFile, "SSL_CERT_DIR=")
+	cmd.Stderr = os.Stderr
+	client, err := startPeer(cmd, map[string]string{"origin": origin, "accessToken": token, "deviceId": id, "mode": s.mode})
+	if err != nil {
+		return "", err
+	}
+	defer client.stop()
+	if !client.out.Scan() || !strings.HasPrefix(client.out.Text(), "SESSION ") {
+		return "", errors.New("client did not request a session")
+	}
+	session := strings.TrimPrefix(client.out.Text(), "SESSION ")
+	if b, err := hex.DecodeString(session); err != nil || len(b) != 16 {
+		return "", errors.New("bad client session ID")
+	}
+	want := "direct"
+	if s.mode == "relay" {
+		want = "relay"
+	}
+	if err = client.checkPath(want); err != nil {
+		return "", fmt.Errorf("client: %w", err)
+	}
+	if err = agent.checkPath(want); err != nil {
+		return "", fmt.Errorf("agent: %w", err)
+	}
+	return session, nil
 }

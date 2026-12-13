@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+# Offline installs use launchd's automatic discovery at next boot/login.
+[ "$3" = / ] || exit 0
+/bin/launchctl bootout system/com.desk.agent 2>/dev/null || :
+/bin/launchctl bootstrap system /Library/LaunchDaemons/com.desk.agent.plist
+uid=$(/usr/bin/stat -f %u /dev/console)
+if [ "$uid" -ne 0 ] && /bin/launchctl print "gui/$uid" >/dev/null 2>&1; then
+    /bin/launchctl bootout "gui/$uid/com.desk.worker" 2>/dev/null || :
+    /bin/launchctl bootstrap "gui/$uid" /Library/LaunchAgents/com.desk.worker.plist
+fi

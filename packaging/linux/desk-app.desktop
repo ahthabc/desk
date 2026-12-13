@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Desk
+Comment=Remote desktop client
+Icon=desk
+Exec=/usr/lib/desk/desk-app
+Terminal=false
+Categories=Network;RemoteAccess;

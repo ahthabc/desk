@@ -110,3 +110,18 @@ func TestDesktopScenarios(t *testing.T) {
 		}
 	}
 }
+
+func TestClientSmokeLocalOnly(t *testing.T) {
+	t.Setenv("DESK_NAT", "1")
+	for _, mode := range []string{"direct", "relay", "view"} {
+		s, err := parseArgs([]string{"--client", mode, "server", "fake-agent", "dart-probe"})
+		if err != nil || !s.desktop || s.mode != mode || s.host() != "127.0.0.1" {
+			t.Fatalf("bad client smoke scenario %v", err)
+		}
+	}
+	for _, args := range [][]string{{"--client", "other", "s", "a", "p"}, {"--client", "s"}} {
+		if _, err := parseArgs(args); err == nil {
+			t.Fatalf("accepted invalid args %v", args)
+		}
+	}
+}

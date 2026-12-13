@@ -1,0 +1,13 @@
+[Unit]
+Description=Desk graphical session worker
+PartOf=graphical-session.target
+ConditionEnvironment=XDG_SESSION_TYPE=x11
+ConditionUser=!root
+
+[Service]
+ExecStart=/usr/bin/desk-agent worker
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=graphical-session.target

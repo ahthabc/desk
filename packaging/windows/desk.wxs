@@ -1,0 +1,39 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <Package Name="Desk" Manufacturer="Desk" Version="$(var.Version)"
+           Scope="perMachine" UpgradeCode="F03D3C59-7CFC-4D77-A7A0-23EF066A70EF">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Desk is installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Desk" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <Feature Id="Desk" Title="Desk" Level="1">
+      <ComponentGroupRef Id="Client" />
+    </Feature>
+    <ComponentGroup Id="Client" Directory="INSTALLFOLDER">
+      <Files Include="$(var.Bundle)/**">
+        <Exclude Files="$(var.Bundle)/desk-app.exe" />
+      </Files>
+      <Component Id="App" Guid="*">
+        <File Source="$(var.Bundle)/desk-app.exe" KeyPath="yes">
+          <Shortcut Id="DeskStartMenu" Directory="ProgramMenuFolder" Name="Desk"
+                    WorkingDirectory="INSTALLFOLDER" Advertise="yes" />
+        </File>
+      </Component>
+      <Component Id="Agent" Guid="*">
+        <File Source="$(var.Agent)" KeyPath="yes" />
+        <ServiceInstall Id="InstallDeskAgent" Name="DeskAgent" DisplayName="Desk Agent"
+                        Description="Desk remote desktop service. Requires device enrollment."
+                        Type="ownProcess" Start="auto" ErrorControl="normal"
+                        Arguments="service" Account="LocalSystem" Vital="yes">
+          <util:ServiceConfig FirstFailureActionType="restart" SecondFailureActionType="restart"
+                              ThirdFailureActionType="restart" RestartServiceDelayInSeconds="5"
+                              ResetPeriodInDays="1" />
+        </ServiceInstall>
+        <ServiceControl Id="ControlDeskAgent" Name="DeskAgent"
+                        Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+      </Component>
+    </ComponentGroup>
+  </Package>
+</Wix>

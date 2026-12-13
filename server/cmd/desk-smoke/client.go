@@ -204,32 +204,40 @@ func (a api) exercise(ctx context.Context, password string, s scenario, cert str
 	}
 	grant := map[string]string{
 		"name": "lab-control", "subjectType": "user", "subjectId": user.ID,
-		"targetType": "device", "targetId": device.DeviceID, "permission": "control",
+		"targetType": "device", "targetId": device.DeviceID, "permission": issue["permission"],
 	}
 	if err := a.request(ctx, "POST", "/api/admin/policies", admin, grant, nil, 200); err != nil {
 		return err
 	}
-	var result issuedSession
-	if err := a.request(ctx, "POST", sessions, desktop, issue, &result, 200); err != nil {
-		return err
-	}
-	if result.DevicePublicKey != enroll["publicKey"] {
-		return errors.New("session device key differs from enrollment")
-	}
-	if agent != nil {
-		var resumed issuedSession
-		renew := func(pub string) (issuedSession, error) {
-			issue["controllerPubkey"] = pub
-			issue["reconnectOf"] = result.SessionID
-			err := a.request(ctx, "POST", sessions, desktop, issue, &resumed, 200)
-			return resumed, err
-		}
-		err = s.connect(ctx, agent, a.origin, cert, desktop, controllerKey, result, func() error {
-			return a.request(ctx, "POST", "/api/admin/sessions/"+result.SessionID+"/terminate", admin, nil, nil, 200)
-		}, renew)
-		if err != nil || !s.desktop {
+	var result, resumed issuedSession
+	if s.clientProbe != "" {
+		result.SessionID, err = s.runClient(ctx, agent, a.origin, desktop, device.DeviceID)
+		if err != nil {
 			return err
 		}
+	} else {
+		if err := a.request(ctx, "POST", sessions, desktop, issue, &result, 200); err != nil {
+			return err
+		}
+		if result.DevicePublicKey != enroll["publicKey"] {
+			return errors.New("session device key differs from enrollment")
+		}
+		if agent != nil {
+			renew := func(pub string) (issuedSession, error) {
+				issue["controllerPubkey"] = pub
+				issue["reconnectOf"] = result.SessionID
+				err := a.request(ctx, "POST", sessions, desktop, issue, &resumed, 200)
+				return resumed, err
+			}
+			err = s.connect(ctx, agent, a.origin, cert, desktop, controllerKey, result, func() error {
+				return a.request(ctx, "POST", "/api/admin/sessions/"+result.SessionID+"/terminate", admin, nil, nil, 200)
+			}, renew)
+			if err != nil || !s.desktop {
+				return err
+			}
+		}
+	}
+	if agent != nil {
 		var page struct {
 			Items []struct {
 				ID, State, Path, Reason, Permission, ReconnectOf  string

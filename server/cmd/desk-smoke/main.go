@@ -52,6 +52,7 @@ func run(ctx context.Context, s scenario) error {
 		return err
 	}
 	defer client.CloseIdleConnections()
+	s.caFile = filepath.Join(dir, "cert.pem")
 	password := rand.Text()
 	config := filepath.Join(dir, "desk.yaml")
 	var relayConfig string

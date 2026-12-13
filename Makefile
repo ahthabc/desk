@@ -71,3 +71,17 @@ test-desktop:
 
 test-desktop-linux:
 	sh server/scripts/test-desktop-linux.sh
+
+.PHONY: build-client package-client test-client
+
+build-client:
+	python3 -B app/tool/build.py
+
+# Development installers only. Signing and publication are separate actions.
+package-client:
+	python3 -B app/tool/build.py --package development
+
+test-client:
+	python3 -B app/tool/test_build.py
+	python3 -B packaging/test_package.py
+	sh server/scripts/test-client.sh

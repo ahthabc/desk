@@ -1,0 +1,7 @@
+set -e
+systemctl --global enable desk-worker.service
+systemctl enable desk-agent.service
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    systemctl restart desk-agent.service
+fi
