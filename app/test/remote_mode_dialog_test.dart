@@ -81,6 +81,18 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('display retries are visible while unattended mode stays on', (
+    tester,
+  ) async {
+    await device.setUnattended();
+    device.worker = 'display_pending';
+    await open(tester);
+    await tap(tester, '取消');
+    expect(find.textContaining('主显示器'), findsOneWidget);
+    expect(find.textContaining('自动重试'), findsOneWidget);
+    expect(device.unattended, isTrue);
+  });
+
   testWidgets('existing and future grants require explicit local opt-in', (
     tester,
   ) async {

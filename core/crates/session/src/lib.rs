@@ -29,6 +29,10 @@ pub enum Command {
 pub trait Backend: Send + Sync {
     fn status(&self) -> AgentStatus;
     fn desktop(&self) -> Result<Desktop, Reason>;
+    /// 仅在首次预留前等待已绑定的桌面报告，后续检查必须立即返回。
+    fn initial_desktop(&self) -> impl Future<Output = Result<Desktop, Reason>> + Send {
+        std::future::ready(self.desktop())
+    }
     fn instance(&self) -> Option<(u64, u64)> {
         self.desktop().ok().map(|d| (d.session, d.worker))
     }

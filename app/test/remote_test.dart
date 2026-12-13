@@ -81,6 +81,19 @@ void main() {
     );
   }
 
+  testWidgets('missing desktop does not assume the user logged out', (
+    tester,
+  ) async {
+    await open(tester);
+    remote.value = const RemoteInfo(
+      phase: RemotePhase.ended,
+      reason: 'NO_ACTIVE_SESSION',
+    );
+    await tester.pump();
+    expect(find.textContaining('本地桌面'), findsOneWidget);
+    expect(find.textContaining('没有已登录'), findsNothing);
+  });
+
   testWidgets('view permission overrides native control flag', (tester) async {
     await open(tester, view: true);
     expect(find.byType(Texture), findsOneWidget);
@@ -115,6 +128,7 @@ void main() {
       expect(remote.events.last, 'release');
       expect(find.byType(Texture), findsNothing);
       expect(find.textContaining('锁屏'), findsOneWidget);
+      expect(find.textContaining('显示器'), findsOneWidget);
       remote.events.clear();
       await input(tester);
       expect(remote.events, isEmpty);

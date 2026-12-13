@@ -44,6 +44,9 @@ pub struct Packet {
     pub input: Option<InputEvent>,
     #[prost(bytes, tag = "11")]
     pub video: Vec<u8>,
+    /// 仅用于本机提示和首次就绪等待，不改变网络协议的授权判定。
+    #[prost(bool, tag = "12")]
+    pub display_pending: bool,
 }
 
 impl Packet {

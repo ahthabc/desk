@@ -39,8 +39,31 @@ impl Worker {
         self.started = false;
     }
 
-    fn report(&mut self, prompt: bool) -> Result<Packet> {
-        let mut status = desk_capture::status(prompt);
+    fn report(&mut self, prompt: bool) -> Packet {
+        self.report_with(desk_capture::status(prompt), desk_capture::dimensions)
+    }
+
+    fn report_with(
+        &mut self,
+        mut status: desk_proto::v1::AgentStatus,
+        dimensions: impl FnOnce() -> Result<(u32, u32)>,
+    ) -> Packet {
+        // 显示器重配期间可能暂时没有有效尺寸。保留当前 worker 和会话身份，
+        // 由下一次心跳重新探测，已开始的会话仍须经过正常的暂停握手。
+        let mut display_pending = false;
+        let (width, height) = if status.desktop_available && !self.waiting_for_pause {
+            match dimensions() {
+                Ok((w, h)) if w > 0 && h > 0 => desk_codec::dimensions(w, h),
+                _ => {
+                    display_pending = true;
+                    status.desktop_available = false;
+                    status.unavailable_reason = Reason::DesktopUnavailable as _;
+                    (0, 0)
+                }
+            }
+        } else {
+            (0, 0)
+        };
         if !status.desktop_available && self.started {
             self.pause();
             // 防止瞬间锁屏又解锁，服务尚未收到锁屏消息就恢复旧代次。
@@ -50,18 +73,13 @@ impl Worker {
             status.desktop_available = false;
             status.unavailable_reason = Reason::DesktopUnavailable as _;
         }
-        let (width, height) = if status.desktop_available {
-            let (w, h) = desk_capture::dimensions()?;
-            desk_codec::dimensions(w, h)
-        } else {
-            (0, 0)
-        };
-        Ok(Packet {
+        Packet {
             status: Some(status),
+            display_pending,
             width,
             height,
             ..Packet::new(Kind::Ready)
-        })
+        }
     }
 
     fn process(&mut self, msg: Packet, sid: u64) -> Result<Option<Packet>> {
@@ -69,7 +87,7 @@ impl Worker {
             return Ok(None);
         }
         if desk_capture::active_session().ok() != Some(sid) {
-            return Ok(Some(self.report(false)?));
+            return Ok(Some(self.report(false)));
         }
         if msg.kind() == Kind::Input {
             let event = msg.input.context("missing input")?;
@@ -96,7 +114,7 @@ impl Worker {
         let frame = video.encoder.encode(&pixels, force, msg.bitrate, msg.fps)?;
         video.first = false;
         if desk_capture::active_session().ok() != Some(sid) {
-            return Ok(Some(self.report(false)?));
+            return Ok(Some(self.report(false)));
         }
         Ok(Some(Packet {
             session: msg.session,
@@ -122,7 +140,7 @@ pub async fn run_with_policy(
     ensure!(desk_capture::session_id() == Some(sid), "wrong console");
     let (mut reader, mut writer) = tokio::io::split(io);
     let mut worker = Worker::default();
-    worker.report(true)?.send(&mut writer).await?;
+    worker.report(true).send(&mut writer).await?;
     let mut heartbeat = interval(Duration::from_millis(250));
     let mut approval = None;
     loop {
@@ -134,7 +152,7 @@ pub async fn run_with_policy(
                 msg=&mut reading=>break msg?,
                 _=heartbeat.tick()=>{
                     ensure!(desk_capture::session_id()==Some(sid),"console changed");
-                    worker.report(false)?.send(&mut writer).await?;
+                    worker.report(false).send(&mut writer).await?;
                 }
                 result=async {
                     let (session,query):&mut (u64,std::pin::Pin<Box<_>>)=approval.as_mut().unwrap();
@@ -177,7 +195,7 @@ pub async fn run_with_policy(
                     Ok(Some(pkt)) => pkt.send(&mut writer).await?,
                     Ok(None) => {}
                     Err(err) => {
-                        let state = worker.report(false)?;
+                        let state = worker.report(false);
                         if state.status.unwrap().desktop_available {
                             return Err(err);
                         }
@@ -194,6 +212,34 @@ pub async fn run_with_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_probe_failure_keeps_worker_alive_until_recovery() {
+        let mut worker = Worker::default();
+        let active = desk_proto::v1::AgentStatus {
+            desktop_available: true,
+            ..Default::default()
+        };
+        let pending = worker.report_with(active, || anyhow::bail!("display initializing"));
+        assert_eq!(
+            pending.status.unwrap().unavailable_reason(),
+            Reason::DesktopUnavailable
+        );
+        assert_eq!(pending.width, 0);
+        assert!(pending.display_pending);
+        let zero = worker.report_with(active, || Ok((0, 0)));
+        assert!(!zero.status.unwrap().desktop_available);
+        let ready = worker.report_with(active, || Ok((2560, 1440)));
+        assert!(ready.status.unwrap().desktop_available);
+        assert!(!ready.display_pending);
+        assert_eq!((ready.width, ready.height), (1920, 1080));
+        worker.started = true;
+        let failed = worker.report_with(active, || anyhow::bail!("display reconfigured"));
+        assert!(!failed.status.unwrap().desktop_available);
+        assert!(worker.waiting_for_pause && !worker.started);
+        let held = worker.report_with(active, || panic!("must wait for pause"));
+        assert!(!held.status.unwrap().desktop_available);
+    }
 
     #[tokio::test]
     async fn no_activation_no_desktop_calls() -> Result<()> {

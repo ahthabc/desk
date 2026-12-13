@@ -12,6 +12,9 @@ use windows::{
     core::Interface,
 };
 
+#[path = "windows_gdi.rs"]
+mod gdi;
+
 pub fn session_id() -> Option<u64> {
     unsafe {
         let mut sid = 0;
@@ -70,7 +73,12 @@ fn primary() -> Result<(IDXGIAdapter1, IDXGIOutput1, DXGI_OUTPUT_DESC)> {
                 };
                 let desc = output.GetDesc()?;
                 let r = desc.DesktopCoordinates;
-                if desc.AttachedToDesktop.as_bool() && r.left == 0 && r.top == 0 {
+                if desc.AttachedToDesktop.as_bool()
+                    && r.left == 0
+                    && r.top == 0
+                    && r.right > 0
+                    && r.bottom > 0
+                {
                     return Ok((adapter, output.cast()?, desc));
                 }
             }
@@ -80,11 +88,50 @@ fn primary() -> Result<(IDXGIAdapter1, IDXGIOutput1, DXGI_OUTPUT_DESC)> {
 }
 
 pub fn dimensions() -> Result<(u32, u32)> {
-    let rect = primary()?.2.DesktopCoordinates;
-    Ok((rect.right.try_into()?, rect.bottom.try_into()?))
+    // Query the primary display mode without opening a DXGI factory on every heartbeat.
+    gdi::dimensions().or_else(|_| {
+        let rect = primary()?.2.DesktopCoordinates;
+        Ok((rect.right.try_into()?, rect.bottom.try_into()?))
+    })
 }
 
-pub(crate) struct Source {
+fn can_use_gdi(err: &anyhow::Error) -> bool {
+    use windows::Win32::Foundation::E_NOINTERFACE;
+    err.downcast_ref::<windows::core::Error>().is_some_and(|e| {
+        matches!(
+            e.code(),
+            DXGI_ERROR_NOT_FOUND | DXGI_ERROR_UNSUPPORTED | E_NOINTERFACE
+        )
+    })
+}
+
+pub(crate) enum Source {
+    Dxgi(Box<DxgiSource>),
+    Gdi,
+}
+
+impl Source {
+    pub fn new() -> Result<Self> {
+        match DxgiSource::new() {
+            Ok(source) => Ok(Self::Dxgi(Box::new(source))),
+            // Never retry a denial, session change or lost access with another API.
+            Err(e) if can_use_gdi(&e) => {
+                gdi::dimensions()?;
+                Ok(Self::Gdi)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn read(&mut self, force: bool) -> Result<Option<Pixels>> {
+        match self {
+            Self::Dxgi(source) => source.read(force),
+            Self::Gdi => gdi::read().map(Some),
+        }
+    }
+}
+
+pub(crate) struct DxgiSource {
     output: IDXGIOutput1,
     desktop: IDXGIOutputDuplication,
     context: ID3D11DeviceContext,
@@ -95,7 +142,7 @@ pub(crate) struct Source {
     cursor: Vec<u8>,
 }
 
-impl Source {
+impl DxgiSource {
     pub fn new() -> Result<Self> {
         let (adapter, output, desc) = primary()?;
         let r = desc.DesktopCoordinates;
@@ -264,5 +311,32 @@ impl Source {
             let frame = frame?;
             Ok(Some(frame))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::{E_ACCESSDENIED, E_NOINTERFACE};
+
+    #[test]
+    fn only_missing_or_unsupported_duplication_allows_gdi() {
+        for code in [DXGI_ERROR_NOT_FOUND, DXGI_ERROR_UNSUPPORTED, E_NOINTERFACE] {
+            assert!(can_use_gdi(
+                &anyhow::Error::new(windows::core::Error::from_hresult(code)).context("DXGI")
+            ));
+        }
+        for code in [
+            E_ACCESSDENIED,
+            DXGI_ERROR_ACCESS_DENIED,
+            DXGI_ERROR_ACCESS_LOST,
+            DXGI_ERROR_SESSION_DISCONNECTED,
+            DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+        ] {
+            assert!(!can_use_gdi(
+                &windows::core::Error::from_hresult(code).into()
+            ));
+        }
+        assert!(!can_use_gdi(&anyhow::anyhow!("unknown error")));
     }
 }

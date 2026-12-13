@@ -130,7 +130,8 @@ impl<B: Backend + 'static> Runtime<B> {
             .await?;
             return Ok(());
         }
-        let initial = self.backend.desktop();
+        let received = Instant::now();
+        let initial = self.backend.initial_desktop().await;
         let desktop = || match (initial, self.backend.desktop()) {
             (Err(e), _) => Err(e),
             (Ok(a), Ok(b)) if a.worker != b.worker || a.session != b.session => {
@@ -144,7 +145,7 @@ impl<B: Backend + 'static> Runtime<B> {
             (_, d) => d,
         };
         let start = Instant::now();
-        let mut at_ms = server;
+        let mut at_ms = server.saturating_add(start.duration_since(received).as_millis() as i64);
         let mut confirmed = start;
         let result = self
             .device

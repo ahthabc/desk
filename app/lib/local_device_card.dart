@@ -36,6 +36,9 @@ class LocalDeviceCard extends StatelessWidget {
           'ready' when device.unattended =>
             '后台授权的账号无需本机确认即可连接。重启后自动恢复，关闭开关可停用。',
           'ready' => '每次连接都需在本机确认。关闭开关会断开当前远程连接。',
+          'starting' => '正在检测本机桌面…',
+          'display_pending' => '暂时无法读取主显示器尺寸，正在自动重试。请检查显示器连接和显示设置。',
+          'offline' || 'REASON_NO_ACTIVE_SESSION' => '正在等待本地桌面，请确认当前用户已在本机登录。',
           'REASON_PERMISSION_NOT_GRANTED' =>
             '请在「系统设置 → 隐私与安全性」中补齐权限。如已开启，请重启客户端。',
           'REASON_UNSUPPORTED_ENVIRONMENT' => '当前桌面环境不支持远程控制。',

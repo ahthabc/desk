@@ -5,7 +5,7 @@ use desk_net::Desktop;
 use desk_proto::v1::{AgentStatus, DeviceState, MacosPermissionStatus, Reason, VideoCodec};
 use desk_session::{Backend, Command};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 
 #[derive(Default, Clone)]
 pub struct Hub(Arc<Mutex<State>>, Arc<Notify>);
@@ -55,6 +55,8 @@ impl State {
 struct Worker {
     desktop: Desktop,
     status: AgentStatus,
+    first_probe: Option<watch::Sender<()>>,
+    display_pending: bool,
     run: Option<u64>,
     connected_username: Option<String>,
     epoch: Option<u32>,
@@ -69,6 +71,15 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     time::{Duration, Instant, interval, timeout},
 };
+
+impl Worker {
+    fn available(&self) -> Result<Desktop, Reason> {
+        self.status
+            .desktop_available
+            .then_some(self.desktop)
+            .ok_or(self.status.unavailable_reason())
+    }
+}
 
 fn absent() -> AgentStatus {
     AgentStatus {
@@ -149,6 +160,8 @@ impl Hub {
             worker: match &s.worker {
                 None => "offline",
                 Some(w) if w.status.desktop_available => "ready",
+                Some(w) if w.display_pending => "display_pending",
+                Some(w) if w.first_probe.is_some() => "starting",
                 Some(w) => w.status.unavailable_reason().as_str_name(),
             },
         }
@@ -170,7 +183,12 @@ impl Hub {
                 height: 0,
                 codec: VideoCodec::Vp9,
             },
-            status: absent(),
+            status: AgentStatus {
+                unavailable_reason: Reason::DesktopUnavailable as _,
+                ..Default::default()
+            },
+            first_probe: Some(watch::channel(()).0),
+            display_pending: false,
             run: None,
             connected_username: None,
             epoch: None,
@@ -198,6 +216,14 @@ impl Hub {
                     w.desktop.height = msg.height;
                 }
                 w.status = status;
+                w.display_pending = msg.display_pending
+                    && !status.desktop_available
+                    && status.unavailable_reason() == Reason::DesktopUnavailable;
+                // 只有首次探测主屏失败时继续等待。锁屏、权限不足等立即返回。
+                // 结束探测或移除 worker 都会关闭通道，唤醒等待者。
+                if !w.display_pending {
+                    w.first_probe = None;
+                }
             }
             Kind::Frame => {
                 // 记录实际编码完成的关键帧。即使入队失败或暂停，也要遵守每秒一次的限制。
@@ -361,11 +387,27 @@ impl Backend for Hub {
     }
     fn desktop(&self) -> Result<Desktop, Reason> {
         let s = self.0.lock().unwrap();
-        let w = s.worker.as_ref().ok_or(Reason::NoActiveSession)?;
-        if !w.status.desktop_available {
-            return Err(w.status.unavailable_reason());
+        s.worker
+            .as_ref()
+            .ok_or(Reason::NoActiveSession)?
+            .available()
+    }
+    async fn initial_desktop(&self) -> Result<Desktop, Reason> {
+        let (original, mut pending) = {
+            let s = self.0.lock().unwrap();
+            let w = s.worker.as_ref().ok_or(Reason::NoActiveSession)?;
+            let Some(report) = &w.first_probe else {
+                return w.available();
+            };
+            (w.desktop, report.subscribe())
+        };
+        let _ = timeout(Duration::from_secs(1), pending.changed()).await;
+        let s = self.0.lock().unwrap();
+        let w = s.worker.as_ref().ok_or(Reason::LocalSessionChanged)?;
+        if w.desktop.session != original.session || w.desktop.worker != original.worker {
+            return Err(Reason::LocalSessionChanged);
         }
-        Ok(w.desktop)
+        w.available()
     }
     fn command(&self, cmd: Command) -> Result<()> {
         let mut s = self.0.lock().unwrap();
@@ -480,6 +522,64 @@ mod tests {
             }),
             ..Packet::new(Kind::Ready)
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn initial_desktop_waits_only_for_the_original_worker() -> Result<()> {
+        let hub = Hub::companion();
+        hub.signal(Some(DeviceState::Active));
+        hub.configure(true, true, Some(1));
+        let _rx = hub.attach(3)?;
+        let (result, _) = tokio::join!(biased; hub.initial_desktop(), async {
+            let mut pending = Packet::new(Kind::Ready);
+            pending.status = Some(AgentStatus {
+                unavailable_reason: Reason::DesktopUnavailable as _,
+                ..Default::default()
+            });
+            pending.display_pending = true;
+            hub.receive(pending).unwrap();
+            assert_eq!(hub.snapshot("active").worker, "display_pending");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            hub.receive(ready()).unwrap();
+        });
+        assert_eq!(result.unwrap().session, 3);
+        for sid in [3, 4] {
+            hub.detach();
+            let _rx = hub.attach(3)?;
+            let (result, _) = tokio::join!(biased; hub.initial_desktop(), async {
+                hub.detach();
+                let _new = hub.attach(sid).unwrap();
+                hub.receive(ready()).unwrap();
+            });
+            assert_eq!(result.unwrap_err(), Reason::LocalSessionChanged);
+        }
+        hub.detach();
+        let _rx = hub.attach(3)?;
+        let start = Instant::now();
+        assert_eq!(
+            hub.initial_desktop().await.unwrap_err(),
+            Reason::DesktopUnavailable
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+        Ok(())
+    }
+
+    #[test]
+    fn attached_worker_is_not_a_missing_login() -> Result<()> {
+        let hub = Hub::companion();
+        hub.signal(Some(DeviceState::Active));
+        hub.configure(true, true, Some(1));
+        let _rx = hub.attach(3)?;
+        assert_eq!(hub.desktop().unwrap_err(), Reason::DesktopUnavailable);
+        assert_eq!(
+            hub.status().unavailable_reason(),
+            Reason::DesktopUnavailable
+        );
+        hub.receive(ready())?;
+        assert_eq!(hub.desktop().unwrap().session, 3);
+        hub.detach();
+        assert_eq!(hub.desktop().unwrap_err(), Reason::NoActiveSession);
+        Ok(())
     }
 
     #[test]
