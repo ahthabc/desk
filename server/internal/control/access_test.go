@@ -78,7 +78,7 @@ func TestPolicyLifecycleAndVisibility(t *testing.T) {
 	user := seedUser(t, s, "operator", "user")
 	adminToken, userToken := accessFor(t, s, admin), accessFor(t, s, user)
 	all := []Device{
-		{ID: randomID(), Name: "visible", PublicKey: randomID() + randomID(), State: "active"},
+		{ID: randomID(), Name: "visible", OS: "linux", PublicKey: randomID() + randomID(), State: "active"},
 		{ID: randomID(), Name: "other", PublicKey: randomID() + randomID(), State: "active"},
 	}
 	if err := s.DB.Create(&all).Error; err != nil {
@@ -127,7 +127,7 @@ func TestPolicyLifecycleAndVisibility(t *testing.T) {
 		t.Fatalf("visible page %v", page)
 	}
 	item := items[0].(map[string]any)
-	if item["id"] != all[0].ID || item["permission"] != "control" || item["online"] != true {
+	if item["id"] != all[0].ID || item["os"] != "linux" || item["permission"] != "control" || item["online"] != true {
 		t.Fatalf("device %v", item)
 	}
 	if err := s.DB.Delete(&member).Error; err != nil {

@@ -101,6 +101,7 @@ func writePolicy(c *Call) (any, error) {
 type deviceGrant struct {
 	ID         string `json:"id"`
 	Name       string `json:"name"`
+	OS         string `json:"os"`
 	Online     bool   `json:"online"`
 	Permission string `json:"permission"`
 }
@@ -125,7 +126,7 @@ func deviceGrants(db *gorm.DB, userID, deviceID string) ([]deviceGrant, error) {
 				Where("((subject_type = ? AND subject_id = ?) OR (subject_type = ? AND subject_id IN (?)))", "user", userID, "user_group", userGroups)
 		}
 		groupDevices := db.Model(&DeviceGroupMember{}).Select("device_id").Where("group_id IN (?)", targets("device_group"))
-		q := db.Model(&Device{}).Select("id", "name").Where("state = ?", "active").
+		q := db.Model(&Device{}).Select("id", "name", "os").Where("state = ?", "active").
 			Where("(id IN (?) OR id IN (?))", targets("device"), groupDevices)
 		if deviceID != "" {
 			q = q.Where("id = ?", deviceID)
@@ -135,7 +136,7 @@ func deviceGrants(db *gorm.DB, userID, deviceID string) ([]deviceGrant, error) {
 			return nil, err
 		}
 		for _, d := range devices {
-			grants[d.ID] = deviceGrant{ID: d.ID, Name: d.Name, Permission: level}
+			grants[d.ID] = deviceGrant{ID: d.ID, Name: d.Name, OS: d.OS, Permission: level}
 		}
 	}
 	for _, g := range grants {
