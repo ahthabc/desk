@@ -247,6 +247,10 @@ impl Hub {
                     status.windows_desktops.is_empty(),
                     "worker cannot advertise sessions"
                 );
+                ensure!(
+                    !status.supports_secure_desktop,
+                    "user worker cannot advertise secure desktop support"
+                );
                 if status.desktop_available {
                     ensure!(
                         msg.width != 0
@@ -760,6 +764,23 @@ mod tests {
                 assert_eq!(state.request_id, Some(8));
                 assert!(!state.allowed);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn user_worker_cannot_claim_secure_desktop_support() -> Result<()> {
+        for hub in [Hub::default(), Hub::companion()] {
+            hub.signal(Some(DeviceState::Active));
+            hub.configure(true, false, None);
+            let _rx = hub.attach(1)?;
+            let mut packet = ready();
+            packet.status.as_mut().unwrap().supports_secure_desktop = true;
+            assert!(hub.receive(packet).is_err());
+            assert!(!hub.status().supports_secure_desktop);
+            assert!(!hub.status().desktop_available);
+            hub.receive(ready())?;
+            assert!(hub.status().desktop_available);
         }
         Ok(())
     }

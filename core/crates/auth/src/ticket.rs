@@ -202,6 +202,12 @@ impl TicketVerifier {
         {
             return Err(TicketError::BadField("desktop_id"));
         }
+        // 安全桌面授权不能用于仅查看票据，也不能随默认桌面改变目标。
+        if ticket.secure_desktop
+            && (ticket.permission() != Permission::Control || ticket.desktop_id.is_empty())
+        {
+            return Err(TicketError::BadField("secure_desktop"));
+        }
         if ticket.session_id.is_empty() {
             return Err(TicketError::BadField("session_id"));
         }
@@ -338,6 +344,31 @@ mod tests {
         let ticket = accept_with(|_| {}, T0 + 1_000).expect("valid ticket");
         assert_eq!(ticket.session_id, "sess-1");
         assert_eq!(ticket.permission(), Permission::Control);
+    }
+
+    #[test]
+    fn secure_desktop_requires_control_and_an_explicit_target() {
+        for (permission, bound) in [
+            (Permission::View, true),
+            (Permission::View, false),
+            (Permission::Control, false),
+            (Permission::Control, true),
+        ] {
+            let result = accept_with(
+                |ticket| {
+                    ticket.secure_desktop = true;
+                    ticket.permission = permission as i32;
+                    ticket.desktop_id = if bound { "a".repeat(32) } else { String::new() };
+                },
+                T0,
+            );
+            if permission == Permission::Control && bound {
+                assert!(result.unwrap().secure_desktop);
+            } else {
+                assert_eq!(result, Err(TicketError::BadField("secure_desktop")));
+            }
+        }
+        assert!(accept_with(|t| t.permission = Permission::View as i32, T0).is_ok());
     }
 
     #[test]
