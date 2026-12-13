@@ -1,8 +1,8 @@
 use desk_proto::prost::Message;
 use desk_proto::v1::{
     AgentStatus, FrameHeader, MacosPermissionStatus, Permission, Reason, SessionEventAck,
-    SessionEventType, SessionTicket, SessionVerdict, SignalMessage, Verdict, VideoCodec,
-    signal_message,
+    SessionEventRejectReason, SessionEventType, SessionTicket, SessionVerdict, SignalMessage,
+    Verdict, VideoCodec, signal_message,
 };
 
 #[test]
@@ -55,6 +55,7 @@ fn session_event_ack_round_trip() {
         body: Some(signal_message::Body::SessionEventAck(SessionEventAck {
             session_id: "s1".into(),
             r#type: SessionEventType::Established as i32,
+            reject_reason: SessionEventRejectReason::InvalidEvent as i32,
         })),
     };
 
@@ -65,6 +66,16 @@ fn session_event_ack_round_trip() {
         panic!("expected a SessionEventAck body");
     };
     assert_eq!(ack.r#type(), SessionEventType::Established);
+    assert_eq!(ack.reject_reason(), SessionEventRejectReason::InvalidEvent);
+    assert_eq!(ack.encode_to_vec(), b"\x0a\x02s1\x10\x02\x18\x01");
+}
+
+#[test]
+fn legacy_event_ack_is_success() {
+    let bytes = b"\x0a\x02s1\x10\x02";
+    let ack = SessionEventAck::decode(&bytes[..]).expect("legacy ack");
+    assert_eq!(ack.reject_reason, 0);
+    assert_eq!(ack.encode_to_vec(), bytes);
 }
 
 #[test]

@@ -37,7 +37,7 @@ func TestSessionRevocationOverSignal(t *testing.T) {
 				t.Helper()
 				signalWrite(t, ws, &deskv1.SignalMessage{Body: &deskv1.SignalMessage_SessionEvent{SessionEvent: e}})
 				ack := signalRead(t, ws).GetSessionEventAck()
-				if ack.GetSessionId() != sid || ack.GetType() != e.Type {
+				if ack.GetRejectReason() != 0 || ack.GetSessionId() != sid || ack.GetType() != e.Type {
 					t.Fatal("bad event ack", ack)
 				}
 			}

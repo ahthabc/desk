@@ -8,11 +8,18 @@ import (
 	"gorm.io/gorm"
 )
 
-var errSessionEvent = errors.New("invalid session event")
+var (
+	errSessionEvent   = errors.New("invalid session event")
+	errUnknownSession = errors.New("unknown session for device")
+)
+
+func validSessionID(id string) bool {
+	return id != "" && len(id) <= 32 && !strings.ContainsRune(id, '\x00')
+}
 
 // 只在事务提交或确认同类事件已经入库后返回成功，供信令层发送 Ack。
 func (s *Server) recordEvent(deviceID string, e *deskv1.SessionEvent) error {
-	if deviceID == "" || e.GetSessionId() == "" || e.Type < deskv1.SessionEventType_SESSION_EVENT_TYPE_RESERVED ||
+	if deviceID == "" || !validSessionID(e.GetSessionId()) || e.Type < deskv1.SessionEventType_SESSION_EVENT_TYPE_RESERVED ||
 		e.Type > deskv1.SessionEventType_SESSION_EVENT_TYPE_FAILED {
 		return errSessionEvent
 	}
@@ -21,11 +28,14 @@ func (s *Server) recordEvent(deviceID string, e *deskv1.SessionEvent) error {
 	var row Session
 	err := s.DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Take(&row, "id = ? AND device_id = ?", e.SessionId, deviceID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errUnknownSession
+			}
 			return err
 		}
 		// 某些数据库的默认排序规则不区分大小写。
 		if row.DeviceID != deviceID || row.ID != e.SessionId {
-			return errSessionEvent
+			return errUnknownSession
 		}
 		if row.seenEvent(e.Type) {
 			return nil
@@ -140,7 +150,7 @@ func (s *Server) sessionReport(deviceID string, r *deskv1.SessionReport) (*deskv
 		v := &deskv1.Verdict{SessionId: id, Reason: deskv1.Reason_REASON_NOT_AUTHORIZED}
 		state := item.GetState()
 		if (state == deskv1.ReportedState_REPORTED_STATE_RESERVED || state == deskv1.ReportedState_REPORTED_STATE_ESTABLISHED) &&
-			id != "" && len(id) <= 32 && !strings.ContainsRune(id, '\x00') {
+			validSessionID(id) {
 			if pending[id] == nil {
 				ids = append(ids, id)
 				pending[id] = v

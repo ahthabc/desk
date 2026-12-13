@@ -15,6 +15,7 @@ import (
 	deskv1 "desk/server/internal/pb/desk/v1"
 	"github.com/coder/websocket"
 	"google.golang.org/protobuf/proto"
+	"gorm.io/gorm"
 )
 
 func signalDial(t *testing.T, s *Server) (*websocket.Conn, *deskv1.Challenge) {
@@ -259,7 +260,7 @@ func TestDeviceSignalAcknowledgesCommittedEvents(t *testing.T) {
 	event := &deskv1.SessionEvent{SessionId: row.ID, Type: eventReserved, AtMs: row.IssuedAtMS}
 	signalWrite(t, ws, &deskv1.SignalMessage{Body: &deskv1.SignalMessage_SessionEvent{SessionEvent: event}})
 	ack := signalRead(t, ws).GetSessionEventAck()
-	if ack.GetSessionId() != row.ID || ack.GetType() != eventReserved || eventRow(t, s, row.ID).State != "reserved" {
+	if ack.GetRejectReason() != 0 || ack.GetSessionId() != row.ID || ack.GetType() != eventReserved || eventRow(t, s, row.ID).State != "reserved" {
 		t.Fatalf("missing durable reservation or mismatched ack %v", ack)
 	}
 	report := &deskv1.SessionReport{Sessions: []*deskv1.ReportedSession{{SessionId: row.ID, State: deskv1.ReportedState_REPORTED_STATE_RESERVED}}}
@@ -282,10 +283,17 @@ func TestDeviceSignalAcknowledgesCommittedEvents(t *testing.T) {
 	signalWrite(t, ws, &deskv1.SignalMessage{Body: &deskv1.SignalMessage_SessionEvent{SessionEvent: other}})
 	start := &deskv1.SessionEvent{SessionId: row.ID, Type: eventEstablished, Path: deskv1.ConnectionPath_CONNECTION_PATH_RELAY, AtMs: row.IssuedAtMS + 50}
 	end := &deskv1.SessionEvent{SessionId: row.ID, Type: eventEnded, Reason: deskv1.Reason_REASON_REVOKED, AtMs: row.IssuedAtMS + 100}
+	// 被拒的结束事件不能提前耗尽撤销后的补报窗口。
+	invalidEnd := &deskv1.SessionEvent{SessionId: row.ID, Type: eventEnded, Reason: deskv1.Reason_REASON_REVOKED, AtMs: row.IssuedAtMS - 1}
+	signalWrite(t, ws, &deskv1.SignalMessage{Body: &deskv1.SignalMessage_SessionEvent{SessionEvent: invalidEnd}})
+	ack = signalRead(t, ws).GetSessionEventAck()
+	if ack.GetSessionId() != row.ID || ack.GetType() != eventEnded || ack.GetRejectReason() != deskv1.SessionEventRejectReason_SESSION_EVENT_REJECT_REASON_INVALID_EVENT {
+		t.Fatalf("missing rejection after disable: %v", ack)
+	}
 	for _, e := range []*deskv1.SessionEvent{event, start, end} {
 		signalWrite(t, ws, &deskv1.SignalMessage{Body: &deskv1.SignalMessage_SessionEvent{SessionEvent: e}})
 		ack = signalRead(t, ws).GetSessionEventAck()
-		if ack.GetSessionId() != row.ID || ack.GetType() != e.Type {
+		if ack.GetRejectReason() != 0 || ack.GetSessionId() != row.ID || ack.GetType() != e.Type {
 			t.Fatalf("missing late %v ack after disable %v", e.Type, ack)
 		}
 	}
@@ -320,7 +328,7 @@ func TestDeviceSignalTerminationThenDisable(t *testing.T) {
 				failed := &deskv1.SessionEvent{SessionId: id, Type: eventFailed, Reason: deskv1.Reason_REASON_REVOKED, AtMs: row.IssuedAtMS + 100}
 				signalWrite(t, ws, &deskv1.SignalMessage{Body: &deskv1.SignalMessage_SessionEvent{SessionEvent: failed}})
 				ack := signalRead(t, ws).GetSessionEventAck()
-				if ack.GetSessionId() != id || ack.GetType() != eventFailed || eventRow(t, s, id).EndedAtMS != failed.AtMs {
+				if ack.GetRejectReason() != 0 || ack.GetSessionId() != id || ack.GetType() != eventFailed || eventRow(t, s, id).EndedAtMS != failed.AtMs {
 					t.Fatalf("missing final event after disable %v", ack)
 				}
 			}
@@ -446,5 +454,82 @@ func TestDeviceSignalStaleApprovalCannotPreemptDeletion(t *testing.T) {
 	s.deviceChanged(id, "deleted")
 	if signalRead(t, ws).GetRevoke().GetSessionId() != sid || s.Online(id) {
 		t.Fatal("stale approval lost the deletion's revoke")
+	}
+}
+
+func TestDeviceSignalRejectedEventsDoNotBlockReplay(t *testing.T) {
+	s, row, _, ws := signalSession(t)
+	other := row
+	other.ID, other.DeviceID = randomID(), randomID()
+	if err := s.DB.Create(&other).Error; err != nil {
+		t.Fatal(err)
+	}
+	const invalid = deskv1.SessionEventRejectReason_SESSION_EVENT_REJECT_REASON_INVALID_EVENT
+	const unknown = deskv1.SessionEventRejectReason_SESSION_EVENT_REJECT_REASON_UNKNOWN_SESSION
+	send := func(e *deskv1.SessionEvent, want deskv1.SessionEventRejectReason) {
+		t.Helper()
+		signalWrite(t, ws, &deskv1.SignalMessage{Body: &deskv1.SignalMessage_SessionEvent{SessionEvent: e}})
+		ack := signalRead(t, ws).GetSessionEventAck()
+		if ack == nil || ack.SessionId != e.SessionId || ack.Type != e.Type || ack.RejectReason != want {
+			t.Fatalf("missing or mismatched ack for %v: %v", e, ack)
+		}
+	}
+	now := row.IssuedAtMS
+	send(&deskv1.SessionEvent{SessionId: row.ID, Type: eventReserved, AtMs: now}, 0)
+	before := eventRow(t, s, row.ID)
+	late := &deskv1.SessionEvent{SessionId: row.ID, Type: eventEstablished, AtMs: now + 30_001, Path: deskv1.ConnectionPath_CONNECTION_PATH_DIRECT}
+	send(late, invalid)
+	send(late, invalid)
+	send(&deskv1.SessionEvent{SessionId: randomID(), Type: eventReserved, AtMs: now}, unknown)
+	send(&deskv1.SessionEvent{SessionId: other.ID, Type: eventReserved, AtMs: now}, unknown)
+	send(&deskv1.SessionEvent{SessionId: "bad\x00id", Type: eventReserved, AtMs: now}, invalid)
+	if eventRow(t, s, row.ID) != before || eventRow(t, s, other.ID) != other {
+		t.Fatal("rejected event changed audit data")
+	}
+	report := &deskv1.SessionReport{Sessions: []*deskv1.ReportedSession{
+		{SessionId: row.ID, State: deskv1.ReportedState_REPORTED_STATE_RESERVED},
+	}}
+	signalWrite(t, ws, &deskv1.SignalMessage{Body: &deskv1.SignalMessage_SessionReport{SessionReport: report}})
+	if v := signalRead(t, ws).GetSessionVerdict().GetVerdicts(); len(v) != 1 || !v[0].Proceed {
+		t.Fatalf("authorization blocked after rejected events: %v", v)
+	}
+	failed := &deskv1.SessionEvent{SessionId: row.ID, Type: eventFailed, AtMs: now + 31_000, Reason: deskv1.Reason_REASON_CONNECT_FAILED}
+	send(failed, 0)
+	send(failed, 0)
+	if got := eventRow(t, s, row.ID); got.State != "failed" || got.EndedAtMS != failed.AtMs || !s.Online(row.DeviceID) {
+		t.Fatalf("lost later event or connection: %+v", got)
+	}
+}
+
+func TestDeviceSignalDatabaseFailureRetriedWithoutAck(t *testing.T) {
+	s := testServer(t)
+	id, key := signalDevice(t, s, "active")
+	row := Session{ID: randomID(), DeviceID: id, State: "issued", IssuedAtMS: s.Now().UnixMilli()}
+	if err := s.DB.Create(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	var failOnce atomic.Bool
+	failOnce.Store(true)
+	if err := s.DB.Callback().Update().After("gorm:update").Register("test:fail_session_once", func(tx *gorm.DB) {
+		if _, ok := tx.Statement.Dest.(*Session); ok && failOnce.Swap(false) {
+			tx.AddError(errors.New("temporary database error"))
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	msg := &deskv1.SignalMessage{Body: &deskv1.SignalMessage_SessionEvent{SessionEvent: &deskv1.SessionEvent{
+		SessionId: row.ID, Type: eventReserved, AtMs: row.IssuedAtMS,
+	}}}
+	ws, _ := signalAuth(t, s, id, key)
+	signalWrite(t, ws, msg)
+	signalClosed(t, ws)
+	if failOnce.Load() || eventRow(t, s, row.ID) != row {
+		t.Fatal("expected failed write to roll back")
+	}
+	ws, _ = signalAuth(t, s, id, key)
+	signalWrite(t, ws, msg)
+	ack := signalRead(t, ws).GetSessionEventAck()
+	if ack.GetRejectReason() != 0 || ack.GetSessionId() != row.ID || ack.GetType() != eventReserved || eventRow(t, s, row.ID).State != "reserved" {
+		t.Fatalf("replayed event failed: %v", ack)
 	}
 }

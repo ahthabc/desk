@@ -107,3 +107,17 @@ func TestTicketBindsControllerAndRustOutput(t *testing.T) {
 		t.Fatal("accepted bad signature")
 	}
 }
+
+func TestCheckEventAck(t *testing.T) {
+	e := &deskv1.SessionEvent{SessionId: "s1", Type: deskv1.SessionEventType_SESSION_EVENT_TYPE_ESTABLISHED}
+	ack := &deskv1.SessionEventAck{SessionId: e.SessionId, Type: e.Type}
+	if err := checkEventAck(e, ack); err != nil {
+		t.Fatal(err)
+	}
+	for _, reason := range []deskv1.SessionEventRejectReason{deskv1.SessionEventRejectReason_SESSION_EVENT_REJECT_REASON_INVALID_EVENT, 99} {
+		ack.RejectReason = reason
+		if err := checkEventAck(e, ack); err == nil || !strings.Contains(err.Error(), reason.String()) {
+			t.Fatalf("expected rejection %s, got %v", reason, err)
+		}
+	}
+}

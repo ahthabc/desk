@@ -88,14 +88,25 @@ func TestSessionEventAckRoundTrip(t *testing.T) {
 	in := &deskv1.SignalMessage{
 		Body: &deskv1.SignalMessage_SessionEventAck{
 			SessionEventAck: &deskv1.SessionEventAck{
-				SessionId: "s1",
-				Type:      deskv1.SessionEventType_SESSION_EVENT_TYPE_ESTABLISHED,
+				SessionId:    "s1",
+				Type:         deskv1.SessionEventType_SESSION_EVENT_TYPE_ESTABLISHED,
+				RejectReason: deskv1.SessionEventRejectReason_SESSION_EVENT_REJECT_REASON_INVALID_EVENT,
 			},
 		},
 	}
 
 	var out deskv1.SignalMessage
 	checkRoundTrip(t, in, &out)
+	ack := out.GetSessionEventAck()
+	wire, err := proto.Marshal(ack)
+	if err != nil || string(wire) != "\x0a\x02s1\x10\x02\x18\x01" {
+		t.Fatalf("unexpected rejection: %x %v", wire, err)
+	}
+	ack.RejectReason = 0
+	wire, err = proto.Marshal(ack)
+	if err != nil || string(wire) != "\x0a\x02s1\x10\x02" {
+		t.Fatalf("changed legacy success ack: %x %v", wire, err)
+	}
 }
 
 func TestAgentStatusReportsMacOSPermissionsIndependently(t *testing.T) {

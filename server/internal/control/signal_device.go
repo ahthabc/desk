@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"log"
 	"net/http"
 	"time"
 
@@ -179,13 +180,23 @@ func (s *Server) handleDeviceMessage(p *devicePeer, msg *deskv1.SignalMessage) b
 	var reply deskv1.SignalMessage
 	switch body := msg.Body.(type) {
 	case *deskv1.SignalMessage_SessionEvent:
-		e := body.SessionEvent
-		if (!p.active && !p.retiring) || s.recordEvent(p.id, e) != nil {
+		if !p.active && !p.retiring {
 			return false
 		}
-		reply.Body = &deskv1.SignalMessage_SessionEventAck{
-			SessionEventAck: &deskv1.SessionEventAck{SessionId: e.SessionId, Type: e.Type},
+		e := body.SessionEvent
+		ack := &deskv1.SessionEventAck{SessionId: e.GetSessionId(), Type: e.GetType()}
+		switch err := s.recordEvent(p.id, e); {
+		case errors.Is(err, errSessionEvent):
+			ack.RejectReason = deskv1.SessionEventRejectReason_SESSION_EVENT_REJECT_REASON_INVALID_EVENT
+		case errors.Is(err, errUnknownSession):
+			ack.RejectReason = deskv1.SessionEventRejectReason_SESSION_EVENT_REJECT_REASON_UNKNOWN_SESSION
+		case err != nil:
+			return false // 数据库故障不确认，设备重连后补报。
 		}
+		if ack.RejectReason != 0 {
+			log.Printf("拒绝会话事件 device=%s session=%.32q type=%d reason=%s", p.id, ack.SessionId, ack.Type, ack.RejectReason)
+		}
+		reply.Body = &deskv1.SignalMessage_SessionEventAck{SessionEventAck: ack}
 	case *deskv1.SignalMessage_SessionReport:
 		if !p.active && len(body.SessionReport.Sessions) > 0 {
 			return false
@@ -201,8 +212,9 @@ func (s *Server) handleDeviceMessage(p *devicePeer, msg *deskv1.SignalMessage) b
 	h.mu.RLock()
 	p.enqueue(deviceDelivery{msg: &reply})
 	h.mu.RUnlock()
-	if typ := msg.GetSessionEvent().GetType(); typ == deskv1.SessionEventType_SESSION_EVENT_TYPE_ENDED || typ == deskv1.SessionEventType_SESSION_EVENT_TYPE_FAILED {
-		delete(p.finalIDs, msg.GetSessionEvent().SessionId)
+	if ack := reply.GetSessionEventAck(); ack != nil && ack.RejectReason == 0 &&
+		(ack.Type == deskv1.SessionEventType_SESSION_EVENT_TYPE_ENDED || ack.Type == deskv1.SessionEventType_SESSION_EVENT_TYPE_FAILED) {
+		delete(p.finalIDs, ack.SessionId)
 		if p.retiring && len(p.finalIDs) == 0 {
 			s.disconnectDevice(p)
 		}

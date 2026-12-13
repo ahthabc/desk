@@ -127,10 +127,20 @@ message SessionEvent {
   Reason reason = 5;
 }
 
-// 服务端 -> 被控：确认已处理该会话的指定类型事件。
+enum SessionEventRejectReason {
+  // 未拒绝，兼容旧版成功确认。
+  SESSION_EVENT_REJECT_REASON_UNSPECIFIED = 0;
+  SESSION_EVENT_REJECT_REASON_INVALID_EVENT = 1;
+  // 会话不存在或不属于当前设备，不区分这两种情况。
+  SESSION_EVENT_REJECT_REASON_UNKNOWN_SESSION = 2;
+}
+
+// 服务端 -> 被控：收到匹配的确认即停止重发。非零拒绝原因表示事件未入库。
+// 存储故障不发确认，设备在重新认证后补报。设计 4.8 节。
 message SessionEventAck {
   string session_id = 1;
   SessionEventType type = 2;
+  SessionEventRejectReason reject_reason = 3;
 }
 
 enum ReportedState {

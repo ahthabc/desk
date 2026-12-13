@@ -227,6 +227,57 @@ func (ConnectionPath) EnumDescriptor() ([]byte, []int) {
 	return file_desk_v1_signal_proto_rawDescGZIP(), []int{3}
 }
 
+type SessionEventRejectReason int32
+
+const (
+	// 未拒绝，兼容旧版成功确认。
+	SessionEventRejectReason_SESSION_EVENT_REJECT_REASON_UNSPECIFIED   SessionEventRejectReason = 0
+	SessionEventRejectReason_SESSION_EVENT_REJECT_REASON_INVALID_EVENT SessionEventRejectReason = 1
+	// 会话不存在或不属于当前设备，不区分这两种情况。
+	SessionEventRejectReason_SESSION_EVENT_REJECT_REASON_UNKNOWN_SESSION SessionEventRejectReason = 2
+)
+
+// Enum value maps for SessionEventRejectReason.
+var (
+	SessionEventRejectReason_name = map[int32]string{
+		0: "SESSION_EVENT_REJECT_REASON_UNSPECIFIED",
+		1: "SESSION_EVENT_REJECT_REASON_INVALID_EVENT",
+		2: "SESSION_EVENT_REJECT_REASON_UNKNOWN_SESSION",
+	}
+	SessionEventRejectReason_value = map[string]int32{
+		"SESSION_EVENT_REJECT_REASON_UNSPECIFIED":     0,
+		"SESSION_EVENT_REJECT_REASON_INVALID_EVENT":   1,
+		"SESSION_EVENT_REJECT_REASON_UNKNOWN_SESSION": 2,
+	}
+)
+
+func (x SessionEventRejectReason) Enum() *SessionEventRejectReason {
+	p := new(SessionEventRejectReason)
+	*p = x
+	return p
+}
+
+func (x SessionEventRejectReason) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (SessionEventRejectReason) Descriptor() protoreflect.EnumDescriptor {
+	return file_desk_v1_signal_proto_enumTypes[4].Descriptor()
+}
+
+func (SessionEventRejectReason) Type() protoreflect.EnumType {
+	return &file_desk_v1_signal_proto_enumTypes[4]
+}
+
+func (x SessionEventRejectReason) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use SessionEventRejectReason.Descriptor instead.
+func (SessionEventRejectReason) EnumDescriptor() ([]byte, []int) {
+	return file_desk_v1_signal_proto_rawDescGZIP(), []int{4}
+}
+
 type ReportedState int32
 
 const (
@@ -260,11 +311,11 @@ func (x ReportedState) String() string {
 }
 
 func (ReportedState) Descriptor() protoreflect.EnumDescriptor {
-	return file_desk_v1_signal_proto_enumTypes[4].Descriptor()
+	return file_desk_v1_signal_proto_enumTypes[5].Descriptor()
 }
 
 func (ReportedState) Type() protoreflect.EnumType {
-	return &file_desk_v1_signal_proto_enumTypes[4]
+	return &file_desk_v1_signal_proto_enumTypes[5]
 }
 
 func (x ReportedState) Number() protoreflect.EnumNumber {
@@ -273,7 +324,7 @@ func (x ReportedState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ReportedState.Descriptor instead.
 func (ReportedState) EnumDescriptor() ([]byte, []int) {
-	return file_desk_v1_signal_proto_rawDescGZIP(), []int{4}
+	return file_desk_v1_signal_proto_rawDescGZIP(), []int{5}
 }
 
 type MacosPermissionStatus int32
@@ -310,11 +361,11 @@ func (x MacosPermissionStatus) String() string {
 }
 
 func (MacosPermissionStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_desk_v1_signal_proto_enumTypes[5].Descriptor()
+	return file_desk_v1_signal_proto_enumTypes[6].Descriptor()
 }
 
 func (MacosPermissionStatus) Type() protoreflect.EnumType {
-	return &file_desk_v1_signal_proto_enumTypes[5]
+	return &file_desk_v1_signal_proto_enumTypes[6]
 }
 
 func (x MacosPermissionStatus) Number() protoreflect.EnumNumber {
@@ -323,7 +374,7 @@ func (x MacosPermissionStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use MacosPermissionStatus.Descriptor instead.
 func (MacosPermissionStatus) EnumDescriptor() ([]byte, []int) {
-	return file_desk_v1_signal_proto_rawDescGZIP(), []int{5}
+	return file_desk_v1_signal_proto_rawDescGZIP(), []int{6}
 }
 
 // 信令连接上的每一个 WebSocket 二进制帧都是一个 SignalMessage。设计 5.4 节。
@@ -1215,11 +1266,13 @@ func (x *SessionEvent) GetReason() Reason {
 	return Reason_REASON_UNSPECIFIED
 }
 
-// 服务端 -> 被控：确认已处理该会话的指定类型事件。
+// 服务端 -> 被控：收到匹配的确认即停止重发。非零拒绝原因表示事件未入库。
+// 存储故障不发确认，设备在重新认证后补报。设计 4.8 节。
 type SessionEventAck struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
-	Type          SessionEventType       `protobuf:"varint,2,opt,name=type,proto3,enum=desk.v1.SessionEventType" json:"type,omitempty"`
+	state         protoimpl.MessageState   `protogen:"open.v1"`
+	SessionId     string                   `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	Type          SessionEventType         `protobuf:"varint,2,opt,name=type,proto3,enum=desk.v1.SessionEventType" json:"type,omitempty"`
+	RejectReason  SessionEventRejectReason `protobuf:"varint,3,opt,name=reject_reason,json=rejectReason,proto3,enum=desk.v1.SessionEventRejectReason" json:"reject_reason,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1266,6 +1319,13 @@ func (x *SessionEventAck) GetType() SessionEventType {
 		return x.Type
 	}
 	return SessionEventType_SESSION_EVENT_TYPE_UNSPECIFIED
+}
+
+func (x *SessionEventAck) GetRejectReason() SessionEventRejectReason {
+	if x != nil {
+		return x.RejectReason
+	}
+	return SessionEventRejectReason_SESSION_EVENT_REJECT_REASON_UNSPECIFIED
 }
 
 type ReportedSession struct {
@@ -1705,11 +1765,12 @@ const file_desk_v1_signal_proto_rawDesc = "" +
 	"\x04type\x18\x02 \x01(\x0e2\x19.desk.v1.SessionEventTypeR\x04type\x12\x13\n" +
 	"\x05at_ms\x18\x03 \x01(\x03R\x04atMs\x12+\n" +
 	"\x04path\x18\x04 \x01(\x0e2\x17.desk.v1.ConnectionPathR\x04path\x12'\n" +
-	"\x06reason\x18\x05 \x01(\x0e2\x0f.desk.v1.ReasonR\x06reason\"_\n" +
+	"\x06reason\x18\x05 \x01(\x0e2\x0f.desk.v1.ReasonR\x06reason\"\xa7\x01\n" +
 	"\x0fSessionEventAck\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12-\n" +
-	"\x04type\x18\x02 \x01(\x0e2\x19.desk.v1.SessionEventTypeR\x04type\"^\n" +
+	"\x04type\x18\x02 \x01(\x0e2\x19.desk.v1.SessionEventTypeR\x04type\x12F\n" +
+	"\rreject_reason\x18\x03 \x01(\x0e2!.desk.v1.SessionEventRejectReasonR\frejectReason\"^\n" +
 	"\x0fReportedSession\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12,\n" +
@@ -1751,7 +1812,11 @@ const file_desk_v1_signal_proto_rawDesc = "" +
 	"\x0eConnectionPath\x12\x1f\n" +
 	"\x1bCONNECTION_PATH_UNSPECIFIED\x10\x00\x12\x1a\n" +
 	"\x16CONNECTION_PATH_DIRECT\x10\x01\x12\x19\n" +
-	"\x15CONNECTION_PATH_RELAY\x10\x02*l\n" +
+	"\x15CONNECTION_PATH_RELAY\x10\x02*\xa7\x01\n" +
+	"\x18SessionEventRejectReason\x12+\n" +
+	"'SESSION_EVENT_REJECT_REASON_UNSPECIFIED\x10\x00\x12-\n" +
+	")SESSION_EVENT_REJECT_REASON_INVALID_EVENT\x10\x01\x12/\n" +
+	"+SESSION_EVENT_REJECT_REASON_UNKNOWN_SESSION\x10\x02*l\n" +
 	"\rReportedState\x12\x1e\n" +
 	"\x1aREPORTED_STATE_UNSPECIFIED\x10\x00\x12\x1b\n" +
 	"\x17REPORTED_STATE_RESERVED\x10\x01\x12\x1e\n" +
@@ -1773,75 +1838,77 @@ func file_desk_v1_signal_proto_rawDescGZIP() []byte {
 	return file_desk_v1_signal_proto_rawDescData
 }
 
-var file_desk_v1_signal_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
+var file_desk_v1_signal_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
 var file_desk_v1_signal_proto_msgTypes = make([]protoimpl.MessageInfo, 19)
 var file_desk_v1_signal_proto_goTypes = []any{
-	(DeviceState)(0),           // 0: desk.v1.DeviceState
-	(AuthRejectReason)(0),      // 1: desk.v1.AuthRejectReason
-	(SessionEventType)(0),      // 2: desk.v1.SessionEventType
-	(ConnectionPath)(0),        // 3: desk.v1.ConnectionPath
-	(ReportedState)(0),         // 4: desk.v1.ReportedState
-	(MacosPermissionStatus)(0), // 5: desk.v1.MacosPermissionStatus
-	(*SignalMessage)(nil),      // 6: desk.v1.SignalMessage
-	(*Challenge)(nil),          // 7: desk.v1.Challenge
-	(*DeviceAuth)(nil),         // 8: desk.v1.DeviceAuth
-	(*AuthOk)(nil),             // 9: desk.v1.AuthOk
-	(*AuthRejected)(nil),       // 10: desk.v1.AuthRejected
-	(*ControllerAuth)(nil),     // 11: desk.v1.ControllerAuth
-	(*ConnectRequest)(nil),     // 12: desk.v1.ConnectRequest
-	(*ConnectResponse)(nil),    // 13: desk.v1.ConnectResponse
-	(*RelayRequest)(nil),       // 14: desk.v1.RelayRequest
-	(*RelayInfo)(nil),          // 15: desk.v1.RelayInfo
-	(*SessionEvent)(nil),       // 16: desk.v1.SessionEvent
-	(*SessionEventAck)(nil),    // 17: desk.v1.SessionEventAck
-	(*ReportedSession)(nil),    // 18: desk.v1.ReportedSession
-	(*SessionReport)(nil),      // 19: desk.v1.SessionReport
-	(*Verdict)(nil),            // 20: desk.v1.Verdict
-	(*SessionVerdict)(nil),     // 21: desk.v1.SessionVerdict
-	(*Revoke)(nil),             // 22: desk.v1.Revoke
-	(*DeviceApproved)(nil),     // 23: desk.v1.DeviceApproved
-	(*AgentStatus)(nil),        // 24: desk.v1.AgentStatus
-	(*SignedTicket)(nil),       // 25: desk.v1.SignedTicket
-	(Reason)(0),                // 26: desk.v1.Reason
+	(DeviceState)(0),              // 0: desk.v1.DeviceState
+	(AuthRejectReason)(0),         // 1: desk.v1.AuthRejectReason
+	(SessionEventType)(0),         // 2: desk.v1.SessionEventType
+	(ConnectionPath)(0),           // 3: desk.v1.ConnectionPath
+	(SessionEventRejectReason)(0), // 4: desk.v1.SessionEventRejectReason
+	(ReportedState)(0),            // 5: desk.v1.ReportedState
+	(MacosPermissionStatus)(0),    // 6: desk.v1.MacosPermissionStatus
+	(*SignalMessage)(nil),         // 7: desk.v1.SignalMessage
+	(*Challenge)(nil),             // 8: desk.v1.Challenge
+	(*DeviceAuth)(nil),            // 9: desk.v1.DeviceAuth
+	(*AuthOk)(nil),                // 10: desk.v1.AuthOk
+	(*AuthRejected)(nil),          // 11: desk.v1.AuthRejected
+	(*ControllerAuth)(nil),        // 12: desk.v1.ControllerAuth
+	(*ConnectRequest)(nil),        // 13: desk.v1.ConnectRequest
+	(*ConnectResponse)(nil),       // 14: desk.v1.ConnectResponse
+	(*RelayRequest)(nil),          // 15: desk.v1.RelayRequest
+	(*RelayInfo)(nil),             // 16: desk.v1.RelayInfo
+	(*SessionEvent)(nil),          // 17: desk.v1.SessionEvent
+	(*SessionEventAck)(nil),       // 18: desk.v1.SessionEventAck
+	(*ReportedSession)(nil),       // 19: desk.v1.ReportedSession
+	(*SessionReport)(nil),         // 20: desk.v1.SessionReport
+	(*Verdict)(nil),               // 21: desk.v1.Verdict
+	(*SessionVerdict)(nil),        // 22: desk.v1.SessionVerdict
+	(*Revoke)(nil),                // 23: desk.v1.Revoke
+	(*DeviceApproved)(nil),        // 24: desk.v1.DeviceApproved
+	(*AgentStatus)(nil),           // 25: desk.v1.AgentStatus
+	(*SignedTicket)(nil),          // 26: desk.v1.SignedTicket
+	(Reason)(0),                   // 27: desk.v1.Reason
 }
 var file_desk_v1_signal_proto_depIdxs = []int32{
-	7,  // 0: desk.v1.SignalMessage.challenge:type_name -> desk.v1.Challenge
-	8,  // 1: desk.v1.SignalMessage.device_auth:type_name -> desk.v1.DeviceAuth
-	9,  // 2: desk.v1.SignalMessage.auth_ok:type_name -> desk.v1.AuthOk
-	10, // 3: desk.v1.SignalMessage.auth_rejected:type_name -> desk.v1.AuthRejected
-	11, // 4: desk.v1.SignalMessage.controller_auth:type_name -> desk.v1.ControllerAuth
-	12, // 5: desk.v1.SignalMessage.connect_request:type_name -> desk.v1.ConnectRequest
-	13, // 6: desk.v1.SignalMessage.connect_response:type_name -> desk.v1.ConnectResponse
-	14, // 7: desk.v1.SignalMessage.relay_request:type_name -> desk.v1.RelayRequest
-	15, // 8: desk.v1.SignalMessage.relay_info:type_name -> desk.v1.RelayInfo
-	16, // 9: desk.v1.SignalMessage.session_event:type_name -> desk.v1.SessionEvent
-	19, // 10: desk.v1.SignalMessage.session_report:type_name -> desk.v1.SessionReport
-	21, // 11: desk.v1.SignalMessage.session_verdict:type_name -> desk.v1.SessionVerdict
-	22, // 12: desk.v1.SignalMessage.revoke:type_name -> desk.v1.Revoke
-	23, // 13: desk.v1.SignalMessage.device_approved:type_name -> desk.v1.DeviceApproved
-	24, // 14: desk.v1.SignalMessage.agent_status:type_name -> desk.v1.AgentStatus
-	17, // 15: desk.v1.SignalMessage.session_event_ack:type_name -> desk.v1.SessionEventAck
+	8,  // 0: desk.v1.SignalMessage.challenge:type_name -> desk.v1.Challenge
+	9,  // 1: desk.v1.SignalMessage.device_auth:type_name -> desk.v1.DeviceAuth
+	10, // 2: desk.v1.SignalMessage.auth_ok:type_name -> desk.v1.AuthOk
+	11, // 3: desk.v1.SignalMessage.auth_rejected:type_name -> desk.v1.AuthRejected
+	12, // 4: desk.v1.SignalMessage.controller_auth:type_name -> desk.v1.ControllerAuth
+	13, // 5: desk.v1.SignalMessage.connect_request:type_name -> desk.v1.ConnectRequest
+	14, // 6: desk.v1.SignalMessage.connect_response:type_name -> desk.v1.ConnectResponse
+	15, // 7: desk.v1.SignalMessage.relay_request:type_name -> desk.v1.RelayRequest
+	16, // 8: desk.v1.SignalMessage.relay_info:type_name -> desk.v1.RelayInfo
+	17, // 9: desk.v1.SignalMessage.session_event:type_name -> desk.v1.SessionEvent
+	20, // 10: desk.v1.SignalMessage.session_report:type_name -> desk.v1.SessionReport
+	22, // 11: desk.v1.SignalMessage.session_verdict:type_name -> desk.v1.SessionVerdict
+	23, // 12: desk.v1.SignalMessage.revoke:type_name -> desk.v1.Revoke
+	24, // 13: desk.v1.SignalMessage.device_approved:type_name -> desk.v1.DeviceApproved
+	25, // 14: desk.v1.SignalMessage.agent_status:type_name -> desk.v1.AgentStatus
+	18, // 15: desk.v1.SignalMessage.session_event_ack:type_name -> desk.v1.SessionEventAck
 	0,  // 16: desk.v1.AuthOk.device_state:type_name -> desk.v1.DeviceState
 	1,  // 17: desk.v1.AuthRejected.reason:type_name -> desk.v1.AuthRejectReason
-	25, // 18: desk.v1.ConnectRequest.ticket:type_name -> desk.v1.SignedTicket
-	26, // 19: desk.v1.ConnectResponse.reason:type_name -> desk.v1.Reason
+	26, // 18: desk.v1.ConnectRequest.ticket:type_name -> desk.v1.SignedTicket
+	27, // 19: desk.v1.ConnectResponse.reason:type_name -> desk.v1.Reason
 	2,  // 20: desk.v1.SessionEvent.type:type_name -> desk.v1.SessionEventType
 	3,  // 21: desk.v1.SessionEvent.path:type_name -> desk.v1.ConnectionPath
-	26, // 22: desk.v1.SessionEvent.reason:type_name -> desk.v1.Reason
+	27, // 22: desk.v1.SessionEvent.reason:type_name -> desk.v1.Reason
 	2,  // 23: desk.v1.SessionEventAck.type:type_name -> desk.v1.SessionEventType
-	4,  // 24: desk.v1.ReportedSession.state:type_name -> desk.v1.ReportedState
-	18, // 25: desk.v1.SessionReport.sessions:type_name -> desk.v1.ReportedSession
-	26, // 26: desk.v1.Verdict.reason:type_name -> desk.v1.Reason
-	20, // 27: desk.v1.SessionVerdict.verdicts:type_name -> desk.v1.Verdict
-	26, // 28: desk.v1.Revoke.reason:type_name -> desk.v1.Reason
-	26, // 29: desk.v1.AgentStatus.unavailable_reason:type_name -> desk.v1.Reason
-	5,  // 30: desk.v1.AgentStatus.macos_screen_recording:type_name -> desk.v1.MacosPermissionStatus
-	5,  // 31: desk.v1.AgentStatus.macos_accessibility:type_name -> desk.v1.MacosPermissionStatus
-	32, // [32:32] is the sub-list for method output_type
-	32, // [32:32] is the sub-list for method input_type
-	32, // [32:32] is the sub-list for extension type_name
-	32, // [32:32] is the sub-list for extension extendee
-	0,  // [0:32] is the sub-list for field type_name
+	4,  // 24: desk.v1.SessionEventAck.reject_reason:type_name -> desk.v1.SessionEventRejectReason
+	5,  // 25: desk.v1.ReportedSession.state:type_name -> desk.v1.ReportedState
+	19, // 26: desk.v1.SessionReport.sessions:type_name -> desk.v1.ReportedSession
+	27, // 27: desk.v1.Verdict.reason:type_name -> desk.v1.Reason
+	21, // 28: desk.v1.SessionVerdict.verdicts:type_name -> desk.v1.Verdict
+	27, // 29: desk.v1.Revoke.reason:type_name -> desk.v1.Reason
+	27, // 30: desk.v1.AgentStatus.unavailable_reason:type_name -> desk.v1.Reason
+	6,  // 31: desk.v1.AgentStatus.macos_screen_recording:type_name -> desk.v1.MacosPermissionStatus
+	6,  // 32: desk.v1.AgentStatus.macos_accessibility:type_name -> desk.v1.MacosPermissionStatus
+	33, // [33:33] is the sub-list for method output_type
+	33, // [33:33] is the sub-list for method input_type
+	33, // [33:33] is the sub-list for extension type_name
+	33, // [33:33] is the sub-list for extension extendee
+	0,  // [0:33] is the sub-list for field type_name
 }
 
 func init() { file_desk_v1_signal_proto_init() }
@@ -1874,7 +1941,7 @@ func file_desk_v1_signal_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_desk_v1_signal_proto_rawDesc), len(file_desk_v1_signal_proto_rawDesc)),
-			NumEnums:      6,
+			NumEnums:      7,
 			NumMessages:   19,
 			NumExtensions: 0,
 			NumServices:   0,

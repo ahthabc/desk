@@ -69,9 +69,15 @@ func event(ctx context.Context, ws *websocket.Conn, e *pb.SessionEvent) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", e.Type, err)
 	}
-	ack := m.GetSessionEventAck()
-	if ack.GetSessionId() != e.SessionId || ack.GetType() != e.Type {
+	return checkEventAck(e, m.GetSessionEventAck())
+}
+
+func checkEventAck(e *pb.SessionEvent, ack *pb.SessionEventAck) error {
+	if ack == nil || ack.GetSessionId() != e.SessionId || ack.GetType() != e.Type {
 		return fmt.Errorf("missing SessionEventAck for %s", e.Type)
+	}
+	if ack.RejectReason != 0 {
+		return fmt.Errorf("%s rejected: %s", e.Type, ack.RejectReason)
 	}
 	return nil
 }
