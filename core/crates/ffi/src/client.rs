@@ -10,7 +10,7 @@ use tokio::{
     time::{Duration, Instant, interval, timeout},
 };
 
-static EXECUTOR: LazyLock<Option<Runtime>> = LazyLock::new(|| {
+pub(super) static EXECUTOR: LazyLock<Option<Runtime>> = LazyLock::new(|| {
     Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

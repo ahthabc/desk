@@ -37,6 +37,7 @@ abstract interface class Remote implements ValueListenable<RemoteInfo> {
   void button(int button, bool down);
   void wheel(double dx, double dy);
   void key(int usage, bool down);
+  void requestSas();
   void focusLost();
   Future<void> close();
 }

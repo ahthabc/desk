@@ -55,10 +55,16 @@ String _field(Json data, String key) {
 }
 
 class WindowsDesktop {
-  const WindowsDesktop._(this.id, this.number, this.kind, this.locked);
+  const WindowsDesktop._(
+    this.id,
+    this.number,
+    this.kind,
+    this.locked,
+    this.canRequestSas,
+  );
   final String id, kind;
   final int number;
-  final bool locked;
+  final bool locked, canRequestSas;
 
   String get label => '$kind · 会话 $number';
 
@@ -87,7 +93,15 @@ class WindowsDesktop {
           'ica' => 'Citrix ICA',
           _ => throw _invalid,
         };
-        return WindowsDesktop._(id, number, kind, locked);
+        return WindowsDesktop._(
+          id,
+          number,
+          kind,
+          locked,
+          item['transport'] == 'console' &&
+              !locked &&
+              item['canRequestSas'] == true,
+        );
       }),
     );
   }
@@ -104,12 +118,26 @@ class Device {
         String os when os.isNotEmpty => os,
         _ => '未知系统',
       },
+      windowsDesktopState = switch (data['windowsDesktopState']) {
+        String value => value,
+        _ => null,
+      },
       desktops = WindowsDesktop.parse(data['windowsDesktops']),
       online = data['online'] == true,
       control = data['permission'] == 'control';
 
   final String id, name, os;
   final List<WindowsDesktop> desktops;
+  final String? windowsDesktopState;
+  bool get waitingForWindows =>
+      os == 'Windows' &&
+      (desktops.isNotEmpty
+          ? desktops.every((choice) => choice.locked)
+          : const {
+              'inactive',
+              'locked',
+              'unavailable',
+            }.contains(windowsDesktopState));
   final bool online, control;
   String get permission => control ? '完全控制' : '仅查看';
   bool matches(String query) {

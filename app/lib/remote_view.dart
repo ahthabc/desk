@@ -10,6 +10,12 @@ import 'desk_session.dart';
 import 'remote.dart';
 
 String _explain(String reason) => switch (reason) {
+  'RDP_UNREACHABLE' => '无法直连 Windows，请检查 RDP 地址、端口和内网或 VPN 连接',
+  'RDP_NLA_REQUIRED' => '远端未接受图形登录，请返回并使用网络级身份验证（NLA）',
+  'RDP_NEGOTIATION' => '无法协商远程桌面连接，请检查远端的 RDP 配置和登录方式',
+  'RDP_AUTH' => 'Windows 身份验证失败，请检查账号、密码和远程登录权限',
+  'RDP_TLS' => '无法验证远端 TLS 连接，请核对地址、证书有效期和 SHA-256 指纹',
+  'RDP_DISPLAY' => '无法显示 Windows 远程桌面，请检查远端显示配置',
   'NOT_AUTHORIZED' => '当前账号没有访问这台设备的权限',
   'DEVICE_OFFLINE' => '设备已离线，请确认设备已开机并联网',
   'DEVICE_BUSY' => '设备正被其他会话占用，请稍后重试',
@@ -38,17 +44,21 @@ class RemoteView extends StatefulWidget {
     super.key,
     required this.device,
     this.desktop,
+    this.rdpHost,
     required this.origin,
     required this.remote,
     required this.issue,
     required this.onExit,
+    this.onReselect,
   });
   final Device device;
   final WindowsDesktop? desktop;
   final String origin;
+  final String? rdpHost;
   final Remote remote;
   final IssueTicket issue;
   final VoidCallback onExit;
+  final VoidCallback? onReselect;
   @override
   State<RemoteView> createState() => _RemoteViewState();
 }
@@ -295,11 +305,56 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     );
   }
 
+  void _sendCtrlAltDelete() {
+    if (!_enabled) return;
+    _release();
+    if (widget.rdpHost == null) {
+      if (widget.desktop?.canRequestSas == true) {
+        widget.remote.requestSas();
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('已请求 Windows 安全界面。系统策略决定是否响应，安全界面需在本机操作。'),
+          ),
+        );
+      }
+      return;
+    }
+    const chord = [0xe0, 0xe2, 0x4c];
+    for (final usage in chord) {
+      widget.remote.key(usage, true);
+    }
+    for (final usage in chord.reversed) {
+      widget.remote.key(usage, false);
+    }
+    _focus.requestFocus();
+  }
+
   Widget _status() {
+    final recovery =
+        widget.device.os == 'Windows' &&
+        widget.onReselect != null &&
+        _info.phase == RemotePhase.ended &&
+        const {
+          'LOCAL_SESSION_CHANGED',
+          'NO_ACTIVE_SESSION',
+          'DESKTOP_UNAVAILABLE',
+        }.contains(_info.reason);
     final (title, description) = switch (_info.phase) {
+      RemotePhase.connecting when widget.rdpHost != null => (
+        '正在连接 Windows',
+        '正在协商 RDP 并验证远端身份',
+      ),
+      RemotePhase.waiting when widget.rdpHost != null => (
+        '等待 Windows 画面',
+        '正在准备远程桌面',
+      ),
       RemotePhase.connecting => ('正在建立连接', '正在验证授权并连接远端设备'),
       RemotePhase.waiting => ('等待远端画面', '如远端出现连接请求，请在设备上确认'),
       RemotePhase.active => ('正在接收画面', '等待远端发送第一帧'),
+      RemotePhase.paused
+          when widget.device.os == 'Windows' &&
+              _info.reason == 'DESKTOP_UNAVAILABLE' =>
+        ('等待 Windows 桌面恢复', '锁屏或 UAC 提示请在被控电脑上处理。若正在更换显示器，画面就绪后会自动恢复。'),
       RemotePhase.paused => (
         '画面已暂停',
         _explain(_info.reason.isEmpty ? 'DESKTOP_UNAVAILABLE' : _info.reason),
@@ -338,16 +393,44 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
             ),
             const SizedBox(height: 8),
             Text(
-              description,
+              recovery && _info.reason == 'LOCAL_SESSION_CHANGED'
+                  ? '远端用户已切换、RDP 已断开或桌面进程已退出。请重新选择桌面，必要时先登录 Windows。'
+                  : description,
               textAlign: TextAlign.center,
               style: const TextStyle(color: Colors.white70),
             ),
             if (_info.phase == RemotePhase.ended)
               Padding(
                 padding: const EdgeInsets.only(top: 24),
-                child: FilledButton(
-                  onPressed: _exit,
-                  child: const Text('返回设备列表'),
+                child: Wrap(
+                  alignment: WrapAlignment.center,
+                  spacing: 12,
+                  runSpacing: 8,
+                  children: [
+                    if (recovery)
+                      FilledButton(
+                        onPressed: () async {
+                          await _close();
+                          if (mounted) widget.onReselect!();
+                        },
+                        child: Text(
+                          widget.device.desktops.isEmpty ? '刷新并重新连接' : '重新选择桌面',
+                        ),
+                      ),
+                    if (!recovery)
+                      FilledButton(
+                        onPressed: _exit,
+                        child: Text(widget.rdpHost == null ? '返回设备列表' : '返回登录'),
+                      )
+                    else
+                      TextButton(
+                        style: TextButton.styleFrom(
+                          foregroundColor: Colors.white,
+                        ),
+                        onPressed: _exit,
+                        child: const Text('返回设备列表'),
+                      ),
+                  ],
                 ),
               ),
           ],
@@ -379,7 +462,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      widget.device.name,
+                      widget.rdpHost ?? widget.device.name,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(fontWeight: FontWeight.w600),
@@ -398,13 +481,27 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
                             control ? '完全控制' : '仅查看',
                             style: const TextStyle(color: Color(0xff6ae1bd)),
                           ),
-                          Text(_info.direct ? '直连' : '中继'),
-                          Text('${_info.rttMs} ms'),
-                          Text('${_info.fps} FPS'),
+                          if (widget.rdpHost != null)
+                            const Text('RDP · TLS')
+                          else ...[
+                            Text(_info.direct ? '直连' : '中继'),
+                            Text('${_info.rttMs} ms'),
+                            Text('${_info.fps} FPS'),
+                          ],
                         ],
                       ],
                     ),
                   ),
+                  if (_visible &&
+                      (widget.rdpHost != null ||
+                          widget.desktop?.canRequestSas == true) &&
+                      control)
+                    IconButton(
+                      tooltip: '发送 Ctrl+Alt+Delete',
+                      color: Colors.white,
+                      onPressed: _sendCtrlAltDelete,
+                      icon: const Icon(Icons.keyboard_alt_outlined),
+                    ),
                   if (_visible)
                     IconButton(
                       tooltip: _fit ? '原始大小' : '适应窗口',

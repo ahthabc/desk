@@ -1,12 +1,27 @@
 // HID page 7 usage -> macOS virtual key, set-1 scan code (E0 prefix), Linux evdev.
 // Xorg's evdev keymap adds 8. Keep left/right modifiers and keypad keys distinct.
 pub(crate) fn key_code(usage: u32) -> Option<u16> {
+    let (mac, win, linux) = codes(usage)?;
+    if cfg!(target_os = "macos") {
+        Some(mac)
+    } else if cfg!(windows) {
+        Some(win)
+    } else {
+        Some(linux + 8)
+    }
+}
+
+pub fn windows_scan_code(usage: u32) -> Option<u16> {
+    codes(usage).map(|(_, win, _)| win)
+}
+
+fn codes(usage: u32) -> Option<(u16, u16, u16)> {
     let usage = match usage {
         0x70000..=0x700ff => usage & 255,
         0..=255 => usage,
         _ => return None,
     };
-    let (mac, win, linux): (u16, u16, u16) = match usage {
+    Some(match usage {
         0x04..=0x1d => [
             (0, 30, 30),
             (11, 48, 48),
@@ -117,14 +132,7 @@ pub(crate) fn key_code(usage: u32) -> Option<u16> {
             (54, 0xe05c, 126),
         ][usage as usize - 0xe0],
         _ => return None,
-    };
-    if cfg!(target_os = "macos") {
-        Some(mac)
-    } else if cfg!(windows) {
-        Some(win)
-    } else {
-        Some(linux + 8)
-    }
+    })
 }
 
 pub(crate) fn position(fraction: f32, size: u32) -> Option<u32> {

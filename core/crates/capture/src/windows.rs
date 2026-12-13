@@ -109,6 +109,15 @@ pub fn session_state() -> &'static str {
 }
 
 pub fn logins() -> Vec<(Login, bool)> {
+    let mut live = enumerate_logins();
+    let console = unsafe { WTSGetActiveConsoleSessionId() };
+    if !matches!(console, 0 | u32::MAX) && !live.iter().any(|(login, _)| login.number == console) {
+        windows_session::add_console(&mut live, login(console));
+    }
+    live
+}
+
+fn enumerate_logins() -> Vec<(Login, bool)> {
     let mut list = std::ptr::null_mut();
     let mut count = 0;
     unsafe {
@@ -213,6 +222,14 @@ pub fn dimensions() -> Result<(u32, u32)> {
         let rect = primary()?.2.DesktopCoordinates;
         Ok((rect.right.try_into()?, rect.bottom.try_into()?))
     })
+}
+
+// The old duplication object is invalid after a display topology change.
+// Recreate it only after the worker has observed a pause and rechecked access.
+pub fn output_changed(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<windows::core::Error>()
+        .is_some_and(|e| e.code() == DXGI_ERROR_ACCESS_LOST)
 }
 
 fn can_use_gdi(err: &anyhow::Error) -> bool {
@@ -413,7 +430,9 @@ impl DxgiSource {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
         unsafe {
-            ensure!(self.output.GetDesc()? == self.desc, "desktop changed");
+            if self.output.GetDesc()? != self.desc {
+                return Err(windows::core::Error::from_hresult(DXGI_ERROR_ACCESS_LOST).into());
+            }
             match self.desktop.AcquireNextFrame(
                 if force { 50 } else { 0 },
                 &mut info,

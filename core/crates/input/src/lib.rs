@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use desk_proto::v1::{InputEvent, input_event::Event};
 
 mod keys;
+pub use keys::windows_scan_code;
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
 #[cfg_attr(windows, path = "windows.rs")]
@@ -48,6 +49,7 @@ fn parse(event: &InputEvent) -> Result<Action> {
             );
             Action::Wheel(w.dx, w.dy)
         }
+        Event::RequestSas(_) => anyhow::bail!("security request is not ordinary input"),
         Event::Key(k) => {
             let code = keys::key_code(k.usb_hid_usage).context("unsupported keyboard usage")?;
             Action::Toggle(Control::Key(code), k.down)

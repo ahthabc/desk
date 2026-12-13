@@ -24,15 +24,37 @@ impl Directory {
                 session_number: t.number,
                 transport: t.transport.to_owned(),
                 locked: t.locked,
+                can_request_sas: !t.locked && t.transport == "console",
             })
             .collect()
     }
 
-    fn current(&self) -> Option<Target> {
+    pub(super) fn current(&self) -> Option<Target> {
         self.entries
             .iter()
             .find(|(_, key)| Some(key) == self.selected.as_ref())
             .map(|(t, _)| *t)
+    }
+}
+
+impl Worker {
+    pub(super) fn allow_sas(&mut self, target: Target, epoch: u32) -> bool {
+        if !self.control
+            || !self.approved_frame
+            || self.run.is_none()
+            || self.epoch != Some(epoch)
+            || !self.status.desktop_available
+            || target.transport != "console"
+            || target.locked
+            || target.stamp != self.desktop.session
+            || self
+                .last_sas
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+        {
+            return false;
+        }
+        self.last_sas = Some(Instant::now());
+        true
     }
 }
 
@@ -144,6 +166,36 @@ mod tests {
             transport: if number == 1 { "console" } else { "rdp" },
             locked: false,
         }
+    }
+
+    #[test]
+    fn security_request_is_limited_to_approved_live_console() {
+        let hub = Hub::default();
+        hub.signal(Some(DeviceState::Active));
+        let target = login(1, 11);
+        hub.refresh_targets(vec![target]);
+        let _rx = hub.attach(11).unwrap();
+        hub.receive(ready_packet()).unwrap();
+        let mut state = hub.0.lock().unwrap();
+        let w = state.worker.as_mut().unwrap();
+        w.run = Some(2);
+        w.epoch = Some(3);
+        assert!(!w.allow_sas(target, 3));
+        w.control = true;
+        assert!(!w.allow_sas(target, 3));
+        w.approved_frame = true;
+        assert!(!w.allow_sas(login(2, 11), 3));
+        assert!(!w.allow_sas(login(1, 12), 3));
+        assert!(!w.allow_sas(
+            Target {
+                locked: true,
+                ..target
+            },
+            3
+        ));
+        assert!(!w.allow_sas(target, 2));
+        assert!(w.allow_sas(target, 3));
+        assert!(!w.allow_sas(target, 3));
     }
 
     #[tokio::test(start_paused = true)]

@@ -11,6 +11,9 @@ import 'login_startup.dart';
 import 'remote.dart';
 import 'remote_mode_dialog.dart';
 import 'remote_view.dart';
+import 'windows_desktop_dialog.dart';
+import 'windows_login.dart';
+import 'windows_display.dart';
 
 class Workspace extends StatefulWidget {
   const Workspace({
@@ -50,7 +53,7 @@ class _WorkspaceState extends State<Workspace> {
         'mode': RemoteMode.of(local).label,
         'visitor': local.connectedUsername,
         'canChange': local.canToggle,
-        'viewing': _remote != null,
+        'viewing': _selected != null,
       }),
     );
   }
@@ -65,7 +68,7 @@ class _WorkspaceState extends State<Workspace> {
       return;
     }
     // Keep an active controller view and any open confirmation intact.
-    if (_remote != null || ModalRoute.of(context)?.isCurrent != true) return;
+    if (_selected != null || ModalRoute.of(context)?.isCurrent != true) return;
     switch (call.method) {
       case 'settings':
         _navigate(true);
@@ -117,7 +120,7 @@ class _WorkspaceState extends State<Workspace> {
   }
 
   Future<void> _refresh() async {
-    if (_loading != null || _remote != null || _settings) return;
+    if (_loading != null || _selected != null || _settings) return;
     final request = widget.account.devices();
     setState(() {
       _loading = request;
@@ -142,72 +145,70 @@ class _WorkspaceState extends State<Workspace> {
     if (!settings) _refresh();
   }
 
-  Future<void> _connect(Device device) async {
+  Future<void> _reselect() async {
+    final previous = _selected;
+    if (previous == null) return;
+    _clearRemote();
+    await _refresh();
+    if (!mounted ||
+        _selected != null ||
+        _settings ||
+        _devices == null ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    final device = _devices!.where((d) => d.id == previous.id).firstOrNull;
+    if (device == null || !device.online || device.os != 'Windows') {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(device == null ? '设备已移除或访问权限已变更' : '设备已离线或系统已变更'),
+        ),
+      );
+      return;
+    }
+    await _connect(device, previous: previous);
+  }
+
+  Future<void> _connect(
+    Device device, {
+    Device? previous,
+    bool login = false,
+  }) async {
     final local = widget.account.localDevice;
     if (!device.online ||
-        _remote != null ||
+        _selected != null ||
         local?.id == device.id ||
         local?.registering == true) {
       return;
     }
     WindowsDesktop? desktop;
-    if (device.desktops.length == 1 && !device.desktops.single.locked) {
-      desktop = device.desktops.single;
-    } else if (device.desktops.isNotEmpty) {
-      desktop = await showDialog<WindowsDesktop>(
+    final requireTarget =
+        previous?.desktops.isNotEmpty == true || device.desktops.isNotEmpty;
+    if (!login &&
+        ((previous != null &&
+                (requireTarget || device.windowsDesktopState != 'ready')) ||
+            device.waitingForWindows ||
+            device.desktops.length > 1)) {
+      final selection = await showDialog<DesktopSelection>(
         context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('选择 Windows 桌面'),
-          content: SizedBox(
-            width: 360,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    device.name,
-                    style: const TextStyle(color: muted),
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  const SizedBox(height: 10),
-                  for (final choice in device.desktops)
-                    ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      enabled: !choice.locked,
-                      leading: Icon(
-                        choice.locked
-                            ? Icons.lock_outline
-                            : Icons.desktop_windows_outlined,
-                      ),
-                      title: Text(choice.label),
-                      trailing: choice.locked
-                          ? const Text('已锁屏')
-                          : const Icon(Icons.chevron_right),
-                      onTap: choice.locked
-                          ? null
-                          : () => Navigator.pop(context, choice),
-                    ),
-                ],
-              ),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('取消'),
-            ),
-          ],
+        builder: (_) => WindowsDesktopDialog(
+          account: widget.account,
+          device: device,
+          requireTarget: requireTarget,
         ),
       );
       if (!mounted ||
-          desktop == null ||
-          _remote != null ||
-          widget.account.localDevice?.id == device.id) {
+          selection == null ||
+          _selected != null ||
+          widget.account.localDevice?.id == device.id ||
+          widget.account.localDevice?.registering == true) {
         return;
       }
+      (device, desktop, :login) = selection;
+    } else if (!login) {
+      desktop = device.desktops.singleOrNull;
     }
+    if (login && (!device.control || device.os != 'Windows')) return;
     setState(() {
       _desktop = desktop;
       // Access may be revoked during the session. On return, render only
@@ -215,18 +216,22 @@ class _WorkspaceState extends State<Workspace> {
       _loading = null;
       _devices = null;
       _selected = device;
-      _remote = widget.createRemote();
+      _remote = login ? null : widget.createRemote();
     });
     _updateMenu();
   }
 
-  void _exit() {
+  void _clearRemote() {
     setState(() {
       _selected = null;
       _desktop = null;
       _remote = null;
     });
     _updateMenu();
+  }
+
+  void _exit() {
+    _clearRemote();
     _refresh();
   }
 
@@ -482,6 +487,7 @@ class _WorkspaceState extends State<Workspace> {
                     itemBuilder: (context, i) => _DeviceRow(
                       device: visible[i],
                       connect: () => _connect(visible[i]),
+                      login: () => _connect(visible[i], login: true),
                     ),
                   ),
           ),
@@ -545,9 +551,17 @@ class _WorkspaceState extends State<Workspace> {
   }
 
   Widget _body(BuildContext context) {
+    if (_selected != null && _remote == null) {
+      return WindowsLoginPage(
+        account: widget.account,
+        device: _selected!,
+        onExit: _exit,
+      );
+    }
     if (_remote != null) {
       final device = _selected!;
       return RemoteView(
+        key: ObjectKey(_remote),
         device: device,
         desktop: _desktop,
         origin: widget.account.origin,
@@ -555,6 +569,7 @@ class _WorkspaceState extends State<Workspace> {
         issue: (key, original) =>
             widget.account.issue(device, key, original, desktop: _desktop),
         onExit: _exit,
+        onReselect: _reselect,
       );
     }
     final size = MediaQuery.sizeOf(context);
@@ -596,9 +611,13 @@ class _WorkspaceState extends State<Workspace> {
 }
 
 class _DeviceRow extends StatelessWidget {
-  const _DeviceRow({required this.device, required this.connect});
+  const _DeviceRow({
+    required this.device,
+    required this.connect,
+    required this.login,
+  });
   final Device device;
-  final VoidCallback connect;
+  final VoidCallback connect, login;
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
@@ -630,7 +649,9 @@ class _DeviceRow extends StatelessWidget {
         ],
       );
       final os = Text(
-        device.desktops.isEmpty
+        device.waitingForWindows
+            ? 'Windows · 等待桌面'
+            : device.desktops.isEmpty
             ? device.os
             : device.desktops.length == 1
             ? '${device.os} · ${device.desktops.single.kind}'
@@ -703,6 +724,12 @@ class _DeviceRow extends StatelessWidget {
             if (!small) Expanded(child: os),
             SizedBox(width: dense ? 68 : 80, child: status),
             if (!small) SizedBox(width: 92, child: permission),
+            if (device.online && device.control && device.os == 'Windows')
+              IconButton(
+                tooltip: '独立 RDP 登录',
+                onPressed: login,
+                icon: const Icon(Icons.login, color: ocean),
+              ),
             if (device.online)
               FilledButton(onPressed: connect, child: const Text('连接'))
             else
@@ -826,9 +853,20 @@ class _SettingsState extends State<_Settings> {
                 const Divider(height: 32),
                 ListenableBuilder(
                   listenable: local,
-                  builder: (context, _) => LoginStartupSetting(
-                    enabled: !_busy && local.connectedUsername == null,
-                  ),
+                  builder: (context, _) {
+                    final enabled = !_busy && local.connectedUsername == null;
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        LoginStartupSetting(enabled: enabled),
+                        if (defaultTargetPlatform ==
+                            TargetPlatform.windows) ...[
+                          const Divider(height: 32),
+                          WindowsDisplaySetting(enabled: enabled),
+                        ],
+                      ],
+                    );
+                  },
                 ),
               ],
             ],

@@ -279,3 +279,46 @@ func TestWindowsDesktopSelection(t *testing.T) {
 	s.hub.peers[d.ID].agent.WindowsDesktops[0].Id = a
 	request(t, s, "POST", path, token, in, 409)
 }
+
+func TestWindowsDesktopRecoveryStatus(t *testing.T) {
+	s := testServer(t)
+	_, d, _, token := sessionFixture(t, s)
+	if err := s.DB.Model(&d).Update("os", "windows").Error; err != nil {
+		t.Fatal(err)
+	}
+	status := &deskv1.AgentStatus{UnavailableReason: deskv1.Reason_REASON_NO_ACTIVE_SESSION}
+	s.hub.peers[d.ID] = &devicePeer{ctx: context.Background(), active: true, agent: status}
+	s.Connectable = s.hub.connectable
+	check := func(want string) {
+		t.Helper()
+		rows := request(t, s, "GET", "/api/client/devices", token, nil, 200)["items"].([]any)
+		row := rows[0].(map[string]any)
+		if row["online"] != true || row["windowsDesktopState"] != want {
+			t.Fatal(row, want)
+		}
+	}
+	check("inactive")
+	status.UnavailableReason = deskv1.Reason_REASON_DESKTOP_UNAVAILABLE
+	check("unavailable")
+	status.DesktopAvailable = true
+	check("ready")
+	status.DesktopAvailable = false
+	status.WindowsDesktops = []*deskv1.WindowsDesktop{{Id: randomID(), SessionNumber: 1, Transport: "console", Locked: true}}
+	check("locked")
+	status.WindowsDesktops = append(status.WindowsDesktops, &deskv1.WindowsDesktop{Id: randomID(), SessionNumber: 4, Transport: "rdp"})
+	check("selectable")
+}
+
+func TestSecurityScreenOnlyForAvailableConsole(t *testing.T) {
+	for _, d := range []*deskv1.WindowsDesktop{
+		{Id: randomID(), SessionNumber: 1, Transport: "console", CanRequestSas: true},
+		{Id: randomID(), SessionNumber: 1, Transport: "console", CanRequestSas: true, Locked: true},
+		{Id: randomID(), SessionNumber: 1, Transport: "rdp", CanRequestSas: true},
+		{Id: randomID(), SessionNumber: 1, Transport: "ica", CanRequestSas: true},
+	} {
+		choices := desktopChoices(&deskv1.AgentStatus{WindowsDesktops: []*deskv1.WindowsDesktop{d}})
+		if len(choices) != 1 || choices[0].CanRequestSAS != (d.Transport == "console" && !d.Locked) {
+			t.Fatalf("unexpected capability: %+v", choices)
+		}
+	}
+}

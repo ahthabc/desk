@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ffi';
 
 import 'package:flutter/foundation.dart';
@@ -11,6 +12,20 @@ Remote createRemote() => NativeRemote();
 
 class NativeRemote extends ValueNotifier<RemoteInfo> implements Remote {
   NativeRemote({this.load = loadDesk}) : super(const RemoteInfo());
+  NativeRemote.windows(this._login, {this.load = loadDesk})
+    : super(const RemoteInfo());
+  Map<String, dynamic>? _login;
+  NativeSession _open(String origin) {
+    final options = _login;
+    if (options == null) return NativeSession(load(), origin);
+    _login = null;
+    try {
+      return NativeSession(load(), jsonEncode(options), rdp: true);
+    } finally {
+      options.clear();
+    }
+  }
+
   static const _channel = MethodChannel('desk/texture');
   final DynamicLibrary Function() load;
   NativeSession? _session;
@@ -23,7 +38,7 @@ class NativeRemote extends ValueNotifier<RemoteInfo> implements Remote {
     if (_started || _closed) return;
     _started = true;
     try {
-      final session = NativeSession(load(), origin);
+      final session = _open(origin);
       _session = session;
       final texture = await _channel.invokeMethod<int>('create', session.id);
       if (texture == null || texture < 0) {
@@ -148,6 +163,8 @@ class NativeRemote extends ValueNotifier<RemoteInfo> implements Remote {
   @override
   void key(int usage, bool down) => _send(down ? 5 : 6, usage);
   @override
+  void requestSas() => _send(7);
+  @override
   void focusLost() => _send(0);
 
   Future<void> _disposeTexture(int id) async {
@@ -164,6 +181,8 @@ class NativeRemote extends ValueNotifier<RemoteInfo> implements Remote {
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
+    _login?.clear();
+    _login = null;
     _timer?.cancel();
     final session = _session;
     _session = null;

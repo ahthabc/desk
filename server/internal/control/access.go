@@ -41,7 +41,11 @@ func (s *Server) accessRoutes(r *http.ServeMux) {
 		for i := range rows {
 			rows[i].Online = s.Connectable(rows[i].ID)
 			if rows[i].Online && c.Client == "desktop" {
-				rows[i].WindowsDesktops = desktopChoices(s.AgentStatus(rows[i].ID))
+				status := s.AgentStatus(rows[i].ID)
+				rows[i].WindowsDesktops = desktopChoices(status)
+				if rows[i].OS == "windows" {
+					rows[i].WindowsDesktopState = windowsDesktopState(status, rows[i].WindowsDesktops)
+				}
 			}
 		}
 		return paginate(c, rows)
@@ -106,6 +110,7 @@ type desktopChoice struct {
 	SessionNumber uint32 `json:"sessionNumber"`
 	Transport     string `json:"transport"`
 	Locked        bool   `json:"locked"`
+	CanRequestSAS bool   `json:"canRequestSas,omitempty"`
 }
 
 // Desktop names come from a fixed set. Never pass arbitrary account names or
@@ -125,7 +130,7 @@ func desktopChoices(status *deskv1.AgentStatus) []desktopChoice {
 		}
 		ids[d.Id] = true
 		numbers[d.SessionNumber] = true
-		out = append(out, desktopChoice{d.Id, d.SessionNumber, d.Transport, d.Locked})
+		out = append(out, desktopChoice{d.Id, d.SessionNumber, d.Transport, d.Locked, d.CanRequestSas && !d.Locked && d.Transport == "console"})
 	}
 	return out
 }
@@ -142,13 +147,37 @@ func matchesDesktop(status *deskv1.AgentStatus, id string) bool {
 	return false
 }
 
+// A service may have a ready target even when its currently selected worker is locked.
+// This hint only informs the picker. Tickets and the agent recheck every selection.
+func windowsDesktopState(status *deskv1.AgentStatus, choices []desktopChoice) string {
+	if len(choices) != 0 {
+		for _, d := range choices {
+			if !d.Locked {
+				return "selectable"
+			}
+		}
+		return "locked"
+	}
+	if status.GetDesktopAvailable() {
+		return "ready"
+	}
+	switch status.GetUnavailableReason() {
+	case deskv1.Reason_REASON_NO_ACTIVE_SESSION:
+		return "inactive"
+	case deskv1.Reason_REASON_DESKTOP_UNAVAILABLE:
+		return "unavailable"
+	}
+	return ""
+}
+
 type deviceGrant struct {
-	WindowsDesktops []desktopChoice `json:"windowsDesktops,omitempty"`
-	ID              string          `json:"id"`
-	Name            string          `json:"name"`
-	OS              string          `json:"os"`
-	Online          bool            `json:"online"`
-	Permission      string          `json:"permission"`
+	WindowsDesktopState string          `json:"windowsDesktopState,omitempty"`
+	WindowsDesktops     []desktopChoice `json:"windowsDesktops,omitempty"`
+	ID                  string          `json:"id"`
+	Name                string          `json:"name"`
+	OS                  string          `json:"os"`
+	Online              bool            `json:"online"`
+	Permission          string          `json:"permission"`
 }
 
 // deviceGrants 供列表和单设备判定共用。一次检查账号，每级权限一次批量查询，

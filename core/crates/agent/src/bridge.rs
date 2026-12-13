@@ -69,6 +69,10 @@ struct Worker {
     connected_username: Option<String>,
     epoch: Option<u32>,
     commands: mpsc::Sender<Packet>,
+    control: bool,
+    approved_frame: bool,
+    #[cfg(any(windows, test))]
+    last_sas: Option<Instant>,
     capturing: bool,
     force: bool,
     last_keyframe: Option<Instant>,
@@ -222,6 +226,10 @@ impl Hub {
             connected_username: None,
             epoch: None,
             commands,
+            control: false,
+            approved_frame: false,
+            #[cfg(any(windows, test))]
+            last_sas: None,
             capturing: false,
             force: false,
             last_keyframe: None,
@@ -267,6 +275,7 @@ impl Hub {
                     && w.run == Some(msg.session)
                     && w.status.desktop_available
                 {
+                    w.approved_frame |= msg.keyframe;
                     // 若 IPC 后端丢失了参考帧，必须跳过所有后续差分帧，直到新关键帧入队。
                     if !w.force || msg.keyframe {
                         w.force = !w.frames.as_ref().is_some_and(|tx| {
@@ -445,12 +454,19 @@ impl Backend for Hub {
     }
     fn command(&self, cmd: Command) -> Result<()> {
         let mut s = self.0.lock().unwrap();
+        #[cfg(windows)]
+        let console = if s.allowed.is_none() && s.can_activate() {
+            s.directory.current()
+        } else {
+            None
+        };
         let w = s.worker.as_mut().context("worker disconnected")?;
         let mut pkt = match cmd {
             Command::Start {
                 desktop,
                 epoch,
                 username,
+                control,
             } => {
                 ensure!(
                     desktop.session == w.desktop.session
@@ -458,12 +474,15 @@ impl Backend for Hub {
                         && w.status.desktop_available,
                     "desktop changed"
                 );
+                w.control = control;
+                w.approved_frame = false;
                 w.connected_username = Some(username);
                 w.run.get_or_insert_with(rand::random);
                 w.epoch = Some(epoch);
                 w.capturing = false;
                 w.force = w.last_keyframe.is_some();
                 Packet {
+                    control,
                     width: desktop.width,
                     height: desktop.height,
                     ..Packet::new(Kind::Start)
@@ -497,7 +516,19 @@ impl Backend for Hub {
                 }
             }
             Command::Input(event) => {
-                if w.epoch != Some(event.desktop_epoch) || !w.status.desktop_available {
+                if !w.control || w.epoch != Some(event.desktop_epoch) || !w.status.desktop_available
+                {
+                    return Ok(());
+                }
+                if let Some(desk_proto::v1::input_event::Event::RequestSas(request)) = event.event {
+                    #[cfg(windows)]
+                    if let Some(target) =
+                        console.filter(|t| request && w.allow_sas(*t, event.desktop_epoch))
+                    {
+                        crate::windows::request_security_screen(target);
+                    }
+                    #[cfg(not(windows))]
+                    let _ = request;
                     return Ok(());
                 }
                 if matches!(event.event, Some(desk_proto::v1::input_event::Event::Key(k)) if !desk_input::supports_key(k.usb_hid_usage))
@@ -641,6 +672,7 @@ mod tests {
             desktop,
             epoch,
             username: username.into(),
+            control: true,
         }
     }
 

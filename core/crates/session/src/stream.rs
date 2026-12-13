@@ -29,6 +29,7 @@ pub(crate) fn valid(input: &InputEvent) -> bool {
             w.dx.is_finite() && w.dy.is_finite() && w.dx.abs() <= 100. && w.dy.abs() <= 100.
         }
         Some(Event::MouseButton(b)) => b.button() != MouseButtonKind::Unspecified,
+        Some(Event::RequestSas(request)) => request,
         Some(Event::Key(k)) => (4..=231).contains(&k.usb_hid_usage),
         None => false,
     }
@@ -95,6 +96,7 @@ pub(crate) async fn serve<B: Backend>(
                 epoch: gate.epoch,
                 desktop: gate.desktop,
                 username: username.clone(),
+                control: gate.input(gate.epoch),
             })
         };
         begin(&gate)?;

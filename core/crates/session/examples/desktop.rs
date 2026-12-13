@@ -159,12 +159,14 @@ impl Backend for Fake {
                         session_number: 3,
                         transport: "console".into(),
                         locked: false,
+                        can_request_sas: false,
                     },
                     WindowsDesktop {
                         id: "b".repeat(32),
                         session_number: 1,
                         transport: "rdp".into(),
                         locked: false,
+                        can_request_sas: false,
                     },
                 ]
             } else {

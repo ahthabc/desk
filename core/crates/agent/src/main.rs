@@ -113,6 +113,8 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        #[cfg(windows)]
+        Some("display") if args.len() == 3 => println!("{}", windows::display::manage(&args[2])?),
         Some("desktop") if args.len() == 1 => desktop::run()?,
         Some("worker") if args.len() == 1 => runtime()?.block_on(platform::worker_main())?,
         Some("service") if args.len() == 1 => {
@@ -134,3 +136,6 @@ fn main() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(any(windows, test))]
+mod virtual_display;

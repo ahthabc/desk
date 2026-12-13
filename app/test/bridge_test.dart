@@ -26,6 +26,38 @@ void main() {
         });
   });
 
+  test(
+    'embedded RDP clears its one-use login and never requests a Desk ticket',
+    () async {
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+      final accepted = server.first;
+      final options = <String, dynamic>{
+        'host': '127.0.0.1:${server.port}',
+        'username': 'test',
+        'password': 'test-only',
+      };
+      final remote = NativeRemote.windows(
+        options,
+        load: () => DynamicLibrary.open(path!),
+      );
+      await remote.start('', (_, _) async => fail('unexpected Desk ticket'));
+      addTearDown(remote.close);
+      expect(options, isEmpty);
+      final socket = await accepted.timeout(const Duration(seconds: 4));
+      addTearDown(socket.destroy);
+      final data = await socket.first.timeout(const Duration(seconds: 4));
+      expect(data.first, 3); // TPKT
+      expect(String.fromCharCodes(data), isNot(contains('test-only')));
+      expect(calls, ['create']);
+      await remote.close();
+      expect(calls, ['create', 'dispose']);
+    },
+    skip: path == null
+        ? 'run make test-client with the compiled library'
+        : false,
+  );
+
   test('maps connection errors without a native library', () async {
     final remote = NativeRemote(load: () => throw StateError('not bundled'));
     await remote.start('https://localhost', (_, _) async => {});

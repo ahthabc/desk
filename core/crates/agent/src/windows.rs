@@ -1,5 +1,6 @@
 //! LocalSystem 只在设备启用后为选定的活动会话启动一个普通用户 worker。
 //! 命名管道只接受本服务持有进程句柄的那个 worker，拒绝网络客户端。
+pub mod display;
 use crate::{bridge::Hub, storage::Store, worker};
 use anyhow::{Result, ensure};
 use desk_session::Backend;
@@ -171,7 +172,7 @@ pub async fn confirm() -> Result<bool> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let prompt = wide(
-            "Allow this remote assistance session to view your screen and, if authorized, control your keyboard and mouse?",
+            "Allow this remote assistance session to view your screen and, if authorized, control your keyboard and mouse? Windows will be asked to lock when a full-control session ends.",
         );
         let result = unsafe {
             MessageBoxW(
@@ -300,6 +301,18 @@ pub async fn serve(_: &Store, hub: &Hub) -> Result<()> {
     };
     tokio::select! { _=discover=>(), _=workers=>() }
     anyhow::bail!("Windows desktop supervisor stopped")
+}
+
+// Windows decides whether the configured local policy permits this request.
+// Do not change policy or route it to another user's RDP session.
+pub fn request_security_screen(target: crate::bridge::windows_targets::Target) {
+    if let Some((login, false)) = desk_capture::login(target.number) {
+        if login.transport == "console" && login.stamp() == target.stamp {
+            unsafe {
+                windows_sys::Win32::Security::Authentication::Identity::SendSAS(0);
+            }
+        }
+    }
 }
 
 pub async fn worker_main() -> Result<()> {

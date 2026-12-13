@@ -36,6 +36,250 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('inactive device opens embedded login from both entry points', (
+    tester,
+  ) async {
+    final account = session((r) async {
+      if (r.url.path == '/api/auth/login') return reply(tokens);
+      if (r.url.path != '/api/client/devices') fail('unexpected session');
+      return reply({
+        'items': [
+          {...mac, 'os': 'windows', 'windowsDesktopState': 'inactive'},
+        ],
+        'total': 1,
+      });
+    });
+    await open(tester, account);
+    await tester.tap(find.text('连接'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('使用独立 RDP 登录'));
+    await tester.pumpAndSettle();
+    expect(find.text('RDP 地址'), findsOneWidget);
+    await tester.tap(find.byType(BackButton));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('独立 RDP 登录'));
+    await tester.pumpAndSettle();
+    expect(find.text('Windows 登录画面'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('RDP ends, reselect a fresh console with current permission', (
+    tester,
+  ) async {
+    final requests = <Map>[];
+    final remotes = <_SelectingRemote>[];
+    var switched = false;
+    final account = session((r) async {
+      if (r.url.path == '/api/auth/login') return reply(tokens);
+      if (r.url.path == '/api/client/sessions') {
+        requests.add(payload(r));
+        return reply(ticket);
+      }
+      return reply({
+        'items': [
+          {
+            ...mac,
+            'os': 'windows',
+            'permission': switched ? 'view' : 'control',
+            'windowsDesktops': [
+              {
+                'id': (switched ? 'a' : 'b') * 32,
+                'sessionNumber': switched ? 1 : 4,
+                'transport': switched ? 'console' : 'rdp',
+                'locked': false,
+              },
+            ],
+          },
+        ],
+        'total': 1,
+      });
+    });
+    await open(
+      tester,
+      account,
+      create: () {
+        remotes.add(_SelectingRemote());
+        return remotes.last;
+      },
+    );
+    await tester.tap(find.text('连接'));
+    await tester.pumpAndSettle();
+    switched = true;
+    remotes.single.value = const RemoteInfo(
+      phase: RemotePhase.ended,
+      reason: 'LOCAL_SESSION_CHANGED',
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('重新选择桌面'), findsOneWidget);
+    await tester.tap(find.text('重新选择桌面'));
+    await tester.pumpAndSettle();
+    expect(remotes.single.closed, isTrue);
+    expect(requests, hasLength(2));
+    await tester.tap(find.text('本地控制台 · 会话 1'));
+    await tester.pumpAndSettle();
+    expect(remotes, hasLength(2));
+    expect(requests[2]['desktopId'], 'a' * 32);
+    expect(requests[2]['permission'], 'view');
+    expect(requests[2].containsKey('reconnectOf'), isFalse);
+    expect(find.text('仅查看'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+    'inactive Windows waits for a usable desktop before issuing a new ticket',
+    (tester) async {
+      final requests = <Map>[];
+      var state = 'inactive';
+      final account = session((r) async {
+        if (r.url.path == '/api/auth/login') return reply(tokens);
+        if (r.url.path == '/api/client/sessions') {
+          requests.add(payload(r));
+          return reply(ticket);
+        }
+        return reply({
+          'items': [
+            {...mac, 'os': 'windows', 'windowsDesktopState': state},
+          ],
+          'total': 1,
+        });
+      });
+      await open(tester, account, create: _SelectingRemote.new);
+      await tester.tap(find.text('连接'));
+      await tester.pumpAndSettle();
+      expect(requests, isEmpty);
+      expect(find.text('等待 Windows 桌面'), findsOneWidget);
+      state = 'ready';
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pumpAndSettle();
+      expect(requests, isEmpty);
+      await tester.tap(find.text('连接此桌面'));
+      await tester.pumpAndSettle();
+      expect(requests.first['deviceId'], mac['id']);
+      expect(requests.first.containsKey('reconnectOf'), isFalse);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'reconnecting a single Windows companion creates a new native view',
+    (tester) async {
+      final remotes = <_SelectingRemote>[];
+      final requests = <Map>[];
+      final account = session((r) async {
+        if (r.url.path == '/api/auth/login') return reply(tokens);
+        if (r.url.path == '/api/client/sessions') {
+          requests.add(payload(r));
+          return reply(ticket);
+        }
+        return reply({
+          'items': [
+            {...mac, 'os': 'windows', 'windowsDesktopState': 'ready'},
+          ],
+          'total': 1,
+        });
+      });
+      await open(
+        tester,
+        account,
+        create: () {
+          remotes.add(_SelectingRemote());
+          return remotes.last;
+        },
+      );
+      await tester.tap(find.text('连接'));
+      await tester.pumpAndSettle();
+      remotes.single.value = const RemoteInfo(
+        phase: RemotePhase.ended,
+        reason: 'LOCAL_SESSION_CHANGED',
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('刷新并重新连接'));
+      await tester.pumpAndSettle();
+      expect(remotes, hasLength(2));
+      expect(requests, hasLength(4));
+      expect(find.byType(Texture), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'older server offers Windows sign-in on a failed connection and stops after revocation',
+    (tester) async {
+      var granted = true;
+      final remote = FakeRemote();
+      final account = session((r) async {
+        if (r.url.path == '/api/auth/login') return reply(tokens);
+        if (r.url.path != '/api/client/devices') fail('unexpected connection');
+        return reply({
+          'items': [
+            if (granted) {...mac, 'os': 'windows'},
+          ],
+          'total': granted ? 1 : 0,
+        });
+      });
+      await open(tester, account, create: () => remote);
+      await tester.tap(find.text('连接'));
+      await tester.pumpAndSettle();
+      remote.value = const RemoteInfo(
+        phase: RemotePhase.ended,
+        reason: 'NO_ACTIVE_SESSION',
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('刷新并重新连接'));
+      await tester.pumpAndSettle();
+      expect(find.text('登录后重试'), findsOneWidget);
+      granted = false;
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pumpAndSettle();
+      expect(find.text('登录后重试'), findsNothing);
+      expect(find.textContaining('权限已变更'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'a locked console cannot be selected or used to launch sign-in with view permission',
+    (tester) async {
+      final account = session((r) async {
+        if (r.url.path == '/api/auth/login') return reply(tokens);
+        if (r.url.path != '/api/client/devices') {
+          fail('unexpected session request');
+        }
+        return reply({
+          'items': [
+            {
+              ...mac,
+              'os': 'windows',
+              'permission': 'view',
+              'windowsDesktopState': 'locked',
+              'windowsDesktops': [
+                {
+                  'id': 'c' * 32,
+                  'sessionNumber': 3,
+                  'transport': 'console',
+                  'locked': true,
+                },
+              ],
+            },
+          ],
+          'total': 1,
+        });
+      });
+      await open(tester, account);
+      await tester.tap(find.text('连接'));
+      await tester.pumpAndSettle();
+      expect(find.text('等待 Windows 桌面'), findsOneWidget);
+      expect(find.text('使用独立 RDP 登录'), findsNothing);
+      expect(find.byTooltip('独立 RDP 登录'), findsNothing);
+      await tester.tap(find.text('本地控制台 · 会话 3'));
+      await tester.pumpAndSettle();
+      expect(find.text('已锁屏'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
   testWidgets('choose a Windows desktop and retain that target on reconnect', (
     tester,
   ) async {

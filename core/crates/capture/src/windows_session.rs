@@ -34,9 +34,47 @@ pub fn classify(
     }
 }
 
+// WTS enumeration and the console attachment can change independently.
+// Only a freshly validated, logged-in console may fill an enumeration gap.
+pub fn add_console(choices: &mut Vec<(Login, bool)>, console: Option<(Login, bool)>) {
+    if let Some((login, locked)) = console {
+        if login.transport == "console"
+            && choices
+                .iter()
+                .all(|(other, _)| other.number != login.number)
+        {
+            choices.push((login, locked));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recheck_console_when_wts_enumeration_lags_after_rdp_disconnect() {
+        let console = Login {
+            number: 3,
+            transport: "console",
+            logon: 10,
+            connected: 20,
+        };
+        let rdp = Login {
+            number: 6,
+            transport: "rdp",
+            ..console
+        };
+        let mut choices = vec![(rdp, false)];
+        add_console(&mut choices, Some((console, true)));
+        assert_eq!(choices, vec![(rdp, false), (console, true)]);
+        add_console(&mut choices, Some((console, false)));
+        assert_eq!(choices.len(), 2);
+        let mut empty = vec![];
+        add_console(&mut empty, None);
+        add_console(&mut empty, Some((rdp, false)));
+        assert!(empty.is_empty());
+    }
+
     #[test]
     fn protocol_beats_station_name_and_console_is_strict() {
         assert_eq!(classify(4, 1, true, 2, false), Some("rdp")); // also Hyper-V enhanced

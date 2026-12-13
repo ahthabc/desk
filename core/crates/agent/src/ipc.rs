@@ -47,6 +47,9 @@ pub struct Packet {
     /// 仅用于本机提示和首次就绪等待，不改变网络协议的授权判定。
     #[prost(bool, tag = "12")]
     pub display_pending: bool,
+    // From the signed permission, never supplied by the remote input stream.
+    #[prost(bool, tag = "13")]
+    pub control: bool,
 }
 
 impl Packet {

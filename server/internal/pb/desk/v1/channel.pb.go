@@ -816,6 +816,7 @@ type InputEvent struct {
 	//	*InputEvent_MouseButton
 	//	*InputEvent_MouseWheel
 	//	*InputEvent_Key
+	//	*InputEvent_RequestSas
 	Event         isInputEvent_Event `protobuf_oneof:"event"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -901,6 +902,15 @@ func (x *InputEvent) GetKey() *KeyEvent {
 	return nil
 }
 
+func (x *InputEvent) GetRequestSas() bool {
+	if x != nil {
+		if x, ok := x.Event.(*InputEvent_RequestSas); ok {
+			return x.RequestSas
+		}
+	}
+	return false
+}
+
 type isInputEvent_Event interface {
 	isInputEvent_Event()
 }
@@ -921,6 +931,11 @@ type InputEvent_Key struct {
 	Key *KeyEvent `protobuf:"bytes,5,opt,name=key,proto3,oneof"`
 }
 
+type InputEvent_RequestSas struct {
+	// 单次请求 Ctrl+Alt+Delete。只允许 true，沿用控制权限和桌面代次。
+	RequestSas bool `protobuf:"varint,6,opt,name=request_sas,json=requestSas,proto3,oneof"`
+}
+
 func (*InputEvent_MouseMove) isInputEvent_Event() {}
 
 func (*InputEvent_MouseButton) isInputEvent_Event() {}
@@ -928,6 +943,8 @@ func (*InputEvent_MouseButton) isInputEvent_Event() {}
 func (*InputEvent_MouseWheel) isInputEvent_Event() {}
 
 func (*InputEvent_Key) isInputEvent_Event() {}
+
+func (*InputEvent_RequestSas) isInputEvent_Event() {}
 
 // 坐标是相对于被采集显示器的归一化值，范围 0 到 1。
 type MouseMove struct {
@@ -1187,7 +1204,7 @@ const file_desk_v1_channel_proto_rawDesc = "" +
 	"\x06height\x18\x06 \x01(\rR\x06height\x12#\n" +
 	"\rdesktop_epoch\x18\a \x01(\rR\fdesktopEpoch\x12\x1f\n" +
 	"\vpayload_len\x18\b \x01(\rR\n" +
-	"payloadLen\"\x89\x02\n" +
+	"payloadLen\"\xac\x02\n" +
 	"\n" +
 	"InputEvent\x12#\n" +
 	"\rdesktop_epoch\x18\x01 \x01(\rR\fdesktopEpoch\x123\n" +
@@ -1196,7 +1213,9 @@ const file_desk_v1_channel_proto_rawDesc = "" +
 	"\fmouse_button\x18\x03 \x01(\v2\x14.desk.v1.MouseButtonH\x00R\vmouseButton\x126\n" +
 	"\vmouse_wheel\x18\x04 \x01(\v2\x13.desk.v1.MouseWheelH\x00R\n" +
 	"mouseWheel\x12%\n" +
-	"\x03key\x18\x05 \x01(\v2\x11.desk.v1.KeyEventH\x00R\x03keyB\a\n" +
+	"\x03key\x18\x05 \x01(\v2\x11.desk.v1.KeyEventH\x00R\x03key\x12!\n" +
+	"\vrequest_sas\x18\x06 \x01(\bH\x00R\n" +
+	"requestSasB\a\n" +
 	"\x05event\"'\n" +
 	"\tMouseMove\x12\f\n" +
 	"\x01x\x18\x01 \x01(\x02R\x01x\x12\f\n" +
@@ -1308,6 +1327,7 @@ func file_desk_v1_channel_proto_init() {
 		(*InputEvent_MouseButton)(nil),
 		(*InputEvent_MouseWheel)(nil),
 		(*InputEvent_Key)(nil),
+		(*InputEvent_RequestSas)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{

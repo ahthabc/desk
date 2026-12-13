@@ -1715,8 +1715,10 @@ type WindowsDesktop struct {
 	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
 	SessionNumber uint32                 `protobuf:"varint,2,opt,name=session_number,json=sessionNumber,proto3" json:"session_number,omitempty"`
 	// console、rdp 或 ica。增强会话按协议标记为 rdp。
-	Transport     string `protobuf:"bytes,3,opt,name=transport,proto3" json:"transport,omitempty"`
-	Locked        bool   `protobuf:"varint,4,opt,name=locked,proto3" json:"locked,omitempty"`
+	Transport string `protobuf:"bytes,3,opt,name=transport,proto3" json:"transport,omitempty"`
+	Locked    bool   `protobuf:"varint,4,opt,name=locked,proto3" json:"locked,omitempty"`
+	// 仅物理控制台的系统服务可以请求 Windows 安全界面。
+	CanRequestSas bool `protobuf:"varint,5,opt,name=can_request_sas,json=canRequestSas,proto3" json:"can_request_sas,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1775,6 +1777,13 @@ func (x *WindowsDesktop) GetTransport() string {
 func (x *WindowsDesktop) GetLocked() bool {
 	if x != nil {
 		return x.Locked
+	}
+	return false
+}
+
+func (x *WindowsDesktop) GetCanRequestSas() bool {
+	if x != nil {
+		return x.CanRequestSas
 	}
 	return false
 }
@@ -1883,12 +1892,13 @@ const file_desk_v1_signal_proto_rawDesc = "" +
 	"\x13macos_accessibility\x18\x04 \x01(\x0e2\x1e.desk.v1.MacosPermissionStatusR\x12macosAccessibility\x129\n" +
 	"\x16remote_control_allowed\x18\x05 \x01(\bH\x00R\x14remoteControlAllowed\x88\x01\x01\x12B\n" +
 	"\x10windows_desktops\x18\x06 \x03(\v2\x17.desk.v1.WindowsDesktopR\x0fwindowsDesktopsB\x19\n" +
-	"\x17_remote_control_allowed\"}\n" +
+	"\x17_remote_control_allowed\"\xa5\x01\n" +
 	"\x0eWindowsDesktop\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12%\n" +
 	"\x0esession_number\x18\x02 \x01(\rR\rsessionNumber\x12\x1c\n" +
 	"\ttransport\x18\x03 \x01(\tR\ttransport\x12\x16\n" +
-	"\x06locked\x18\x04 \x01(\bR\x06locked*^\n" +
+	"\x06locked\x18\x04 \x01(\bR\x06locked\x12&\n" +
+	"\x0fcan_request_sas\x18\x05 \x01(\bR\rcanRequestSas*^\n" +
 	"\vDeviceState\x12\x1c\n" +
 	"\x18DEVICE_STATE_UNSPECIFIED\x10\x00\x12\x18\n" +
 	"\x14DEVICE_STATE_PENDING\x10\x01\x12\x17\n" +

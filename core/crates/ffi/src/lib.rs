@@ -1,6 +1,8 @@
 //! A polling C ABI. No foreign callbacks, borrowed pixel pointers, or Tokio
 //! futures cross the boundary. See desk_ffi.h for buffer ownership.
 mod client;
+mod rdp;
+pub use rdp::desk_rdp_open;
 #[cfg(test)]
 mod tests;
 
@@ -237,6 +239,7 @@ pub extern "C" fn desk_input(
             dx: x as f32,
             dy: y as f32,
         })),
+        7 if code == 0 => Some(Event::RequestSas(true)),
         5 | 6 if (4..=231).contains(&code) => Some(Event::Key(KeyEvent {
             usb_hid_usage: code,
             down: kind == 5,

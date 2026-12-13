@@ -39,6 +39,8 @@ class FakeRemote extends ValueNotifier<RemoteInfo> implements Remote {
   @override
   void wheel(double x, double y) => events.add(('wheel', x, y));
   @override
+  void requestSas() => events.add('sas');
+  @override
   void focusLost() => events.add('release');
   @override
   Future<void> close() async {
@@ -81,6 +83,42 @@ void main() {
     );
   }
 
+  testWidgets('only an advertised Windows console offers a security request', (
+    tester,
+  ) async {
+    final pc = Device.fromJson({
+      ...mac,
+      'os': 'windows',
+      'windowsDesktops': [
+        {
+          'id': 'a' * 32,
+          'sessionNumber': 1,
+          'transport': 'console',
+          'locked': false,
+          'canRequestSas': true,
+        },
+      ],
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RemoteView(
+          device: pc,
+          desktop: pc.desktops.single,
+          origin: origin,
+          remote: remote,
+          issue: (_, _) async => ticket,
+          onExit: () {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('发送 Ctrl+Alt+Delete'));
+    expect(remote.events, contains('sas'));
+    expect(remote.events.whereType<(String, int, bool)>(), isEmpty);
+    remote.value = const RemoteInfo(phase: RemotePhase.paused);
+    await tester.pump();
+    expect(find.byTooltip('发送 Ctrl+Alt+Delete'), findsNothing);
+  });
   testWidgets('missing desktop does not assume the user logged out', (
     tester,
   ) async {

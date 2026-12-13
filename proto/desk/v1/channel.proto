@@ -105,6 +105,8 @@ message InputEvent {
     MouseButton mouse_button = 3;
     MouseWheel mouse_wheel = 4;
     KeyEvent key = 5;
+    // 单次请求 Ctrl+Alt+Delete。只允许 true，沿用控制权限和桌面代次。
+    bool request_sas = 6;
   }
 }
 

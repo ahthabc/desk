@@ -21,6 +21,28 @@ struct Video {
     first: bool,
 }
 
+// Owned by the interactive worker. Dropping the task on a broken pipe or
+// a local revocation must have the same effect as a clean Stop.
+#[cfg(any(windows, test))]
+struct LockOnEnd(u64);
+#[cfg(any(windows, test))]
+impl LockOnEnd {
+    fn matches(&self, current: Option<u64>) -> bool {
+        current == Some(self.0)
+    }
+}
+#[cfg(all(windows, not(test)))]
+impl Drop for LockOnEnd {
+    fn drop(&mut self) {
+        if self.matches(desk_capture::session_id()) {
+            // Asynchronous OS request. An already locked desktop needs no action.
+            if unsafe { windows_sys::Win32::System::Shutdown::LockWorkStation() } == 0 {
+                eprintln!("Desk: Windows could not initiate session lock");
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Worker {
     gate: Gate,
@@ -29,9 +51,32 @@ struct Worker {
     input: Option<Input>,
     waiting_for_pause: bool,
     started: bool,
+    control: bool,
+    #[cfg(any(windows, test))]
+    lock_on_end: Option<LockOnEnd>,
+    #[cfg(any(windows, test))]
+    output_reset: bool,
 }
 
 impl Worker {
+    #[cfg(any(windows, test))]
+    fn arm_lock(&mut self, sid: u64, run: u64, epoch: u32, control: bool) {
+        if control && self.gate.allows(run, epoch) {
+            self.lock_on_end.get_or_insert(LockOnEnd(sid));
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn reset_output(&mut self) -> bool {
+        if self.output_reset || !self.started {
+            return false;
+        }
+        self.output_reset = true;
+        self.pause();
+        self.waiting_for_pause = true;
+        true
+    }
+
     fn pause(&mut self) {
         self.gate.pause();
         self.input = None; // Input::drop 释放该会话持有的按键。
@@ -89,7 +134,12 @@ impl Worker {
         if desk_capture::active_session().ok() != Some(sid) {
             return Ok(Some(self.report(false)));
         }
+        #[cfg(any(windows, test))]
+        self.arm_lock(sid, msg.session, msg.epoch, self.control);
         if msg.kind() == Kind::Input {
+            if !self.control {
+                return Ok(None);
+            }
             let event = msg.input.context("missing input")?;
             if event.desktop_epoch == msg.epoch {
                 if self.input.is_none() {
@@ -113,6 +163,10 @@ impl Worker {
         };
         let frame = video.encoder.encode(&pixels, force, msg.bitrate, msg.fps)?;
         video.first = false;
+        #[cfg(any(windows, test))]
+        {
+            self.output_reset = false;
+        }
         if desk_capture::active_session().ok() != Some(sid) {
             return Ok(Some(self.report(false)));
         }
@@ -173,6 +227,7 @@ pub async fn run_with_policy(
                 worker.pause();
                 worker.size = (msg.width, msg.height);
                 worker.started = true;
+                worker.control = msg.control;
                 if worker.gate.start(msg.session, msg.epoch) {
                     if local.is_some_and(|hub| hub.preapproved(msg.session)) {
                         approval = None;
@@ -191,13 +246,27 @@ pub async fn run_with_policy(
                 if msg.kind() == Kind::Stop {
                     approval = None;
                     worker.gate.stop();
+                    worker.control = false;
+                    #[cfg(any(windows, test))]
+                    {
+                        worker.output_reset = false;
+                        worker.lock_on_end = None;
+                    }
                 }
             }
             Kind::Capture | Kind::Input => {
+                #[cfg(windows)]
+                let capture = msg.kind() == Kind::Capture;
                 match worker.process(msg, sid) {
                     Ok(Some(pkt)) => pkt.send(&mut writer).await?,
                     Ok(None) => {}
                     Err(err) => {
+                        #[cfg(windows)]
+                        if capture && desk_capture::output_changed(&err) {
+                            // Never try an alternate API after access loss.
+                            // The report below forces the existing pause handshake.
+                            let _ = worker.reset_output();
+                        }
                         let state = worker.report(false);
                         if state.status.as_ref().unwrap().desktop_available {
                             return Err(err);
@@ -215,6 +284,53 @@ pub async fn run_with_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disconnect_locks_only_the_approved_control_desktop() {
+        let mut worker = Worker::default();
+        worker.gate.start(11, 1);
+        worker.arm_lock(6, 11, 1, true);
+        assert!(worker.lock_on_end.is_none());
+        worker.gate.consent(11);
+        worker.arm_lock(6, 11, 1, false);
+        assert!(worker.lock_on_end.is_none());
+        worker.arm_lock(6, 11, 2, true);
+        assert!(worker.lock_on_end.is_none());
+        worker.arm_lock(6, 11, 1, true);
+        worker.pause();
+        let guard = worker.lock_on_end.take().unwrap();
+        assert!(!guard.matches(None));
+        assert!(!guard.matches(Some(7)));
+        assert!(guard.matches(Some(6)));
+        assert!(worker.lock_on_end.is_none());
+    }
+
+    #[test]
+    fn display_replacement_invalidates_input_until_pause_and_new_epoch() {
+        let mut worker = Worker {
+            started: true,
+            ..Default::default()
+        };
+        worker.gate.start(13, 1);
+        worker.gate.consent(13);
+        assert!(worker.gate.allows(13, 1));
+        assert!(worker.reset_output());
+        assert!(worker.waiting_for_pause);
+        assert!(!worker.gate.allows(13, 1));
+        let available = desk_proto::v1::AgentStatus {
+            desktop_available: true,
+            ..Default::default()
+        };
+        assert!(
+            !worker
+                .report_with(available, || panic!())
+                .status
+                .unwrap()
+                .desktop_available
+        );
+        // Repeat errors before the next good frame cannot cause an infinite loop.
+        assert!(!worker.reset_output());
+    }
 
     #[test]
     fn display_probe_failure_keeps_worker_alive_until_recovery() {

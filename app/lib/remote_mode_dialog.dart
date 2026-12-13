@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'design.dart';
@@ -85,6 +86,12 @@ class _RemoteModeDialogState extends State<RemoteModeDialog> {
                 ],
               ),
               const SizedBox(height: 14),
+              if (defaultTargetPlatform == TargetPlatform.windows &&
+                  _mode != RemoteMode.off)
+                const Text(
+                  '完全控制会话结束时，Desk 会请求 Windows 锁定本机。仅查看不会触发锁屏。',
+                  style: TextStyle(color: muted, fontSize: 13),
+                ),
               if (!unattended)
                 Text(
                   _mode == RemoteMode.off

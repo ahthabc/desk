@@ -10,7 +10,7 @@ Desk 是面向企业内网的跨平台远程桌面项目。子项目 1 包括 [1
 
 ## 开发环境
 
-需要 Go 1.24 及以上、Rust 1.85 及以上、buf 1.40 及以上，以及 Make 和兼容 POSIX 的 shell。Rust 构建使用 `protoc-bin-vendored`，无需在系统中安装 `protoc`。首次构建需要下载依赖或准备好缓存。
+需要 Go 1.24 及以上、Rust 1.85 及以上（包含桌面客户端或运行全仓测试时需 1.94 及以上）、buf 1.40 及以上，以及 Make 和兼容 POSIX 的 shell。Rust 构建使用 `protoc-bin-vendored`，无需在系统中安装 `protoc`。首次构建需要下载依赖或准备好缓存。
 
 编译 Rust 工作区还需要 C 编译器、pkg-config 与 libvpx 开发文件。macOS 使用 Xcode 命令行工具，安装 libvpx 和 pkg-config。Debian 系可安装 `build-essential pkg-config libvpx-dev libsystemd0`。使用单独的目标平台 SDK 时，设置 `VPX_DIR` 指向包含 `include/vpx` 与 `lib` 的目录，库名默认为 `vpx`，可用 `VPX_LIB_NAME` 指定。Windows 使用与 Rust 目标架构和工具链匹配的 C 编译器及 libvpx 库。单独编译控制面或 `desk-net` 不需要 libvpx。
 

@@ -135,3 +135,37 @@ fn graceful_stop_cancels_outstanding_issue_before_handle_disposal() {
     assert_eq!(state["publicKey"], "");
     desk_close(id);
 }
+
+#[test]
+fn windows_login_rejects_bad_addresses_and_does_not_echo_credentials() {
+    let open = |host: &str| {
+        let data = serde_json::json!({"host":host, "username":"local-test-user", "password":"local-test-secret"}).to_string();
+        unsafe { desk_rdp_open(data.as_ptr(), data.len() as u32) }
+    };
+    for invalid in [
+        "",
+        "https://example.org",
+        "u@host",
+        "pc:0",
+        "host:70000",
+        "pc/path",
+    ] {
+        assert_eq!(open(invalid), 0);
+    }
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let id = open(&server.local_addr().unwrap().to_string());
+    assert_ne!(id, 0);
+    let state = snapshot(id);
+    assert_eq!(state["phase"], "connecting");
+    assert!(!state.to_string().contains("local-test"));
+    assert_eq!(desk_input(id, 1, 5, 4, 0., 0.), 0);
+    desk_stop(id);
+    for _ in 0..100 {
+        if snapshot(id)["phase"] == "ended" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(snapshot(id)["phase"], "ended");
+    desk_close(id);
+}

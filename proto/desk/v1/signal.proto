@@ -207,4 +207,6 @@ message WindowsDesktop {
   // console、rdp 或 ica。增强会话按协议标记为 rdp。
   string transport = 3;
   bool locked = 4;
+  // 仅物理控制台的系统服务可以请求 Windows 安全界面。
+  bool can_request_sas = 5;
 }

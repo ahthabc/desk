@@ -18,12 +18,12 @@ DynamicLibrary loadDesk() {
 }
 
 class NativeSession {
-  NativeSession(this._lib, String origin) {
+  NativeSession(this._lib, String origin, {bool rdp = false}) {
     final open = _lib
         .lookupFunction<
           Uint64 Function(Pointer<Uint8>, Uint32),
           int Function(Pointer<Uint8>, int)
-        >('desk_open');
+        >(rdp ? 'desk_rdp_open' : 'desk_open');
     // Resolve everything before allocating a native session.
     _stop = _lib.lookupFunction<Void Function(Uint64), void Function(int)>(
       'desk_stop',
@@ -69,6 +69,7 @@ class NativeSession {
       return call(p, bytes.length);
     } finally {
       buffer.fillRange(0, bytes.length, 0);
+      bytes.fillRange(0, bytes.length, 0);
       calloc.free(p);
     }
   }
