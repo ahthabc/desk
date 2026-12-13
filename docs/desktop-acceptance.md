@@ -51,6 +51,16 @@ Windows → macOS 的真实画面和键鼠仍待验证。复测步骤如下。
 
 Mac 回环联测使用合成桌面。Windows 目标交叉检查只验证编译和类型，尚未验证 Windows 实机画面和输入。
 
+### Windows 安全桌面阶段性预检（2026-12-14）
+
+按[阶段性验收清单](windows-secure-desktop-acceptance.md)第 4.3、4.8 节在 macOS 26.6.2 arm64 上做回环预检。源码为 `66e70fd`，使用 `edf2244` 的 Mac 开发包中的原生库和设备助手、`a178786` 的 darwin-arm64 服务端及内嵌后台。旧版从 `5a0af24` 构建。
+
+- 后台端到端测试 8 项通过，含 Windows 服务设备的安全桌面开关。服务端策略测试 7 项通过，覆盖权限、审计、票据签发、登录界面可见性、锁屏按钮、撤销及在线状态。
+- 用 `app/tool/test_widget_session.py` 的回环流程切换版本。按服务端、主控、合成设备端的顺序，新新新、新旧新、新新旧、旧新新、旧旧新五组均通过。检查了设备登记、仅查看、暂停、桌面切换、直连和中继。
+- 旧版生成的临时 SQLite 库由新版服务端启动迁移。逐列比对原有字段，6 条设备、4 条会话记录一致。新增的 `devices.secure_desktop_access` 和 `sessions.secure_desktop` 均为 0。
+
+Windows x64 MSI 和 SHA-256 待构建机生成。第 4.1 至 4.8 节的 Windows 实机结果均待记录，尤其要验证控制台身份戳、管道关闭后的 worker 退出、断开锁屏和无显示器场景。预检没有采集真实 Windows 画面或发送键鼠输入。
+
 ### Windows 多桌面补充验收
 
 在 `core` 中运行 `cargo test --locked -p desk-ffi rdp::tests`。本地临时 RDP 服务使用测试证书和合成画面，分别验证 NLA 与 TLS 图形登录、错误指纹、键鼠、焦点丢失，以及服务端重置分辨率后旧输入失效。

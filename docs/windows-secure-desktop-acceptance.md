@@ -10,7 +10,7 @@
 |---|---|---|---|
 | Mac 主控 | `app/build/installers/desk-0.1.0-dev-macos-arm64.pkg` | `331f06a1…87a14` | 由 `edf2244` 构建的开发包，pkg 未签名，应用为 ad-hoc 签名。同目录 12-13 的 deb/rpm 是旧提交构建的，不要使用 |
 | 服务端 | `server/bin/test-a178786/desk-server-0.1.0-test.a178786-<平台>.{tar.gz,zip}` | 见同目录 `SHA256SUMS` | linux-amd64、linux-arm64、darwin-arm64、windows-amd64，内嵌本版 Web 后台 |
-| 源码 | `.tmp/desk-secure-desktop.bundle` | 随交付说明提供 | 分支的 git bundle，含本文件，用于在 Windows 构建机上构建，无需推送 |
+| 源码 | Git 分支 `feat/secure-desktop-step1` | 记录 `git rev-parse HEAD` | 离线包 `.tmp/desk-secure-desktop.bundle` 对应 `66e70fd`，不含后续验收文档修订 |
 | Windows x64 MSI | 需在 Windows 构建机生成 | — | 见第 2 节 |
 
 完整哈希以生成时的终端输出和 `SHA256SUMS` 为准，拷贝到测试机后先核对。
@@ -21,15 +21,19 @@ Flutter 的 Windows 桌面端和 WiX 只能在原生 Windows 上构建。构建�
 
 - Visual Studio 2022 的「使用 C++ 的桌面开发」、Windows SDK，在「x64 Native Tools Command Prompt」或同等的开发者 PowerShell 中执行。
 - Rust MSVC 工具链（`x86_64-pc-windows-msvc`，1.94 及以上）、Flutter 3.50.1、Python 3.9+、Git。
-- 静态 libvpx：`vcpkg install libvpx:x64-windows-static-md`，再设置 `VPX_DIR` 为 `%VCPKG_ROOT%\installed\x64-windows-static-md`，`VPX_LIB_NAME` 为 `vpx`。与[发布流水线](../.github/workflows/release.yml)一致。
+- 静态 libvpx：执行 `vcpkg install libvpx:x64-windows-static-md`。在构建终端设置 `VPX_DIR` 为 vcpkg 安装目录下的 `installed\x64-windows-static-md` 完整路径，`VPX_LIB_NAME` 取其 `lib\*vpx*.lib` 的文件名，去掉扩展名。见[发布流水线](../.github/workflows/release.yml)。
 - WiX 5.0.2 及同版本 Util 扩展：`dotnet tool install --global wix --version 5.0.2`，`wix extension add -g WixToolset.Util.wixext/5.0.2`。
 
+在空目录中用 PowerShell 拉取功能分支。离线构建时将仓库 URL 换成本地 `desk-secure-desktop.bundle` 的路径。
+
 ```powershell
-git clone -b feat/secure-desktop-step1 desk-secure-desktop.bundle desk
-cd desk
-git log --oneline -6         # 应包含 a178786 和 edf2244，之后只有文档提交
+git clone -b feat/secure-desktop-step1 https://github.com/ahthabc/desk.git desk
+if ($LASTEXITCODE -ne 0) { throw "源码拉取失败" }
+Set-Location desk
+git rev-parse HEAD
 python -B app/tool/build.py --package development
-Get-FileHash app\build\installers\*.msi -Algorithm SHA256
+if ($LASTEXITCODE -ne 0) { throw "MSI 构建失败" }
+Get-FileHash -Algorithm SHA256 -LiteralPath .\app\build\installers\desk-0.1.0-dev-windows-x64.msi | Format-List Path, Hash
 ```
 
 输出 `app\build\installers\desk-0.1.0-dev-windows-x64.msi`，开发包未签名。记录其 SHA-256。对照用的旧版 MSI 在 `5a0af24` 上用同样命令构建。
@@ -43,7 +47,7 @@ Get-FileHash app\build\installers\*.msi -Algorithm SHA256
 | 主控 | macOS 14+ 安装本版 Mac 主控；另备一台旧版主控（`5a0af24`） |
 | 服务端 | 本版测试服务端和旧版服务端各一套，隔离部署，测试账号只授予测试设备 |
 
-被控端用 MSI 安装后以管理员身份入网：`"%ProgramFiles%\Desk\desk-agent.exe" enroll --server https://HOST`，在后台审批。下文的 `desk-agent` 均指该路径，并在管理员终端执行。
+被控端用 MSI 安装后，在管理员 PowerShell 中执行 `& "$env:ProgramFiles\Desk\desk-agent.exe" enroll --server https://HOST`，将 HOST 替换为测试服务端地址，在后台审批。下文的 `desk-agent` 均指该路径，除普通用户权限测试外使用管理员终端。
 
 每一项记录：日期、被测机、Windows 版本与内部版本号、显示器模式、服务端和主控版本、连接路径（直连或中继）、预期、实际、截图（不得含凭据或他人桌面内容）。日志中不要保存令牌、私钥、密码和画面。
 
@@ -51,7 +55,7 @@ Get-FileHash app\build\installers\*.msi -Algorithm SHA256
 
 ### 4.1 Windows 服务
 
-1. 安装后执行 `sc qc DeskAgent`，启动类型应为自动；`desk-agent status` 显示已入网和 `secure_desktop=off`。
+1. 安装并入网后执行 `sc.exe qc DeskAgent`，启动类型应为自动。`desk-agent status` 显示已入网和 `secure_desktop=off`。
 2. 重启 Windows，不登录任何用户。后台设备应在 1 分钟内在线。
 3. 在任务管理器中结束 `desk-agent.exe`（服务进程）。服务应按故障恢复策略自动重启，后台恢复在线。
 4. 在已有远控会话时结束服务进程。主控应收到会话结束，用户会话中的 worker 进程应在数秒内消失（管道断开后自行退出），不残留。
@@ -70,7 +74,7 @@ Get-FileHash app\build\installers\*.msi -Algorithm SHA256
 | 快速切换用户 | `Replaced`，身份戳变化 |
 | 从另一台电脑 RDP 登录 A 的同一账号，再断开 RDP | 连接时控制台 `Replaced` 或 `Detached`；断开后回到登录界面，身份戳与此前不同。**重点核对** `ConnectTime` 是否随之变化 |
 
-诊断只读，在被控未入网时也可运行。若任何一行与预期不符，保留完整输出和 `query session` 结果。
+诊断只读，在被控未入网时也可运行。观察开机未登录或跨注销变化时，使用独立于被测用户会话的管理终端。若当前终端随注销关闭，记为未观察到。若任何一行与预期不符，保留诊断输出，分享 `query session` 结果前遮盖用户名。
 
 ### 4.3 本机与后台开关
 
@@ -84,7 +88,7 @@ Get-FileHash app\build\installers\*.msi -Algorithm SHA256
 
 ### 4.4 Worker 生命周期
 
-1. 正常断开会话后，用户会话中的 `desk-agent.exe worker` 应在 3 秒内退出。
+1. 正常断开后，确认旧会话停止接收画面和发送输入。记录断开前后的 worker PID，同一用户桌面可复用空闲 worker。服务主动关闭管道时，另测旧 worker 的退出耗时，服务最多等待 3 秒再尝试强制结束。区分旧进程残留与服务新启动的 worker。
 2. 远控中注销 Windows 用户：主控显示会话结束，worker 退出，后台审计显示结束原因。
 3. 远控中结束 worker 进程：主控暂停或结束，服务重新为当前桌面启动新的 worker，旧会话不能继续收到画面。
 4. 用资源监视器观察 30 次连接与断开后，句柄数和内存没有持续增长，`\\.\pipe\DeskAgent.Worker` 只有一个实例。
