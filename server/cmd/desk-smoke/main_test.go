@@ -18,7 +18,7 @@ import (
 
 func TestLocalClientRequiresThisRunsCertificate(t *testing.T) {
 	dir := t.TempDir()
-	client, err := localClient(dir)
+	client, _, err := localClient(dir, "127.0.0.1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +57,7 @@ func TestLocalClientRequiresThisRunsCertificate(t *testing.T) {
 	if err := a.request(t.Context(), "POST", "/sessions", "", nil, nil, 403); err == nil || strings.Contains(err.Error(), "sensitive-token") {
 		t.Fatal("denied session still returned a ticket")
 	}
-	a.http, err = localClient(t.TempDir())
+	a.http, _, err = localClient(t.TempDir(), "127.0.0.1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,5 +119,20 @@ func TestCheckEventAck(t *testing.T) {
 		if err := checkEventAck(e, ack); err == nil || !strings.Contains(err.Error(), reason.String()) {
 			t.Fatalf("expected rejection %s, got %v", reason, err)
 		}
+	}
+}
+
+func TestNetworkCertificateMatchesServer(t *testing.T) {
+	dir := t.TempDir()
+	_, cert, err := localClient(dir, "192.0.2.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair, err := tls.LoadX509KeyPair(filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hex.EncodeToString(pair.Certificate[0]) != cert || pair.Leaf.VerifyHostname("192.0.2.1") != nil {
+		t.Fatal("peer trust root does not match server")
 	}
 }

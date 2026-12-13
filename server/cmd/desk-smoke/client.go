@@ -71,8 +71,8 @@ type enrollment struct {
 }
 
 type issuedSession struct {
-	SessionID, DevicePublicKey string
-	Ticket                     struct{ Ticket, Signature string }
+	SessionID, DevicePublicKey, RelayAddr string
+	Ticket                                struct{ Ticket, Signature string }
 }
 
 func (s issuedSession) check(device enrollment, userID string, controller ed25519.PublicKey, output string) error {
@@ -135,7 +135,7 @@ func (a api) login(ctx context.Context, name, password, client string) (string, 
 	return auth.AccessToken, nil
 }
 
-func (a api) exercise(ctx context.Context, password, verifier string) error {
+func (a api) exercise(ctx context.Context, password string, s scenario, cert string) error {
 	admin, err := a.login(ctx, "admin", password, "web")
 	if err != nil {
 		return fmt.Errorf("web login: %w", err)
@@ -163,20 +163,34 @@ func (a api) exercise(ctx context.Context, password, verifier string) error {
 	if device.DeviceID == "" || device.State != "active" {
 		return errors.New("device was not activated on enrollment")
 	}
-	ws, _, err := websocket.Dial(ctx, "wss://"+strings.TrimPrefix(a.origin, "https://")+"/signal/device", &websocket.DialOptions{HTTPClient: a.http})
-	if err != nil {
-		return fmt.Errorf("device signal: %w", err)
-	}
-	defer ws.CloseNow()
-	boot, err := authenticate(ctx, ws, device.DeviceID, key)
-	if err != nil {
-		return err
+	var agent *peer
+	var ws *websocket.Conn
+	var boot int64
+	if s.mode != "" {
+		agent, err = s.agent(ctx, a.origin, cert, device, key)
+		if err != nil {
+			return fmt.Errorf("start agent: %w", err)
+		}
+		defer agent.stop()
+		if err := agent.ready(); err != nil {
+			return err
+		}
+	} else {
+		ws, _, err = websocket.Dial(ctx, "wss://"+strings.TrimPrefix(a.origin, "https://")+"/signal/device", &websocket.DialOptions{HTTPClient: a.http})
+		if err != nil {
+			return fmt.Errorf("device signal: %w", err)
+		}
+		defer ws.CloseNow()
+		boot, err = authenticate(ctx, ws, device.DeviceID, key)
+		if err != nil {
+			return err
+		}
 	}
 	desktop, err := a.login(ctx, "alice", userPassword, "desktop")
 	if err != nil {
 		return fmt.Errorf("desktop login: %w", err)
 	}
-	controller, _, err := ed25519.GenerateKey(rand.Reader)
+	controller, controllerKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return err
 	}
@@ -199,7 +213,10 @@ func (a api) exercise(ctx context.Context, password, verifier string) error {
 	if result.DevicePublicKey != enroll["publicKey"] {
 		return errors.New("session device key differs from enrollment")
 	}
-	out, err := exec.CommandContext(ctx, verifier,
+	if agent != nil {
+		return s.connect(ctx, agent, a.origin, cert, desktop, controllerKey, result)
+	}
+	out, err := exec.CommandContext(ctx, s.program,
 		"--public-key", device.TicketPublicKey, "--key-id", device.KeyID, "--device-id", device.DeviceID,
 		"--boot-ms", strconv.FormatInt(boot, 10), "--now-ms", strconv.FormatInt(time.Now().UnixMilli(), 10),
 		"--ticket", result.Ticket.Ticket, "--signature", result.Ticket.Signature).Output()

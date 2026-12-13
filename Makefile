@@ -55,3 +55,11 @@ test-web-e2e: build-server
 
 dev-web: web-deps
 	cd web && $(PNPM) run dev
+
+.PHONY: test-net test-nat
+
+test-net:
+	sh server/scripts/test-net.sh
+
+test-nat:
+	sh server/scripts/test-nat.sh

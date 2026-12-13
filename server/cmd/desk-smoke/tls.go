@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"net"
 	"net/http"
@@ -14,37 +15,37 @@ import (
 )
 
 // HTTPS 和 WSS 共用这次运行生成的唯一信任根，不使用系统代理或重定向。
-func localClient(dir string) (*http.Client, error) {
+func localClient(dir, host string) (*http.Client, string, error) {
 	pub, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	now := time.Now()
 	cert := &x509.Certificate{
 		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
-		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
+		IPAddresses: []net.IP{net.ParseIP(host)},
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, key)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	private, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	write := func(name, kind string, data []byte) error {
 		return os.WriteFile(filepath.Join(dir, name), pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: data}), 0600)
 	}
 	if err := write("cert.pem", "CERTIFICATE", der); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if err := write("key.pem", "PRIVATE KEY", private); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	leaf, err := x509.ParseCertificate(der)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(leaf)
@@ -52,5 +53,5 @@ func localClient(dir string) (*http.Client, error) {
 		Transport:     &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		Timeout:       5 * time.Second,
-	}, nil
+	}, hex.EncodeToString(der), nil
 }

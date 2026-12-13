@@ -1,4 +1,4 @@
-// desk-smoke 仅在本机启动一次性控制面，见 scripts/test-control.sh。
+// desk-smoke 启动一次性控制面，验证票据或两个独立客户端之间的组网。
 package main
 
 import (
@@ -18,38 +18,59 @@ import (
 )
 
 func main() {
-	if len(os.Args) != 3 {
-		fmt.Fprintln(os.Stderr, "usage: desk-smoke PATH_TO_DESK_SERVER PATH_TO_DESK_TICKET_VERIFY")
+	s, err := parseArgs(os.Args[1:])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	err := run(ctx, os.Args[1], os.Args[2])
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	err = run(ctx, s)
 	cancel()
 	stop()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "desk-smoke:", err)
 		os.Exit(1)
 	}
-	fmt.Println("desk-smoke OK: TOTP, enrollment, WSS, authorization, Rust ticket verification, events, revocation and audit")
+	if s.mode != "" {
+		fmt.Println("desk-smoke OK: network", s.mode)
+	} else {
+		fmt.Println("desk-smoke OK: TOTP, enrollment, WSS, authorization, Rust ticket verification, events, revocation and audit")
+	}
 }
 
-func run(ctx context.Context, server, verifier string) error {
+func run(ctx context.Context, s scenario) error {
 	dir, err := os.MkdirTemp("", "desk-smoke-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(dir)
-	client, err := localClient(dir)
+	client, cert, err := localClient(dir, s.host())
 	if err != nil {
 		return err
 	}
 	defer client.CloseIdleConnections()
 	password := rand.Text()
 	config := filepath.Join(dir, "desk.yaml")
+	var relayConfig string
+	if s.mode != "" {
+		udp, err := net.ListenPacket("udp4", s.host()+":0")
+		if err != nil {
+			return err
+		}
+		addr := udp.LocalAddr().String()
+		relayConfig = fmt.Sprintf("relays: [{address: %q, secret: %q}]\n", addr, rand.Text())
+		if s.mode == "lan" {
+			// Keep the port reserved but silent, so both echo attempts time out.
+			defer udp.Close()
+		} else {
+			udp.Close()
+			relayConfig += fmt.Sprintf("roles: [control, relay]\nudp_listen: %q\n", addr)
+		}
+	}
 	for attempt := 0; attempt < 3; attempt++ {
 		// 初始化期间占住端口，启动前才释放。若其他进程抢先绑定，换新端口重试。
-		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		listener, err := net.Listen("tcp4", s.host()+":0")
 		if err != nil {
 			return err
 		}
@@ -57,15 +78,15 @@ func run(ctx context.Context, server, verifier string) error {
 		a := api{http: client, origin: "https://" + addr}
 		yaml := fmt.Sprintf("listen: %q\norigin: %q\ndata_dir: %q\ntls: {cert: %q, key: %q}\n",
 			addr, a.origin, filepath.Join(dir, "data"), filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem"))
-		err = os.WriteFile(config, []byte(yaml), 0600)
+		err = os.WriteFile(config, []byte(yaml+relayConfig), 0600)
 		if err == nil && attempt == 0 {
-			init := exec.CommandContext(ctx, server, "admin", "init", "-config", config)
+			init := exec.CommandContext(ctx, s.server, "admin", "init", "-config", config)
 			init.Stdin = strings.NewReader(password + "\n")
 			if e := init.Run(); e != nil {
 				err = fmt.Errorf("desk-server admin init: %w", e)
 			}
 		}
-		cmd := exec.CommandContext(ctx, server, "serve", "-config", config)
+		cmd := exec.CommandContext(ctx, s.server, "serve", "-config", config)
 		listener.Close()
 		if err != nil {
 			return err
@@ -83,7 +104,7 @@ func run(ctx context.Context, server, verifier string) error {
 				cmd.Process.Kill()
 				<-done
 			}()
-			return a.exercise(ctx, password, verifier)
+			return a.exercise(ctx, password, s, cert)
 		}
 		cmd.Process.Kill()
 		<-done

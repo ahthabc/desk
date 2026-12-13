@@ -1,0 +1,149 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+)
+
+type scenario struct {
+	server, program, mode string
+	nat                   bool
+}
+
+func parseArgs(args []string) (scenario, error) {
+	if len(args) == 2 && args[0] != "--net" {
+		return scenario{server: args[0], program: args[1]}, nil
+	}
+	if len(args) == 4 && args[0] == "--net" {
+		switch args[1] {
+		case "direct", "relay", "lan":
+			return scenario{server: args[2], program: args[3], mode: args[1], nat: os.Getenv("DESK_NAT") == "1"}, nil
+		}
+	}
+	return scenario{}, errors.New("usage: desk-smoke PATH_TO_DESK_SERVER PATH_TO_DESK_TICKET_VERIFY | desk-smoke --net direct|relay|lan PATH_TO_DESK_SERVER PATH_TO_PEER")
+}
+
+func (s scenario) host() string {
+	if s.nat {
+		return "192.0.2.1"
+	}
+	return "127.0.0.1"
+}
+
+func (s scenario) peerCommand(ctx context.Context, role string) *exec.Cmd {
+	var cmd *exec.Cmd
+	if s.nat {
+		cmd = exec.CommandContext(ctx, "ip", "netns", "exec", role, s.program, role)
+	} else {
+		cmd = exec.CommandContext(ctx, s.program, role)
+	}
+	// Namespace tests must exercise the network rules, even if a local smoke
+	// switch was left enabled in the invoking shell.
+	cmd.Env = []string{}
+	for _, env := range os.Environ() {
+		if !strings.HasPrefix(env, "DESK_SMOKE_NO_DIRECT=") && !strings.HasPrefix(env, "DESK_NAT=") {
+			cmd.Env = append(cmd.Env, env)
+		}
+	}
+	if s.nat {
+		cmd.Env = append(cmd.Env, "DESK_NAT=1")
+	} else if s.mode == "relay" && role == "agent" {
+		cmd.Env = append(cmd.Env, "DESK_SMOKE_NO_DIRECT=1")
+	}
+	cmd.Stderr = os.Stderr
+	return cmd
+}
+
+type peer struct {
+	cmd *exec.Cmd
+	out *bufio.Scanner
+}
+
+func startPeer(cmd *exec.Cmd, config map[string]string) (*peer, error) {
+	var in bytes.Buffer
+	if err := json.NewEncoder(&in).Encode(config); err != nil {
+		return nil, err
+	}
+	cmd.Stdin = &in
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return &peer{cmd, bufio.NewScanner(out)}, nil
+}
+
+func (p *peer) stop() {
+	if p.cmd.ProcessState == nil {
+		p.cmd.Process.Kill()
+		p.cmd.Wait()
+	}
+}
+
+func (p *peer) ready() error {
+	if !p.out.Scan() || p.out.Text() != "READY" {
+		return errors.New("agent did not report READY")
+	}
+	return nil
+}
+
+func (p *peer) checkPath(want string) error {
+	var last string
+	for p.out.Scan() {
+		last = p.out.Text()
+	}
+	if err := p.out.Err(); err != nil {
+		return err
+	}
+	if err := p.cmd.Wait(); err != nil {
+		return err
+	}
+	if last != "PATH "+want {
+		return fmt.Errorf("expected PATH %s", want)
+	}
+	return nil
+}
+
+func (s scenario) agent(ctx context.Context, origin, cert string, d enrollment, key ed25519.PrivateKey) (*peer, error) {
+	return startPeer(s.peerCommand(ctx, "agent"), map[string]string{
+		"origin": origin, "cert": cert, "seed": hex.EncodeToString(key.Seed()),
+		"device_id": d.DeviceID, "key_id": d.KeyID, "ticket_public_key": d.TicketPublicKey,
+	})
+}
+
+func (s scenario) connect(ctx context.Context, agent *peer, origin, cert, token string, key ed25519.PrivateKey, result issuedSession) error {
+	if result.RelayAddr == "" {
+		return errors.New("missing relay address in session")
+	}
+	controller, err := startPeer(s.peerCommand(ctx, "controller"), map[string]string{
+		"origin": origin, "cert": cert, "seed": hex.EncodeToString(key.Seed()),
+		"access_token": token, "session_id": result.SessionID, "ticket": result.Ticket.Ticket,
+		"signature": result.Ticket.Signature, "device_public_key": result.DevicePublicKey, "relay_addr": result.RelayAddr,
+	})
+	if err != nil {
+		return err
+	}
+	defer controller.stop()
+	want := "direct"
+	if s.mode == "relay" {
+		want = "relay"
+	}
+	if err := controller.checkPath(want); err != nil {
+		return fmt.Errorf("controller: %w", err)
+	}
+	if err := agent.checkPath(want); err != nil {
+		return fmt.Errorf("agent: %w", err)
+	}
+	return nil
+}
