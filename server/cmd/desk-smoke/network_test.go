@@ -98,3 +98,15 @@ func TestPeerProcess(t *testing.T) {
 		})
 	}
 }
+
+func TestDesktopScenarios(t *testing.T) {
+	for _, mode := range []string{"direct", "relay", "view", "pause", "revoke", "pause-revoke", "switch", "reconnect"} {
+		s, err := parseArgs([]string{"--desktop", mode, "server", "desktop"})
+		if err != nil || s.mode != mode {
+			t.Fatalf("%s %v", mode, err)
+		}
+		if _, err = parseArgs([]string{"--net", "pause", "server", "peer"}); err == nil {
+			t.Fatal("desktop mode on network-only command")
+		}
+	}
+}

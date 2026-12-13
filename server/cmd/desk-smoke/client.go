@@ -195,6 +195,9 @@ func (a api) exercise(ctx context.Context, password string, s scenario, cert str
 		return err
 	}
 	issue := map[string]string{"deviceId": device.DeviceID, "permission": "control", "controllerPubkey": hex.EncodeToString(controller)}
+	if s.mode == "view" {
+		issue["permission"] = "view"
+	}
 	const sessions = "/api/client/sessions"
 	if err := a.request(ctx, "POST", sessions, desktop, issue, nil, 403); err != nil {
 		return fmt.Errorf("before grant: %w", err)
@@ -214,7 +217,65 @@ func (a api) exercise(ctx context.Context, password string, s scenario, cert str
 		return errors.New("session device key differs from enrollment")
 	}
 	if agent != nil {
-		return s.connect(ctx, agent, a.origin, cert, desktop, controllerKey, result)
+		var resumed issuedSession
+		renew := func(pub string) (issuedSession, error) {
+			issue["controllerPubkey"] = pub
+			issue["reconnectOf"] = result.SessionID
+			err := a.request(ctx, "POST", sessions, desktop, issue, &resumed, 200)
+			return resumed, err
+		}
+		err = s.connect(ctx, agent, a.origin, cert, desktop, controllerKey, result, func() error {
+			return a.request(ctx, "POST", "/api/admin/sessions/"+result.SessionID+"/terminate", admin, nil, nil, 200)
+		}, renew)
+		if err != nil || !s.desktop {
+			return err
+		}
+		var page struct {
+			Items []struct {
+				ID, State, Path, Reason, Permission, ReconnectOf  string
+				ReservedAtMS, StartedAtMS, EndedAtMS, RevokedAtMS int64
+				EndEstimated                                      bool
+			}
+		}
+		if err = a.request(ctx, "GET", "/api/admin/sessions?deviceId="+device.DeviceID, admin, nil, &page, 200); err != nil {
+			return err
+		}
+		if s.mode == "reconnect" {
+			if len(page.Items) != 2 {
+				return errors.New("missing reconnect audit")
+			}
+			orig, next := page.Items[0], page.Items[1]
+			if next.ID == result.SessionID {
+				orig, next = next, orig
+			}
+			if orig.ID != result.SessionID || orig.Reason != "CHANNEL_LOST" || orig.State != "ended" || orig.EndEstimated ||
+				orig.EndedAtMS < orig.StartedAtMS || orig.StartedAtMS <= 0 ||
+				next.ID != resumed.SessionID || next.ReconnectOf != orig.ID || next.ReservedAtMS < orig.EndedAtMS {
+				return errors.New("invalid reconnect audit")
+			}
+			page.Items = page.Items[:1]
+			page.Items[0] = next
+			result = resumed
+		}
+		if len(page.Items) != 1 {
+			return errors.New("missing desktop audit")
+		}
+		row := page.Items[0]
+		path, reason := "direct", "BYE"
+		switch s.mode {
+		case "relay":
+			path = "relay"
+		case "revoke", "pause-revoke":
+			reason = "REVOKED"
+		case "switch":
+			reason = "LOCAL_SESSION_CHANGED"
+		}
+		if row.ID != result.SessionID || row.State != "ended" || row.Permission != issue["permission"] ||
+			row.EndEstimated || row.Path != path || row.Reason != reason || row.ReservedAtMS <= 0 ||
+			row.StartedAtMS < row.ReservedAtMS || row.EndedAtMS < row.StartedAtMS || (reason == "REVOKED" && row.RevokedAtMS == 0) {
+			return fmt.Errorf("invalid desktop audit state=%s path=%s reason=%s", row.State, row.Path, row.Reason)
+		}
+		return nil
 	}
 	out, err := exec.CommandContext(ctx, s.program,
 		"--public-key", device.TicketPublicKey, "--key-id", device.KeyID, "--device-id", device.DeviceID,

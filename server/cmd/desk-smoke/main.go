@@ -32,7 +32,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, "desk-smoke:", err)
 		os.Exit(1)
 	}
-	if s.mode != "" {
+	if s.desktop {
+		fmt.Println("desk-smoke OK: desktop", s.mode, "with VP9 and audit")
+	} else if s.mode != "" {
 		fmt.Println("desk-smoke OK: network", s.mode)
 	} else {
 		fmt.Println("desk-smoke OK: TOTP, enrollment, WSS, authorization, Rust ticket verification, events, revocation and audit")

@@ -63,3 +63,11 @@ test-net:
 
 test-nat:
 	sh server/scripts/test-nat.sh
+
+.PHONY: test-desktop test-desktop-linux
+
+test-desktop:
+	sh server/scripts/test-desktop.sh
+
+test-desktop-linux:
+	sh server/scripts/test-desktop-linux.sh

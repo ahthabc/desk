@@ -1,0 +1,6 @@
+FROM rust:1.96.0-bookworm@sha256:5e2214abe154fe26e39f64488952e5c991eeed1d6d6da7cc8381ae83927f0cfc
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      pkg-config libvpx-dev libsystemd0 xvfb xauth \
+      libx11-dev libxtst-dev libxext-dev libxfixes-dev libxrandr-dev \
+ && rm -rf /var/lib/apt/lists/*

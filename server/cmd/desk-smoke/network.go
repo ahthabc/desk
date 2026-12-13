@@ -2,13 +2,13 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -16,12 +16,18 @@ import (
 
 type scenario struct {
 	server, program, mode string
-	nat                   bool
+	nat, desktop          bool
 }
 
 func parseArgs(args []string) (scenario, error) {
-	if len(args) == 2 && args[0] != "--net" {
+	if len(args) == 2 && args[0] != "--net" && args[0] != "--desktop" {
 		return scenario{server: args[0], program: args[1]}, nil
+	}
+	if len(args) == 4 && args[0] == "--desktop" {
+		switch args[1] {
+		case "direct", "relay", "view", "pause", "revoke", "pause-revoke", "switch", "reconnect":
+			return scenario{server: args[2], program: args[3], mode: args[1], desktop: true}, nil
+		}
 	}
 	if len(args) == 4 && args[0] == "--net" {
 		switch args[1] {
@@ -29,7 +35,7 @@ func parseArgs(args []string) (scenario, error) {
 			return scenario{server: args[2], program: args[3], mode: args[1], nat: os.Getenv("DESK_NAT") == "1"}, nil
 		}
 	}
-	return scenario{}, errors.New("usage: desk-smoke PATH_TO_DESK_SERVER PATH_TO_DESK_TICKET_VERIFY | desk-smoke --net direct|relay|lan PATH_TO_DESK_SERVER PATH_TO_PEER")
+	return scenario{}, errors.New("usage: desk-smoke PATH_TO_DESK_SERVER PATH_TO_DESK_TICKET_VERIFY | desk-smoke --net direct|relay|lan PATH_TO_DESK_SERVER PATH_TO_PEER | desk-smoke --desktop MODE PATH_TO_DESK_SERVER PATH_TO_DESKTOP")
 }
 
 func (s scenario) host() string {
@@ -66,14 +72,14 @@ func (s scenario) peerCommand(ctx context.Context, role string) *exec.Cmd {
 type peer struct {
 	cmd *exec.Cmd
 	out *bufio.Scanner
+	in  io.WriteCloser
 }
 
 func startPeer(cmd *exec.Cmd, config map[string]string) (*peer, error) {
-	var in bytes.Buffer
-	if err := json.NewEncoder(&in).Encode(config); err != nil {
+	in, err := cmd.StdinPipe()
+	if err != nil {
 		return nil, err
 	}
-	cmd.Stdin = &in
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -81,7 +87,15 @@ func startPeer(cmd *exec.Cmd, config map[string]string) (*peer, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	return &peer{cmd, bufio.NewScanner(out)}, nil
+	p := &peer{cmd, bufio.NewScanner(out), in}
+	if err := json.NewEncoder(in).Encode(config); err != nil {
+		p.stop()
+		return nil, err
+	}
+	if config["mode"] != "reconnect" || config["session_id"] == "" {
+		in.Close()
+	}
+	return p, nil
 }
 
 func (p *peer) stop() {
@@ -117,17 +131,17 @@ func (p *peer) checkPath(want string) error {
 
 func (s scenario) agent(ctx context.Context, origin, cert string, d enrollment, key ed25519.PrivateKey) (*peer, error) {
 	return startPeer(s.peerCommand(ctx, "agent"), map[string]string{
-		"origin": origin, "cert": cert, "seed": hex.EncodeToString(key.Seed()),
+		"mode": s.mode, "origin": origin, "cert": cert, "seed": hex.EncodeToString(key.Seed()),
 		"device_id": d.DeviceID, "key_id": d.KeyID, "ticket_public_key": d.TicketPublicKey,
 	})
 }
 
-func (s scenario) connect(ctx context.Context, agent *peer, origin, cert, token string, key ed25519.PrivateKey, result issuedSession) error {
+func (s scenario) connect(ctx context.Context, agent *peer, origin, cert, token string, key ed25519.PrivateKey, result issuedSession, terminate func() error, renew func(string) (issuedSession, error)) error {
 	if result.RelayAddr == "" {
 		return errors.New("missing relay address in session")
 	}
 	controller, err := startPeer(s.peerCommand(ctx, "controller"), map[string]string{
-		"origin": origin, "cert": cert, "seed": hex.EncodeToString(key.Seed()),
+		"mode": s.mode, "origin": origin, "cert": cert, "seed": hex.EncodeToString(key.Seed()),
 		"access_token": token, "session_id": result.SessionID, "ticket": result.Ticket.Ticket,
 		"signature": result.Ticket.Signature, "device_public_key": result.DevicePublicKey, "relay_addr": result.RelayAddr,
 	})
@@ -135,6 +149,42 @@ func (s scenario) connect(ctx context.Context, agent *peer, origin, cert, token 
 		return err
 	}
 	defer controller.stop()
+	if s.desktop && s.mode == "reconnect" {
+		if !controller.out.Scan() || !agent.out.Scan() || agent.out.Text() != "ENDED" {
+			return errors.New("missing end of interrupted session")
+		}
+		fields := strings.Fields(controller.out.Text())
+		if len(fields) != 3 || fields[0] != "RECONNECT" || fields[1] != result.SessionID {
+			return errors.New("wrong reconnect parent")
+		}
+		pub, err := hex.DecodeString(fields[2])
+		if err != nil || len(pub) != ed25519.PublicKeySize || key.Public().(ed25519.PublicKey).Equal(ed25519.PublicKey(pub)) {
+			return errors.New("expected fresh controller key")
+		}
+		next, err := renew(fields[2])
+		if err != nil {
+			return err
+		}
+		if err = json.NewEncoder(controller.in).Encode(map[string]string{
+			"session_id": next.SessionID, "device_public_key": next.DevicePublicKey, "relay_addr": next.RelayAddr,
+			"ticket": next.Ticket.Ticket, "signature": next.Ticket.Signature,
+		}); err != nil {
+			return err
+		}
+		controller.in.Close()
+	}
+	if s.desktop && (s.mode == "revoke" || s.mode == "pause-revoke") {
+		marker := "FIRST_FRAME"
+		if s.mode == "pause-revoke" {
+			marker = "PAUSED"
+		}
+		if !controller.out.Scan() || controller.out.Text() != marker {
+			return fmt.Errorf("missing %s before revocation", marker)
+		}
+		if err := terminate(); err != nil {
+			return err
+		}
+	}
 	want := "direct"
 	if s.mode == "relay" {
 		want = "relay"
