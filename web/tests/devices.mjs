@@ -57,6 +57,7 @@ export async function testDevices(page, { username, groupName, headers }, device
   await button('详情', desktop).click();
   await dialog.getByText('客户端登录').waitFor();
   await dialog.getByText('远程控制', { exact: true }).waitFor();
+  assert.equal(await dialog.getByText('安全桌面访问').count(), 0, '客户端登录的设备不提供安全桌面访问');
   await dialog.locator('.ant-modal-close').click();
   await button('删除', desktop).click();
   await submit('删除');
@@ -112,6 +113,10 @@ export async function testDevices(page, { username, groupName, headers }, device
   assert.equal(enrolled.state, 'active');
   await page.reload();
   await token.getByText('1 / 2').waitFor();
+  const windows = await enroll('Token-Win', secret, 'windows');
+  assert.equal(windows.state, 'active');
+  await page.reload();
+  await token.getByText('2 / 2').waitFor();
   await button('撤销', token).click();
   await submit('确认撤销');
   await token.getByText('已撤销').waitFor();
@@ -128,7 +133,11 @@ export async function testDevices(page, { username, groupName, headers }, device
   const created = await savePolicy('POST', '创建');
   const policy = row('实验室访问');
   await policy.getByText('仅查看').waitFor();
-  await checkGrants([[deviceId, 'view'], [enrolled.deviceId, 'view']]);
+  await checkGrants([
+    [deviceId, 'view'],
+    [enrolled.deviceId, 'view'],
+    [windows.deviceId, 'view'],
+  ]);
   await checkDenied(enrolled.deviceId, 'control');
   await button('编辑', policy).click();
   await dialog.getByText('用户', { exact: true }).click();
@@ -161,7 +170,7 @@ export async function testDevices(page, { username, groupName, headers }, device
 
   await page.goto('/device-groups');
   await button('成员', group).click();
-  for (const item of [member, row('Token-Mac', drawer)]) {
+  for (const item of [member, row('Token-Mac', drawer), row('Token-Win', drawer)]) {
     await button('移除', item).click();
     await submit('确认移除');
     await item.waitFor({ state: 'detached' });
@@ -171,7 +180,28 @@ export async function testDevices(page, { username, groupName, headers }, device
   await submit('确认删除');
   await group.waitFor({ state: 'detached' });
   await page.goto('/devices');
-  for (const item of [device, row('Token-Mac')]) {
+  const win = row('Token-Win');
+  await button('详情', win).click();
+  const detail = page.getByRole('dialog', { name: '设备详情' });
+  const secure = detail.locator('tr').filter({ hasText: '安全桌面访问' });
+  await secure.getByText('已关闭').waitFor();
+  for (const [label, after] of [
+    ['开启', '后台已开启，设备离线或版本较旧'],
+    ['关闭', '已关闭'],
+  ]) {
+    await button(label, secure).click();
+    const confirm = page.getByRole('dialog', { name: label + '安全桌面访问' });
+    const [response] = await Promise.all([
+      page.waitForResponse((r) => r.url().includes('/secure-desktop')),
+      button(label + '安全桌面访问', confirm).click(),
+    ]);
+    assert.equal(response.status(), 200);
+    await confirm.waitFor({ state: 'hidden' });
+    await secure.getByText(after).waitFor();
+  }
+  await detail.locator('.ant-modal-close').click();
+  console.log('OK Secure desktop access toggle for a Windows service device');
+  for (const item of [device, row('Token-Mac'), win]) {
     await button('删除', item).click();
     await submit('删除');
     await item.waitFor({ state: 'detached' });

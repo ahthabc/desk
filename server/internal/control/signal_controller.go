@@ -156,7 +156,8 @@ func (s *Server) controllerSession(ctx context.Context, a *controllerAttempt, no
 	if err := db.Take(&row, "id = ? AND user_id = ?", t.SessionId, u.ID).Error; err != nil ||
 		row.ID != t.SessionId || row.UserID != t.UserId || row.Username != t.Username ||
 		row.DeviceID != t.DeviceId || permissionCode(row.Permission) != t.Permission ||
-		row.IssuedAtMS != t.IssuedAtMs || row.ReconnectOf != t.ReconnectOf || row.DesktopID != t.DesktopId {
+		row.IssuedAtMS != t.IssuedAtMs || row.ReconnectOf != t.ReconnectOf || row.DesktopID != t.DesktopId ||
+		row.SecureDesktop != t.SecureDesktop {
 		return nil, deskv1.Reason_REASON_TICKET_INVALID
 	}
 	if row.Reason == "REVOKED" {

@@ -137,6 +137,8 @@ pub(crate) async fn serve<B: Backend>(
                         let msg = DesktopState {
                             available,
                             desktop_epoch: gate.epoch,
+                            // 第 5 步由安全 worker 的状态填写。
+                            secure: false,
                             reason: if available {
                                 0
                             } else {

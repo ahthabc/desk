@@ -20,16 +20,18 @@ type Session struct {
 	RelayAddr    string `json:"relayAddr"`
 	DesktopID    string `gorm:"size:32" json:"desktopId,omitempty"`
 	ReconnectOf  string `gorm:"size:32" json:"reconnectOf,omitempty"`
-	State        string `gorm:"size:16;index" json:"state"`
-	Path         string `gorm:"size:16" json:"path"`
-	Reason       string `gorm:"size:64" json:"reason"`
-	IssuedAtMS   int64  `gorm:"column:issued_at_ms;index" json:"issuedAtMs"`
-	ReservedAtMS int64  `gorm:"column:reserved_at_ms" json:"reservedAtMs,omitempty"`
-	StartedAtMS  int64  `gorm:"column:started_at_ms" json:"startedAtMs,omitempty"`
-	EndedAtMS    int64  `gorm:"column:ended_at_ms" json:"endedAtMs,omitempty"`
-	RevokedAtMS  int64  `gorm:"column:revoked_at_ms" json:"revokedAtMs,omitempty"`
-	EndEstimated bool   `json:"endEstimated"`
-	SeenEvents   uint32 `json:"-"`
+	// 票据签入的安全桌面许可。设备策略关闭时据此撤销。
+	SecureDesktop bool   `gorm:"not null;default:false" json:"secureDesktop"`
+	State         string `gorm:"size:16;index" json:"state"`
+	Path          string `gorm:"size:16" json:"path"`
+	Reason        string `gorm:"size:64" json:"reason"`
+	IssuedAtMS    int64  `gorm:"column:issued_at_ms;index" json:"issuedAtMs"`
+	ReservedAtMS  int64  `gorm:"column:reserved_at_ms" json:"reservedAtMs,omitempty"`
+	StartedAtMS   int64  `gorm:"column:started_at_ms" json:"startedAtMs,omitempty"`
+	EndedAtMS     int64  `gorm:"column:ended_at_ms" json:"endedAtMs,omitempty"`
+	RevokedAtMS   int64  `gorm:"column:revoked_at_ms" json:"revokedAtMs,omitempty"`
+	EndEstimated  bool   `json:"endEstimated"`
+	SeenEvents    uint32 `json:"-"`
 }
 
 func (row *Session) terminal() bool {

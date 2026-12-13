@@ -41,7 +41,9 @@ type SessionTicket struct {
 	// 自动重连时填原会话的编号，否则为空。
 	ReconnectOf string `protobuf:"bytes,11,opt,name=reconnect_of,json=reconnectOf,proto3" json:"reconnect_of,omitempty"`
 	// Windows 服务本次登录桌面的随机编号。用户切换或重连后不得复用。
-	DesktopId     string `protobuf:"bytes,12,opt,name=desktop_id,json=desktopId,proto3" json:"desktop_id,omitempty"`
+	DesktopId string `protobuf:"bytes,12,opt,name=desktop_id,json=desktopId,proto3" json:"desktop_id,omitempty"`
+	// 服务端按设备策略签入。设备端仅在此为 true 时进入 Windows 安全桌面。
+	SecureDesktop bool `protobuf:"varint,13,opt,name=secure_desktop,json=secureDesktop,proto3" json:"secure_desktop,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -160,6 +162,13 @@ func (x *SessionTicket) GetDesktopId() string {
 	return ""
 }
 
+func (x *SessionTicket) GetSecureDesktop() bool {
+	if x != nil {
+		return x.SecureDesktop
+	}
+	return false
+}
+
 // 签名后的票据。signature 是对 "desk-ticket-v1" || ticket 的 Ed25519 签名。
 // 校验方必须先对 ticket 的原始字节验签，通过之后才解析。
 type SignedTicket struct {
@@ -219,7 +228,7 @@ var File_desk_v1_ticket_proto protoreflect.FileDescriptor
 
 const file_desk_v1_ticket_proto_rawDesc = "" +
 	"\n" +
-	"\x14desk/v1/ticket.proto\x12\adesk.v1\x1a\x14desk/v1/common.proto\"\x9e\x03\n" +
+	"\x14desk/v1/ticket.proto\x12\adesk.v1\x1a\x14desk/v1/common.proto\"\xc5\x03\n" +
 	"\rSessionTicket\x12\x1b\n" +
 	"\tticket_id\x18\x01 \x01(\fR\bticketId\x12\x15\n" +
 	"\x06key_id\x18\x02 \x01(\tR\x05keyId\x12\x1d\n" +
@@ -238,7 +247,8 @@ const file_desk_v1_ticket_proto_rawDesc = "" +
 	" \x01(\x03R\vexpiresAtMs\x12!\n" +
 	"\freconnect_of\x18\v \x01(\tR\vreconnectOf\x12\x1d\n" +
 	"\n" +
-	"desktop_id\x18\f \x01(\tR\tdesktopId\"D\n" +
+	"desktop_id\x18\f \x01(\tR\tdesktopId\x12%\n" +
+	"\x0esecure_desktop\x18\r \x01(\bR\rsecureDesktop\"D\n" +
 	"\fSignedTicket\x12\x16\n" +
 	"\x06ticket\x18\x01 \x01(\fR\x06ticket\x12\x1c\n" +
 	"\tsignature\x18\x02 \x01(\fR\tsignatureB(Z&desk/server/internal/pb/desk/v1;deskv1b\x06proto3"

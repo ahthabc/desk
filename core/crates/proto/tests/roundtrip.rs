@@ -20,6 +20,7 @@ fn session_ticket_round_trip() {
         expires_at_ms: 1_800_000_060_000,
         reconnect_of: "s0".into(),
         desktop_id: "01".repeat(16),
+        secure_desktop: true,
     };
 
     let raw = ticket.encode_to_vec();

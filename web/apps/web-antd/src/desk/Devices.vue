@@ -26,6 +26,8 @@ import {
   filterDevices,
   missingPermissions,
   remoteControlLabel,
+  secureDesktopCapable,
+  secureDesktopLabel,
   stateAction,
 } from './devices-admin';
 import { useInventory } from './devices-list';
@@ -44,13 +46,24 @@ const filters = [
 ];
 const permissionLabels = { granted: '已授权', denied: '未授权', unknown: '未知或不适用' };
 const enrollmentLabels = { approval: '人工审批', desktop: '客户端登录', token: '入网令牌' };
-const actions = { approve: '批准', enable: '启用', disable: '禁用', delete: '删除', rename: '改名' };
+const actions = {
+  approve: '批准',
+  enable: '启用',
+  disable: '禁用',
+  delete: '删除',
+  rename: '改名',
+  secureOn: '开启安全桌面访问',
+  secureOff: '关闭安全桌面访问',
+};
 type Action = keyof typeof actions;
 const impact = {
   approve: '批准后设备将启用。远程连接仍需用户授权和设备端允许。',
   enable: '启用后，拥有访问权限的用户可在设备端允许时重新连接。',
   disable: '禁用将断开当前会话，并阻止新的连接。',
   delete: '这将断开当前会话并移除设备的组成员关系。删除后需重新入网。',
+  secureOn:
+    '开启后，拥有完全控制权限的用户可在 Windows 登录界面、锁屏和 UAC 提示上远程操作，无需本机确认。设备端还需本机管理员开启才会生效。',
+  secureOff: '关闭后立即断开使用安全桌面许可的会话，锁屏和 UAC 提示恢复为暂停。',
 };
 
 const keyword = ref('');
@@ -140,6 +153,8 @@ function submit() {
   void save(async () => {
     if (op === 'delete') await api(url, 'DELETE');
     else if (op === 'rename') await api(url, 'PATCH', { name: checkedName(name.value) });
+    else if (op === 'secureOn' || op === 'secureOff')
+      detail.value = await api<Device>(`${url}/secure-desktop`, 'POST', { enabled: op === 'secureOn' });
     else await api(`${url}/${op}`, 'POST');
     selected.value = undefined;
   }, `设备已${actions[op]}`);
@@ -250,6 +265,18 @@ function submit() {
       <DescriptionsItem label="远程控制">{{
         remoteControlLabel(detail.remoteControlAllowed)
       }}</DescriptionsItem>
+      <DescriptionsItem v-if="secureDesktopCapable(detail)" label="安全桌面访问">
+        {{ secureDesktopLabel(detail) }}
+        <Button
+          v-if="editable"
+          size="small"
+          type="link"
+          :danger="detail.secureDesktopAccess"
+          :disabled="saving"
+          @click="promptAction(detail, detail.secureDesktopAccess ? 'secureOff' : 'secureOn')"
+          >{{ detail.secureDesktopAccess ? '关闭' : '开启' }}</Button
+        >
+      </DescriptionsItem>
       <DescriptionsItem label="入网方式">{{ enrollmentLabels[detail.method] }}</DescriptionsItem>
       <DescriptionsItem label="入网时间">{{ formatTime(detail.enrolledAtMs) }}</DescriptionsItem>
       <DescriptionsItem label="最后在线">{{ formatTime(detail.lastOnlineMs) }}</DescriptionsItem>
@@ -268,7 +295,7 @@ function submit() {
   <Modal
     v-if="selected && editable"
     open
-    :title="actions[action] + '设备'"
+    :title="action.startsWith('secure') ? actions[action] : actions[action] + '设备'"
     :confirm-loading="saving"
     :ok-text="action === 'rename' ? '保存' : actions[action]"
     :ok-button-props="{ danger: action === 'delete' || action === 'disable' }"
@@ -285,14 +312,17 @@ function submit() {
       </FormItem>
     </Form>
     <template v-else>
-      <p style="overflow-wrap: anywhere">确认{{ actions[action] }}设备「{{ selected.name }}」？</p>
+      <p v-if="action.startsWith('secure')" style="overflow-wrap: anywhere">
+        确认为设备「{{ selected.name }}」{{ actions[action] }}？
+      </p>
+      <p v-else style="overflow-wrap: anywhere">确认{{ actions[action] }}设备「{{ selected.name }}」？</p>
       <p class="muted">{{ selected.hostname }} · {{ selected.id }}</p>
       <p v-if="action === 'approve'" style="overflow-wrap: anywhere">
         设备公钥　<code>{{ selected.publicKey }}</code>
       </p>
       <Alert
         show-icon
-        :type="action === 'delete' || action === 'disable' ? 'warning' : 'info'"
+        :type="action === 'delete' || action === 'disable' || action === 'secureOn' ? 'warning' : 'info'"
         :message="impact[action]"
       />
     </template>

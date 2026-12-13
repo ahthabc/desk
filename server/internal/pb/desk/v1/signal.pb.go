@@ -1634,8 +1634,10 @@ type AgentStatus struct {
 	RemoteControlAllowed *bool `protobuf:"varint,5,opt,name=remote_control_allowed,json=remoteControlAllowed,proto3,oneof" json:"remote_control_allowed,omitempty"`
 	// 仅由支持桌面选择的 Windows 系统服务上报。
 	WindowsDesktops []*WindowsDesktop `protobuf:"bytes,6,rep,name=windows_desktops,json=windowsDesktops,proto3" json:"windows_desktops,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// 本机管理员已开启安全桌面访问，且服务能启动安全 worker。旧版不发送。
+	SupportsSecureDesktop bool `protobuf:"varint,7,opt,name=supports_secure_desktop,json=supportsSecureDesktop,proto3" json:"supports_secure_desktop,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *AgentStatus) Reset() {
@@ -1710,6 +1712,13 @@ func (x *AgentStatus) GetWindowsDesktops() []*WindowsDesktop {
 	return nil
 }
 
+func (x *AgentStatus) GetSupportsSecureDesktop() bool {
+	if x != nil {
+		return x.SupportsSecureDesktop
+	}
+	return false
+}
+
 type WindowsDesktop struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
@@ -1719,6 +1728,8 @@ type WindowsDesktop struct {
 	Locked    bool   `protobuf:"varint,4,opt,name=locked,proto3" json:"locked,omitempty"`
 	// 仅物理控制台的系统服务可以请求 Windows 安全界面。
 	CanRequestSas bool `protobuf:"varint,5,opt,name=can_request_sas,json=canRequestSas,proto3" json:"can_request_sas,omitempty"`
+	// 控制台无用户登录，停在 Windows 登录界面。只在开启安全桌面访问时上报。
+	LogonScreen   bool `protobuf:"varint,6,opt,name=logon_screen,json=logonScreen,proto3" json:"logon_screen,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1784,6 +1795,13 @@ func (x *WindowsDesktop) GetLocked() bool {
 func (x *WindowsDesktop) GetCanRequestSas() bool {
 	if x != nil {
 		return x.CanRequestSas
+	}
+	return false
+}
+
+func (x *WindowsDesktop) GetLogonScreen() bool {
+	if x != nil {
+		return x.LogonScreen
 	}
 	return false
 }
@@ -1884,21 +1902,23 @@ const file_desk_v1_signal_proto_rawDesc = "" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12'\n" +
 	"\x06reason\x18\x02 \x01(\x0e2\x0f.desk.v1.ReasonR\x06reason\"\x10\n" +
-	"\x0eDeviceApproved\"\xbb\x03\n" +
+	"\x0eDeviceApproved\"\xf3\x03\n" +
 	"\vAgentStatus\x12+\n" +
 	"\x11desktop_available\x18\x01 \x01(\bR\x10desktopAvailable\x12>\n" +
 	"\x12unavailable_reason\x18\x02 \x01(\x0e2\x0f.desk.v1.ReasonR\x11unavailableReason\x12T\n" +
 	"\x16macos_screen_recording\x18\x03 \x01(\x0e2\x1e.desk.v1.MacosPermissionStatusR\x14macosScreenRecording\x12O\n" +
 	"\x13macos_accessibility\x18\x04 \x01(\x0e2\x1e.desk.v1.MacosPermissionStatusR\x12macosAccessibility\x129\n" +
 	"\x16remote_control_allowed\x18\x05 \x01(\bH\x00R\x14remoteControlAllowed\x88\x01\x01\x12B\n" +
-	"\x10windows_desktops\x18\x06 \x03(\v2\x17.desk.v1.WindowsDesktopR\x0fwindowsDesktopsB\x19\n" +
-	"\x17_remote_control_allowed\"\xa5\x01\n" +
+	"\x10windows_desktops\x18\x06 \x03(\v2\x17.desk.v1.WindowsDesktopR\x0fwindowsDesktops\x126\n" +
+	"\x17supports_secure_desktop\x18\a \x01(\bR\x15supportsSecureDesktopB\x19\n" +
+	"\x17_remote_control_allowed\"\xc8\x01\n" +
 	"\x0eWindowsDesktop\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12%\n" +
 	"\x0esession_number\x18\x02 \x01(\rR\rsessionNumber\x12\x1c\n" +
 	"\ttransport\x18\x03 \x01(\tR\ttransport\x12\x16\n" +
 	"\x06locked\x18\x04 \x01(\bR\x06locked\x12&\n" +
-	"\x0fcan_request_sas\x18\x05 \x01(\bR\rcanRequestSas*^\n" +
+	"\x0fcan_request_sas\x18\x05 \x01(\bR\rcanRequestSas\x12!\n" +
+	"\flogon_screen\x18\x06 \x01(\bR\vlogonScreen*^\n" +
 	"\vDeviceState\x12\x1c\n" +
 	"\x18DEVICE_STATE_UNSPECIFIED\x10\x00\x12\x18\n" +
 	"\x14DEVICE_STATE_PENDING\x10\x01\x12\x17\n" +

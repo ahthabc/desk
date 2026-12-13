@@ -199,6 +199,8 @@ message AgentStatus {
   optional bool remote_control_allowed = 5;
   // 仅由支持桌面选择的 Windows 系统服务上报。
   repeated WindowsDesktop windows_desktops = 6;
+  // 本机管理员已开启安全桌面访问，且服务能启动安全 worker。旧版不发送。
+  bool supports_secure_desktop = 7;
 }
 
 message WindowsDesktop {
@@ -209,4 +211,6 @@ message WindowsDesktop {
   bool locked = 4;
   // 仅物理控制台的系统服务可以请求 Windows 安全界面。
   bool can_request_sas = 5;
+  // 控制台无用户登录，停在 Windows 登录界面。只在开启安全桌面访问时上报。
+  bool logon_screen = 6;
 }

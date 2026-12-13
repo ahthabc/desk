@@ -42,7 +42,7 @@ func (s *Server) accessRoutes(r *http.ServeMux) {
 			rows[i].Online = s.Connectable(rows[i].ID)
 			if rows[i].Online && c.Client == "desktop" {
 				status := s.AgentStatus(rows[i].ID)
-				rows[i].WindowsDesktops = desktopChoices(status)
+				rows[i].WindowsDesktops = grantChoices(desktopChoices(status), secureEligible(rows[i].device, rows[i].Permission, status))
 				if rows[i].OS == "windows" {
 					rows[i].WindowsDesktopState = windowsDesktopState(status, rows[i].WindowsDesktops)
 				}
@@ -111,6 +111,9 @@ type desktopChoice struct {
 	Transport     string `json:"transport"`
 	Locked        bool   `json:"locked"`
 	CanRequestSAS bool   `json:"canRequestSas,omitempty"`
+	LogonScreen   bool   `json:"logonScreen,omitempty"`
+	// 设备端上报的原始能力，按连接许可在 grantChoices 中决定是否开放。
+	sas bool
 }
 
 // Desktop names come from a fixed set. Never pass arbitrary account names or
@@ -125,12 +128,13 @@ func desktopChoices(status *deskv1.AgentStatus) []desktopChoice {
 	numbers := make(map[uint32]bool)
 	for _, d := range desks {
 		if d == nil || !lowerHex(d.Id, 16) || ids[d.Id] || d.SessionNumber == 0 || d.SessionNumber == ^uint32(0) || numbers[d.SessionNumber] ||
-			(d.Transport != "console" && d.Transport != "rdp" && d.Transport != "ica") {
+			(d.Transport != "console" && d.Transport != "rdp" && d.Transport != "ica") || (d.LogonScreen && d.Transport != "console") {
 			return nil
 		}
 		ids[d.Id] = true
 		numbers[d.SessionNumber] = true
-		out = append(out, desktopChoice{d.Id, d.SessionNumber, d.Transport, d.Locked, d.CanRequestSas && !d.Locked && d.Transport == "console"})
+		out = append(out, desktopChoice{ID: d.Id, SessionNumber: d.SessionNumber, Transport: d.Transport, Locked: d.Locked,
+			CanRequestSAS: d.CanRequestSas && !d.Locked && !d.LogonScreen && d.Transport == "console", LogonScreen: d.LogonScreen, sas: d.CanRequestSas})
 	}
 	return out
 }
@@ -178,6 +182,7 @@ type deviceGrant struct {
 	OS                  string          `json:"os"`
 	Online              bool            `json:"online"`
 	Permission          string          `json:"permission"`
+	device              Device
 }
 
 // deviceGrants 供列表和单设备判定共用。一次检查账号，每级权限一次批量查询，
@@ -200,7 +205,7 @@ func deviceGrants(db *gorm.DB, userID, deviceID string) ([]deviceGrant, error) {
 				Where("((subject_type = ? AND subject_id = ?) OR (subject_type = ? AND subject_id IN (?)))", "user", userID, "user_group", userGroups)
 		}
 		groupDevices := db.Model(&DeviceGroupMember{}).Select("device_id").Where("group_id IN (?)", targets("device_group"))
-		q := db.Model(&Device{}).Select("id", "name", "os").Where("state = ?", "active").
+		q := db.Model(&Device{}).Select("id", "name", "os", "method", "secure_desktop_access").Where("state = ?", "active").
 			Where("(id IN (?) OR id IN (?))", targets("device"), groupDevices)
 		if deviceID != "" {
 			q = q.Where("id = ?", deviceID)
@@ -210,7 +215,7 @@ func deviceGrants(db *gorm.DB, userID, deviceID string) ([]deviceGrant, error) {
 			return nil, err
 		}
 		for _, d := range devices {
-			grants[d.ID] = deviceGrant{ID: d.ID, Name: d.Name, OS: d.OS, Permission: level}
+			grants[d.ID] = deviceGrant{ID: d.ID, Name: d.Name, OS: d.OS, Permission: level, device: d}
 		}
 	}
 	for _, g := range grants {

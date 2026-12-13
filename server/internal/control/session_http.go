@@ -85,17 +85,27 @@ func issueSession(c *Call) (any, error) {
 		return nil, fail(409, "DEVICE_OFFLINE")
 	}
 	status := c.S.AgentStatus(row.DeviceID)
+	var d Device
+	if err := c.DB.Take(&d, "id = ? AND state = ?", row.DeviceID, "active").Error; err != nil {
+		return nil, err
+	}
+	eligible := secureEligible(d, row.Permission, status)
 	if row.DesktopID == "" && row.ReconnectOf == "" {
-		if choices := desktopChoices(status); len(choices) == 1 {
+		if choices := grantChoices(desktopChoices(status), eligible); len(choices) == 1 {
 			row.DesktopID = choices[0].ID
 		}
 	}
 	if !matchesDesktop(status, row.DesktopID) {
 		return nil, fail(409, "LOCAL_SESSION_CHANGED")
 	}
-	var d Device
-	if err := c.DB.Take(&d, "id = ? AND state = ?", row.DeviceID, "active").Error; err != nil {
-		return nil, err
+	for _, choice := range desktopChoices(status) {
+		if choice.ID != row.DesktopID {
+			continue
+		}
+		if choice.LogonScreen && !eligible {
+			return nil, fail(403, "NOT_AUTHORIZED")
+		}
+		row.SecureDesktop = eligible && choice.Transport == "console"
 	}
 	if !lowerHex(d.PublicKey, ed25519.PublicKeySize) {
 		return nil, errors.New("invalid stored device key")
@@ -111,6 +121,7 @@ func issueSession(c *Call) (any, error) {
 	signed, err := c.S.Signer.Sign(&deskv1.SessionTicket{
 		TicketId: id, SessionId: row.ID, UserId: row.UserID, Username: row.Username, DeviceId: row.DeviceID,
 		ControllerPubkey: key, Permission: permissionCode(row.Permission), IssuedAtMs: c.Now, ExpiresAtMs: c.Now + 60000, ReconnectOf: row.ReconnectOf, DesktopId: row.DesktopID,
+		SecureDesktop: row.SecureDesktop,
 	})
 	if err != nil {
 		return nil, err
@@ -184,6 +195,8 @@ func (s *Server) recheckSessions(tx *gorm.DB, now int64) (func(), error) {
 	// 在一次授权快照中，同一账号和设备组合只查一次。
 	type pair struct{ user, device string }
 	grants := make(map[pair]deskv1.Permission)
+	// 带安全桌面许可的会话还要求设备策略仍然开启。
+	secure := make(map[string]bool)
 	revoked := rows[:0]
 	retiring := make(map[string]bool)
 	for i := range rows {
@@ -198,7 +211,16 @@ func (s *Server) recheckSessions(tx *gorm.DB, now int64) (func(), error) {
 			}
 			grants[key] = level
 		}
-		if covers(level, row.Permission) {
+		if row.SecureDesktop {
+			if _, known := secure[row.DeviceID]; !known {
+				var count int64
+				if err := tx.Model(&Device{}).Where("id = ? AND secure_desktop_access = ?", row.DeviceID, true).Count(&count).Error; err != nil {
+					return nil, err
+				}
+				secure[row.DeviceID] = count > 0
+			}
+		}
+		if covers(level, row.Permission) && (!row.SecureDesktop || secure[row.DeviceID]) {
 			continue
 		}
 		row.revoke(now)

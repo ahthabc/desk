@@ -65,6 +65,8 @@ message DesktopState {
   Reason reason = 2;
   // available 为 true 时带新的桌面代次。
   uint32 desktop_epoch = 3;
+  // 当前画面来自 Windows 安全桌面（登录界面、锁屏或 UAC 提示）。
+  bool secure = 4;
 }
 
 // 任意一端主动结束会话。

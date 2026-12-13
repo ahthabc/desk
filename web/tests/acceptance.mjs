@@ -43,12 +43,12 @@ await withServer(async ({ page, password, context, dir }) => {
   await page.getByText('暂无操作日志').waitFor();
   console.log('OK Login, TOTP setup, cookie rotation, logout and TOTP sign-in');
 
-  const enroll = async (hostname = 'Lab-Mac', token) => {
+  const enroll = async (hostname = 'Lab-Mac', token, os = 'macOS') => {
     const res = await context.request.post('/api/device/enroll', {
       data: {
         hostname,
         token,
-        os: 'macOS',
+        os,
         publicKey: randomBytes(32).toString('hex'),
       },
     });

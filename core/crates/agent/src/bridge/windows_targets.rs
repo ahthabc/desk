@@ -25,6 +25,8 @@ impl Directory {
                 transport: t.transport.to_owned(),
                 locked: t.locked,
                 can_request_sas: !t.locked && t.transport == "console",
+                // 第 2 步由控制台目标上报。
+                logon_screen: false,
             })
             .collect()
     }

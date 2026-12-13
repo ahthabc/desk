@@ -160,6 +160,7 @@ impl Backend for Fake {
                         transport: "console".into(),
                         locked: false,
                         can_request_sas: false,
+                        logon_screen: false,
                     },
                     WindowsDesktop {
                         id: "b".repeat(32),
@@ -167,6 +168,7 @@ impl Backend for Fake {
                         transport: "rdp".into(),
                         locked: false,
                         can_request_sas: false,
+                        logon_screen: false,
                     },
                 ]
             } else {

@@ -504,6 +504,7 @@ mod tests {
             .state(DesktopState {
                 available: true,
                 desktop_epoch: 2,
+                secure: false,
                 ..Default::default()
             })
             .unwrap();
@@ -536,6 +537,7 @@ mod tests {
             .state(DesktopState {
                 available: false,
                 desktop_epoch: 1,
+                secure: false,
                 reason: Reason::DesktopUnavailable as i32,
             })
             .unwrap();
@@ -545,6 +547,7 @@ mod tests {
             .state(DesktopState {
                 available: true,
                 desktop_epoch: 2,
+                secure: false,
                 reason: 0,
             })
             .unwrap();
@@ -562,6 +565,7 @@ mod tests {
                 .state(DesktopState {
                     available: true,
                     desktop_epoch: 1,
+                    secure: false,
                     reason: 0
                 })
                 .is_err()

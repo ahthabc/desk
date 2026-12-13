@@ -294,6 +294,7 @@ mod tests {
             expires_at_ms: EXPIRES,
             reconnect_of: String::new(),
             desktop_id: String::new(),
+            secure_desktop: false,
         }
     }
 

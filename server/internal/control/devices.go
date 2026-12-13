@@ -42,6 +42,7 @@ func (s *Server) deviceRoutes(r *http.ServeMux) {
 	s.route(r, "GET "+devices+"/{id}", "staff", withDevice("read"))
 	s.route(r, "PATCH "+devices+"/{id}", "manage", withDevice("rename"))
 	s.route(r, "DELETE "+devices+"/{id}", "manage", withDevice("delete"))
+	s.route(r, "POST "+devices+"/{id}/secure-desktop", "manage", updateSecureDesktop)
 	for _, action := range []string{"approve", "disable", "enable"} {
 		s.route(r, "POST "+devices+"/{id}/"+action, "manage", withDevice(action))
 	}
@@ -216,6 +217,8 @@ type inventoryDevice struct {
 	RemoteControlAllowed *bool  `json:"remoteControlAllowed"`
 	MacosScreenRecording string `json:"macosScreenRecording"`
 	MacosAccessibility   string `json:"macosAccessibility"`
+	// 在线时设备端上报的本机开关。离线或旧版设备不返回。
+	SupportsSecureDesktop *bool `json:"supportsSecureDesktop,omitempty"`
 }
 
 func (s *Server) inventory(d Device) inventoryDevice {
@@ -238,6 +241,10 @@ func (s *Server) inventory(d Device) inventoryDevice {
 	}
 	if row.Online && status != nil {
 		row.RemoteControlAllowed = status.RemoteControlAllowed
+		if secureCapable(d) {
+			supported := status.GetSupportsSecureDesktop()
+			row.SupportsSecureDesktop = &supported
+		}
 	}
 	return row
 }

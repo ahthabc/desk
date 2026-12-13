@@ -61,6 +61,8 @@ type Device struct {
 	Method        string `json:"method"`
 	EnrolledAtMS  int64  `gorm:"column:enrolled_at_ms" json:"enrolledAtMs"`
 	LastOnlineMS  int64  `gorm:"column:last_online_ms" json:"lastOnlineMs"`
+	// 后台的安全桌面访问开关，默认关闭。还需设备端本机管理员开启才生效。
+	SecureDesktopAccess bool `gorm:"not null;default:false" json:"secureDesktopAccess"`
 }
 
 // 只保留公钥摘要，防止桌面客户端下一次登录时自动恢复管理员删除的设备。

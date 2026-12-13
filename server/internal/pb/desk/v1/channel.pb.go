@@ -558,7 +558,9 @@ type DesktopState struct {
 	// available 为 false 时的原因。
 	Reason Reason `protobuf:"varint,2,opt,name=reason,proto3,enum=desk.v1.Reason" json:"reason,omitempty"`
 	// available 为 true 时带新的桌面代次。
-	DesktopEpoch  uint32 `protobuf:"varint,3,opt,name=desktop_epoch,json=desktopEpoch,proto3" json:"desktop_epoch,omitempty"`
+	DesktopEpoch uint32 `protobuf:"varint,3,opt,name=desktop_epoch,json=desktopEpoch,proto3" json:"desktop_epoch,omitempty"`
+	// 当前画面来自 Windows 安全桌面（登录界面、锁屏或 UAC 提示）。
+	Secure        bool `protobuf:"varint,4,opt,name=secure,proto3" json:"secure,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -612,6 +614,13 @@ func (x *DesktopState) GetDesktopEpoch() uint32 {
 		return x.DesktopEpoch
 	}
 	return 0
+}
+
+func (x *DesktopState) GetSecure() bool {
+	if x != nil {
+		return x.Secure
+	}
+	return false
 }
 
 // 任意一端主动结束会话。
@@ -1185,11 +1194,12 @@ const file_desk_v1_channel_proto_rawDesc = "" +
 	"\x05width\x18\x05 \x01(\rR\x05width\x12\x16\n" +
 	"\x06height\x18\x06 \x01(\rR\x06height\x12#\n" +
 	"\rdesktop_epoch\x18\a \x01(\rR\fdesktopEpoch\"\x11\n" +
-	"\x0fRequestKeyframe\"z\n" +
+	"\x0fRequestKeyframe\"\x92\x01\n" +
 	"\fDesktopState\x12\x1c\n" +
 	"\tavailable\x18\x01 \x01(\bR\tavailable\x12'\n" +
 	"\x06reason\x18\x02 \x01(\x0e2\x0f.desk.v1.ReasonR\x06reason\x12#\n" +
-	"\rdesktop_epoch\x18\x03 \x01(\rR\fdesktopEpoch\".\n" +
+	"\rdesktop_epoch\x18\x03 \x01(\rR\fdesktopEpoch\x12\x16\n" +
+	"\x06secure\x18\x04 \x01(\bR\x06secure\".\n" +
 	"\x03Bye\x12'\n" +
 	"\x06reason\x18\x01 \x01(\x0e2\x0f.desk.v1.ReasonR\x06reason\"5\n" +
 	"\n" +

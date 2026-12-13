@@ -26,6 +26,8 @@ message SessionTicket {
   string reconnect_of = 11;
   // Windows 服务本次登录桌面的随机编号。用户切换或重连后不得复用。
   string desktop_id = 12;
+  // 服务端按设备策略签入。设备端仅在此为 true 时进入 Windows 安全桌面。
+  bool secure_desktop = 13;
 }
 
 // 签名后的票据。signature 是对 "desk-ticket-v1" || ticket 的 Ed25519 签名。

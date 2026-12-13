@@ -109,3 +109,21 @@ test('授权时同名设备可按编号区分，且能辨认禁用、待审批�
   assert.match(admin.deviceLabel(second), /待审批/);
   assert.notEqual(admin.deviceLabel(first), admin.deviceLabel({ ...first, id: '2' }));
 });
+
+test('安全桌面访问只对独立服务入网的 Windows 设备开放', () => {
+  for (const method of ['approval', 'token']) {
+    assert.equal(admin.secureDesktopCapable({ os: 'windows', method }), true);
+  }
+  assert.equal(admin.secureDesktopCapable({ os: 'windows', method: 'desktop' }), false);
+  assert.equal(admin.secureDesktopCapable({ os: 'macos', method: 'token' }), false);
+});
+
+test('安全桌面访问的状态区分后台开关和设备端开关', () => {
+  const label = (secureDesktopAccess, supportsSecureDesktop) =>
+    admin.secureDesktopLabel({ secureDesktopAccess, supportsSecureDesktop });
+  assert.equal(label(false, true), '已关闭');
+  assert.equal(label(false, undefined), '已关闭');
+  assert.equal(label(true, true), '已生效');
+  assert.equal(label(true, false), '后台已开启，设备端未开启');
+  assert.equal(label(true, undefined), '后台已开启，设备离线或版本较旧');
+});
