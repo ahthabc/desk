@@ -61,12 +61,17 @@ class WindowsDesktop {
     this.kind,
     this.locked,
     this.canRequestSas,
+    this.logonScreen,
   );
   final String id, kind;
   final int number;
   final bool locked, canRequestSas;
 
-  String get label => '$kind · 会话 $number';
+  /// The console has no signed-in user. Listed only with a secure desktop grant.
+  final bool logonScreen;
+
+  String get label =>
+      logonScreen ? 'Windows 登录界面 · 会话 $number' : '$kind · 会话 $number';
 
   static List<WindowsDesktop> parse(Object? data) {
     if (data == null) return const [];
@@ -78,13 +83,16 @@ class WindowsDesktop {
         if (item is! Json) throw _invalid;
         final id = _field(item, 'id');
         final number = item['sessionNumber'], locked = item['locked'];
+        final logon = item['logonScreen'] ?? false;
         if (!RegExp(r'^[0-9a-f]{32}$').hasMatch(id) ||
             !ids.add(id) ||
             number is! int ||
             number < 1 ||
             number >= 0xffffffff ||
             !numbers.add(number) ||
-            locked is! bool) {
+            locked is! bool ||
+            logon is! bool ||
+            logon && item['transport'] != 'console') {
           throw _invalid;
         }
         final kind = switch (item['transport']) {
@@ -101,6 +109,7 @@ class WindowsDesktop {
           item['transport'] == 'console' &&
               !locked &&
               item['canRequestSas'] == true,
+          logon,
         );
       }),
     );

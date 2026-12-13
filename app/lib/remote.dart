@@ -15,12 +15,16 @@ class RemoteInfo {
     this.fps = 0,
     this.reason = '',
     this.canControl = false,
+    this.secure = false,
   });
 
   final RemotePhase phase;
   final int textureId, width, height, rttMs, fps;
   final int generation;
   final bool direct, canControl;
+
+  /// The current desktop epoch is a Windows secure desktop: logon, lock or UAC.
+  final bool secure;
   final String reason;
 }
 

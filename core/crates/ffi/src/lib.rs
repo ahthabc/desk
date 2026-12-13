@@ -34,6 +34,8 @@ struct Info {
     public_key: String,
     reconnect_of: String,
     request: u64,
+    /// The current desktop epoch is a Windows secure desktop (logon, lock or UAC).
+    secure: bool,
 }
 
 #[derive(Deserialize)]
@@ -80,6 +82,17 @@ impl State {
             direct: self.info.direct,
             ..Default::default()
         };
+    }
+
+    /// A new desktop epoch or a pause. Every change drops the old frame and the
+    /// secure label; only an available secure epoch sets it again.
+    fn desktop(&mut self, d: &DesktopState) {
+        if d.available {
+            self.clear("waiting", "");
+            self.info.secure = d.secure;
+        } else {
+            self.clear("paused", client::label(d.reason()));
+        }
     }
 
     fn publish(&mut self, frame: Pixels, control: bool) {

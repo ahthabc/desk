@@ -121,6 +121,7 @@ class NativeRemote extends ValueNotifier<RemoteInfo> implements Remote {
           previous.fps != s['fps'] ||
           previous.rttMs != s['rttMs'] ||
           previous.canControl != s['canControl'] ||
+          previous.secure != (s['secure'] == true) ||
           previous.reason != s['reason']) {
         value = RemoteInfo(
           generation: _generation,
@@ -132,6 +133,7 @@ class NativeRemote extends ValueNotifier<RemoteInfo> implements Remote {
           rttMs: s['rttMs'],
           fps: s['fps'],
           canControl: s['canControl'],
+          secure: s['secure'] == true,
           reason: s['reason'],
         );
       }

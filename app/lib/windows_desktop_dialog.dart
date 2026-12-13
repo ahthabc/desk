@@ -140,6 +140,8 @@ class _WindowsDesktopDialogState extends State<WindowsDesktopDialog> {
                   leading: Icon(
                     choice.locked
                         ? Icons.lock_outline
+                        : choice.logonScreen
+                        ? Icons.login
                         : Icons.desktop_windows_outlined,
                   ),
                   title: Text(choice.label),

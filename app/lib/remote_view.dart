@@ -312,8 +312,12 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
       if (widget.desktop?.canRequestSas == true) {
         widget.remote.requestSas();
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('已请求 Windows 安全界面。系统策略决定是否响应，安全界面需在本机操作。'),
+          SnackBar(
+            content: Text(
+              _info.secure
+                  ? '已请求 Windows 安全界面。系统策略决定是否响应。'
+                  : '已请求 Windows 安全界面。系统策略决定是否响应，安全界面需在本机操作。',
+            ),
           ),
         );
       }
@@ -481,6 +485,11 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
                             control ? '完全控制' : '仅查看',
                             style: const TextStyle(color: Color(0xff6ae1bd)),
                           ),
+                          if (_info.secure)
+                            const Text(
+                              'Windows 安全桌面',
+                              style: TextStyle(color: Color(0xfff5c26b)),
+                            ),
                           if (widget.rdpHost != null)
                             const Text('RDP · TLS')
                           else ...[

@@ -125,6 +125,56 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('the logon screen can be chosen like any other desktop', (
+    tester,
+  ) async {
+    final requests = <Map>[];
+    final account = session((r) async {
+      if (r.url.path == '/api/auth/login') return reply(tokens);
+      if (r.url.path == '/api/client/sessions') {
+        requests.add(payload(r));
+        return reply(ticket);
+      }
+      return reply({
+        'items': [
+          {
+            ...mac,
+            'os': 'windows',
+            'windowsDesktops': [
+              {
+                'id': 'c' * 32,
+                'sessionNumber': 1,
+                'transport': 'console',
+                'locked': false,
+                'logonScreen': true,
+              },
+              {
+                'id': 'b' * 32,
+                'sessionNumber': 4,
+                'transport': 'rdp',
+                'locked': false,
+              },
+            ],
+          },
+        ],
+        'total': 1,
+      });
+    });
+    await open(tester, account, create: _SelectingRemote.new);
+    await tester.tap(find.text('连接'));
+    await tester.pumpAndSettle();
+    expect(find.text('选择 Windows 桌面'), findsOneWidget);
+    final row = find.widgetWithText(ListTile, 'Windows 登录界面 · 会话 1');
+    expect(
+      find.descendant(of: row, matching: find.byIcon(Icons.login)),
+      findsOneWidget,
+    );
+    await tester.tap(row);
+    await tester.pumpAndSettle();
+    expect(requests.first['desktopId'], 'c' * 32);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets(
     'inactive Windows waits for a usable desktop before issuing a new ticket',
     (tester) async {

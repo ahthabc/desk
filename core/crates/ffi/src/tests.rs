@@ -87,6 +87,47 @@ fn only_current_control_generation_accepts_events() {
 }
 
 #[test]
+fn secure_desktop_flag_follows_the_current_desktop_epoch_only() {
+    use desk_proto::v1::DesktopState;
+    let (shared, _) = Shared::new();
+    let id = register(shared.clone());
+    let frame = || Pixels {
+        width: 1,
+        height: 1,
+        bgra: vec![1; 4],
+    };
+    shared.lock().desktop(&DesktopState {
+        available: true,
+        desktop_epoch: 1,
+        secure: true,
+        ..Default::default()
+    });
+    assert_eq!(snapshot(id)["phase"], "waiting");
+    assert_eq!(snapshot(id)["secure"], true);
+    shared.lock().publish(frame(), true);
+    assert_eq!(snapshot(id)["secure"], true);
+    // A pause, even one reporting secure, never shows the label.
+    shared.lock().desktop(&DesktopState {
+        available: false,
+        reason: desk_proto::v1::Reason::DesktopUnavailable as i32,
+        secure: true,
+        ..Default::default()
+    });
+    assert_eq!(snapshot(id)["phase"], "paused");
+    assert_eq!(snapshot(id)["secure"], false);
+    shared.lock().desktop(&DesktopState {
+        available: true,
+        desktop_epoch: 2,
+        ..Default::default()
+    });
+    shared.lock().publish(frame(), true);
+    assert_eq!(snapshot(id)["secure"], false);
+    shared.lock().clear("ended", "BYE");
+    assert_eq!(snapshot(id)["secure"], false);
+    desk_close(id);
+}
+
+#[test]
 fn ticket_request_is_single_use_and_errors_do_not_echo_credentials() {
     let origin = "https://127.0.0.1";
     let id = unsafe { desk_open(origin.as_ptr(), origin.len() as u32) };

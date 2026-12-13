@@ -19,7 +19,7 @@ pub(super) static EXECUTOR: LazyLock<Option<Runtime>> = LazyLock::new(|| {
         .ok()
 });
 
-fn label(reason: Reason) -> &'static str {
+pub(super) fn label(reason: Reason) -> &'static str {
     reason
         .as_str_name()
         .strip_prefix("REASON_")
@@ -140,11 +140,7 @@ async fn serve(
                 }
                 Update::Desktop(d) => {
                     frames=0;
-                    if d.available {
-                        s.lock().clear("waiting","");
-                    } else {
-                        s.lock().clear("paused",label(d.reason()));
-                    }
+                    s.lock().desktop(&d);
                 }
                 Update::End(reason) => return Ok(reason),
             },
