@@ -131,7 +131,10 @@ impl<B: Backend + 'static> Runtime<B> {
             return Ok(());
         }
         let received = Instant::now();
-        let initial = self.backend.initial_desktop().await;
+        let initial = match self.device.verified_target(&req) {
+            Ok(target) => self.backend.initial_desktop(&target).await,
+            Err(reason) => Err(reason),
+        };
         let desktop = || match (initial, self.backend.desktop()) {
             (Err(e), _) => Err(e),
             (Ok(a), Ok(b)) if a.worker != b.worker || a.session != b.session => {
@@ -256,7 +259,7 @@ impl<B: Backend + 'static> Runtime<B> {
                 _ = status.tick() => {
                     let now = self.backend.status();
                     if previous.as_ref() != Some(&now) {
-                        previous = Some(now);
+                        previous = Some(now.clone());
                         wire.send(Body::AgentStatus(now)).await?;
                     }
                 }

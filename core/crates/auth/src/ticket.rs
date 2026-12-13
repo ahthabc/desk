@@ -193,6 +193,15 @@ impl TicketVerifier {
             Ok(Permission::View) | Ok(Permission::Control) => {}
             _ => return Err(TicketError::BadField("permission")),
         }
+        if !ticket.desktop_id.is_empty()
+            && (ticket.desktop_id.len() != 32
+                || !ticket
+                    .desktop_id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')))
+        {
+            return Err(TicketError::BadField("desktop_id"));
+        }
         if ticket.session_id.is_empty() {
             return Err(TicketError::BadField("session_id"));
         }
@@ -284,6 +293,7 @@ mod tests {
             issued_at_ms: T0,
             expires_at_ms: EXPIRES,
             reconnect_of: String::new(),
+            desktop_id: String::new(),
         }
     }
 
@@ -418,6 +428,8 @@ mod tests {
                 t.permission = Permission::Unspecified as i32
             }),
             ("permission", |t| t.permission = 99),
+            ("desktop_id", |t| t.desktop_id = "a".repeat(31)),
+            ("desktop_id", |t| t.desktop_id = "Z".repeat(32)),
             ("session_id", |t| t.session_id.clear()),
             ("user_id", |t| t.user_id.clear()),
             ("issued_at_ms", |t| {

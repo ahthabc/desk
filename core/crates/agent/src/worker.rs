@@ -137,7 +137,10 @@ pub async fn run_with_policy(
     let activation = Packet::read(&mut io, 4096).await?;
     ensure!(activation.kind() == Kind::Activate);
     let sid = activation.session;
-    ensure!(desk_capture::session_id() == Some(sid), "wrong console");
+    ensure!(
+        desk_capture::session_id() == Some(sid),
+        "wrong desktop session"
+    );
     let (mut reader, mut writer) = tokio::io::split(io);
     let mut worker = Worker::default();
     worker.report(true).send(&mut writer).await?;
@@ -151,7 +154,7 @@ pub async fn run_with_policy(
             tokio::select! {
                 msg=&mut reading=>break msg?,
                 _=heartbeat.tick()=>{
-                    ensure!(desk_capture::session_id()==Some(sid),"console changed");
+                    ensure!(desk_capture::session_id()==Some(sid),"desktop session changed");
                     worker.report(false).send(&mut writer).await?;
                 }
                 result=async {
@@ -196,7 +199,7 @@ pub async fn run_with_policy(
                     Ok(None) => {}
                     Err(err) => {
                         let state = worker.report(false);
-                        if state.status.unwrap().desktop_available {
+                        if state.status.as_ref().unwrap().desktop_available {
                             return Err(err);
                         }
                         state.send(&mut writer).await?;
@@ -220,21 +223,21 @@ mod tests {
             desktop_available: true,
             ..Default::default()
         };
-        let pending = worker.report_with(active, || anyhow::bail!("display initializing"));
+        let pending = worker.report_with(active.clone(), || anyhow::bail!("display initializing"));
         assert_eq!(
             pending.status.unwrap().unavailable_reason(),
             Reason::DesktopUnavailable
         );
         assert_eq!(pending.width, 0);
         assert!(pending.display_pending);
-        let zero = worker.report_with(active, || Ok((0, 0)));
+        let zero = worker.report_with(active.clone(), || Ok((0, 0)));
         assert!(!zero.status.unwrap().desktop_available);
-        let ready = worker.report_with(active, || Ok((2560, 1440)));
+        let ready = worker.report_with(active.clone(), || Ok((2560, 1440)));
         assert!(ready.status.unwrap().desktop_available);
         assert!(!ready.display_pending);
         assert_eq!((ready.width, ready.height), (1920, 1080));
         worker.started = true;
-        let failed = worker.report_with(active, || anyhow::bail!("display reconfigured"));
+        let failed = worker.report_with(active.clone(), || anyhow::bail!("display reconfigured"));
         assert!(!failed.status.unwrap().desktop_available);
         assert!(worker.waiting_for_pause && !worker.started);
         let held = worker.report_with(active, || panic!("must wait for pause"));

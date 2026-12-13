@@ -32,6 +32,16 @@ class LocalDeviceCard extends StatelessWidget {
       case 'active':
         if (!device.online) return '正在重新连接服务器，暂时无法接收远程连接。';
         if (!device.allowed) return '开启后，仅已获授权的用户可请求连接，每次连接都需在本机确认。';
+        switch (device.windowsSession) {
+          case 'disconnected':
+            return 'Windows 会话已断开。重新登录该会话后可再次连接。';
+          case 'locked':
+            return 'Windows 桌面已锁定，解锁后可继续。';
+          case 'inactive':
+            return '当前 Windows 会话未激活或不受支持。';
+          case 'unknown':
+            return '无法读取 Windows 会话状态，正在自动重试。';
+        }
         return switch (device.worker) {
           'ready' when device.unattended =>
             '后台授权的账号无需本机确认即可连接。重启后自动恢复，关闭开关可停用。',
@@ -179,6 +189,15 @@ class LocalDeviceCard extends StatelessWidget {
                     label: Text('模式 · ${RemoteMode.of(device).label}'),
                   ),
                 ),
+                if (device.allowed && device.windowsSession != null)
+                  Text(switch (device.windowsSession) {
+                    'console' => '本地控制台',
+                    'rdp' => 'RDP 桌面',
+                    'ica' => 'Citrix ICA 桌面',
+                    'disconnected' => '会话已断开',
+                    'locked' => '已锁屏',
+                    _ => '桌面不可用',
+                  }, style: const TextStyle(color: muted, fontSize: 13)),
                 if (device.showMacPermissions) ...[
                   _permission('屏幕录制', device.macosScreenRecording),
                   _permission('辅助功能', device.macosAccessibility),

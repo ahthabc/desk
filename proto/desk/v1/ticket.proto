@@ -24,6 +24,8 @@ message SessionTicket {
   int64 expires_at_ms = 10;
   // 自动重连时填原会话的编号，否则为空。
   string reconnect_of = 11;
+  // Windows 服务本次登录桌面的随机编号。用户切换或重连后不得复用。
+  string desktop_id = 12;
 }
 
 // 签名后的票据。signature 是对 "desk-ticket-v1" || ticket 的 Ed25519 签名。

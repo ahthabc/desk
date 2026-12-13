@@ -54,6 +54,45 @@ String _field(Json data, String key) {
   throw _invalid;
 }
 
+class WindowsDesktop {
+  const WindowsDesktop._(this.id, this.number, this.kind, this.locked);
+  final String id, kind;
+  final int number;
+  final bool locked;
+
+  String get label => '$kind · 会话 $number';
+
+  static List<WindowsDesktop> parse(Object? data) {
+    if (data == null) return const [];
+    if (data is! List || data.length > 64) throw _invalid;
+    final ids = <String>{};
+    final numbers = <int>{};
+    return List.unmodifiable(
+      data.map((item) {
+        if (item is! Json) throw _invalid;
+        final id = _field(item, 'id');
+        final number = item['sessionNumber'], locked = item['locked'];
+        if (!RegExp(r'^[0-9a-f]{32}$').hasMatch(id) ||
+            !ids.add(id) ||
+            number is! int ||
+            number < 1 ||
+            number >= 0xffffffff ||
+            !numbers.add(number) ||
+            locked is! bool) {
+          throw _invalid;
+        }
+        final kind = switch (item['transport']) {
+          'console' => '本地控制台',
+          'rdp' => 'RDP',
+          'ica' => 'Citrix ICA',
+          _ => throw _invalid,
+        };
+        return WindowsDesktop._(id, number, kind, locked);
+      }),
+    );
+  }
+}
+
 class Device {
   Device.fromJson(Json data)
     : id = _field(data, 'id'),
@@ -65,10 +104,12 @@ class Device {
         String os when os.isNotEmpty => os,
         _ => '未知系统',
       },
+      desktops = WindowsDesktop.parse(data['windowsDesktops']),
       online = data['online'] == true,
       control = data['permission'] == 'control';
 
   final String id, name, os;
+  final List<WindowsDesktop> desktops;
   final bool online, control;
   String get permission => control ? '完全控制' : '仅查看';
   bool matches(String query) {
@@ -449,11 +490,17 @@ class DeskSession extends ChangeNotifier {
   Future<Json> issue(
     Device device,
     String publicKey,
-    String reconnectOf,
-  ) async {
+    String reconnectOf, {
+    WindowsDesktop? desktop,
+  }) async {
     final generation = _generation;
     try {
       if (!signedIn) throw _expired;
+      if (desktop != null && !device.desktops.contains(desktop) ||
+          desktop == null && device.desktops.isNotEmpty) {
+        return {'error': 'LOCAL_SESSION_CHANGED'};
+      }
+      if (desktop?.locked == true) return {'error': 'DESKTOP_UNAVAILABLE'};
       if (device.id == localDevice?.id) return {'error': 'NOT_AUTHORIZED'};
       if (_rotation != null || !_now().isBefore(_renewAt)) await _rotate();
       final data = await _authorized(
@@ -461,6 +508,7 @@ class DeskSession extends ChangeNotifier {
         generation,
         body: {
           'deviceId': device.id,
+          if (desktop != null) 'desktopId': desktop.id,
           'permission': device.control ? 'control' : 'view',
           'controllerPubkey': publicKey,
           if (reconnectOf.isNotEmpty) 'reconnectOf': reconnectOf,

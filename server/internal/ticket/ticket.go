@@ -267,6 +267,11 @@ func signingInput(raw []byte) []byte {
 }
 
 func validate(t *deskv1.SessionTicket) error {
+	if id := t.GetDesktopId(); id != "" {
+		if _, err := hex.DecodeString(id); err != nil || len(id) != 32 || id != strings.ToLower(id) {
+			return errors.New("ticket: invalid desktop_id")
+		}
+	}
 	issuedAt, expiresAt := t.GetIssuedAtMs(), t.GetExpiresAtMs()
 	switch {
 	case len(t.GetTicketId()) != ticketIDSize:

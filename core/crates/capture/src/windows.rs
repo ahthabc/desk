@@ -15,12 +15,120 @@ use windows::{
 #[path = "windows_gdi.rs"]
 mod gdi;
 
-pub fn session_id() -> Option<u64> {
-    unsafe {
-        let mut sid = 0;
-        ProcessIdToSessionId(std::process::id(), &mut sid).ok()?;
-        (sid != 0 && sid != u32::MAX && WTSGetActiveConsoleSessionId() == sid).then_some(sid.into())
+// Both service and worker query WTS independently. A workstation name alone
+// cannot distinguish an enhanced VM connection from the physical console.
+struct WtsBuffer(*mut std::ffi::c_void);
+impl Drop for WtsBuffer {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { WTSFreeMemory(self.0) }
+        }
     }
+}
+
+fn info(sid: u32) -> Option<WTSINFOEX_LEVEL1_W> {
+    let mut buf = windows::core::PWSTR::null();
+    let mut size = 0;
+    unsafe {
+        WTSQuerySessionInformationW(None, sid, WTSSessionInfoEx, &mut buf, &mut size).ok()?;
+        let _guard = WtsBuffer(buf.0.cast());
+        if buf.is_null() || (size as usize) < size_of::<WTSINFOEXW>() {
+            return None;
+        }
+        let raw = buf.0.cast::<WTSINFOEXW>().read_unaligned();
+        if raw.Level != 1 {
+            return None;
+        }
+        let item = raw.Data.WTSInfoExLevel1;
+        (item.SessionId == sid).then_some(item)
+    }
+}
+
+fn protocol(sid: u32) -> Option<u16> {
+    let mut buf = windows::core::PWSTR::null();
+    let mut size = 0;
+    unsafe {
+        WTSQuerySessionInformationW(None, sid, WTSClientProtocolType, &mut buf, &mut size).ok()?;
+        let _guard = WtsBuffer(buf.0.cast());
+        if buf.is_null() || size < 2 {
+            return None;
+        }
+        Some(buf.0.read_unaligned())
+    }
+}
+
+fn identify(data: WTSINFOEX_LEVEL1_W) -> Option<(Login, bool)> {
+    if data.UserName[0] == 0 || data.LogonTime <= 0 {
+        return None;
+    }
+    let number = data.SessionId;
+    let transport = windows_session::classify(
+        number,
+        unsafe { WTSGetActiveConsoleSessionId() },
+        data.SessionState == WTSActive,
+        protocol(number)?,
+        String::from_utf16_lossy(&data.WinStationName[..3]).eq_ignore_ascii_case("ica"),
+    )?;
+    let login = Login {
+        number,
+        transport,
+        logon: data.LogonTime,
+        connected: data.ConnectTime,
+    };
+    Some((login, data.SessionFlags as u32 != WTS_SESSIONSTATE_UNLOCK))
+}
+
+pub fn login(sid: u32) -> Option<(Login, bool)> {
+    identify(info(sid)?)
+}
+
+fn process_session() -> Option<u32> {
+    let mut sid = 0;
+    unsafe {
+        ProcessIdToSessionId(std::process::id(), &mut sid).ok()?;
+    }
+    Some(sid)
+}
+
+pub fn current_login() -> Option<(Login, bool)> {
+    login(process_session()?)
+}
+
+pub fn session_state() -> &'static str {
+    let Some(data) = process_session().and_then(info) else {
+        return "unknown";
+    };
+    if data.SessionState == WTSDisconnected {
+        return "disconnected";
+    }
+    match identify(data) {
+        Some((_, true)) => "locked",
+        Some((login, false)) => login.transport,
+        None => "inactive",
+    }
+}
+
+pub fn logins() -> Vec<(Login, bool)> {
+    let mut list = std::ptr::null_mut();
+    let mut count = 0;
+    unsafe {
+        if WTSEnumerateSessionsW(None, 0, 1, &mut list, &mut count).is_err() {
+            return Vec::new();
+        }
+        let _guard = WtsBuffer(list.cast());
+        if list.is_null() {
+            return Vec::new();
+        }
+        std::slice::from_raw_parts(list, count as usize)
+            .iter()
+            .filter(|item| item.State == WTSActive)
+            .filter_map(|item| login(item.SessionId))
+            .collect()
+    }
+}
+
+pub fn session_id() -> Option<u64> {
+    current_login().map(|(login, _)| login.stamp())
 }
 fn is_default(desktop: HDESK) -> Option<bool> {
     let mut name = [0u16; 128];
@@ -48,14 +156,26 @@ fn unlocked() -> Option<bool> {
             return Some(false);
         }
         let input = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS).ok()?;
-        let result = is_default(input);
+        let mut receiving = 0i32;
+        let result = GetUserObjectInformationW(
+            HANDLE(input.0),
+            UOI_IO,
+            Some((&mut receiving as *mut i32).cast()),
+            size_of::<i32>() as u32,
+            None,
+        )
+        .ok()
+        .and_then(|_| is_default(input))
+        .map(|normal| normal && receiving != 0);
         let _ = CloseDesktop(input);
         result
     }
 }
 pub(crate) fn check(_prompt: bool) -> (Option<u64>, AgentStatus) {
-    let sid = session_id();
-    (sid, guard::probe(sid, unlocked().map(|v| !v), None))
+    let current = current_login();
+    let sid = current.map(|(login, _)| login.stamp());
+    let locked = current.is_none_or(|(_, locked)| locked) || unlocked() != Some(true);
+    (sid, guard::probe(sid, Some(locked), None))
 }
 
 fn primary() -> Result<(IDXGIAdapter1, IDXGIOutput1, DXGI_OUTPUT_DESC)> {

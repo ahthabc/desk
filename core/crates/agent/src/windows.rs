@@ -1,7 +1,8 @@
-//! LocalSystem 只在设备启用后启动活动控制台用户的 worker。
+//! LocalSystem 只在设备启用后为选定的活动会话启动一个普通用户 worker。
 //! 命名管道只接受本服务持有进程句柄的那个 worker，拒绝网络客户端。
 use crate::{bridge::Hub, storage::Store, worker};
 use anyhow::{Result, ensure};
+use desk_session::Backend;
 use std::{
     ffi::{OsStr, OsString},
     io,
@@ -226,8 +227,15 @@ fn start_worker(sid: u32) -> Result<(u32, OwnedHandle)> {
 }
 
 async fn connect(hub: &Hub) -> Result<()> {
-    let sid = unsafe { WTSGetActiveConsoleSessionId() };
-    ensure!(sid != u32::MAX && sid != 0);
+    let target = hub
+        .target()
+        .ok_or_else(|| anyhow::anyhow!("no interactive session"))?;
+    let sid = target.number;
+    let current = || {
+        hub.target().is_some_and(|t| t.stamp == target.stamp)
+            && desk_capture::login(sid).is_some_and(|(login, _)| login.stamp() == target.stamp)
+    };
+    ensure!(current(), "Windows session changed");
     let pipe = unsafe {
         let (_guard, mut attrs) = security("D:P(A;;GA;;;SY)(A;;GRGW;;;IU)")?;
         ServerOptions::new()
@@ -254,20 +262,44 @@ async fn connect(hub: &Hub) -> Result<()> {
         ensure!(client == pid && session == sid);
     }
     hub.bridge(pipe, || unsafe {
-        (WTSGetActiveConsoleSessionId() == sid
-            && WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_TIMEOUT)
-            .then_some(sid as u64)
+        (current() && WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_TIMEOUT)
+            .then_some(target.stamp)
     })
     .await
 }
 
 pub async fn serve(_: &Store, hub: &Hub) -> Result<()> {
-    loop {
-        if hub.enabled() {
-            let _ = connect(hub).await;
+    let discover = async {
+        loop {
+            if hub.enabled() || hub.instance().is_some() {
+                let sessions = desk_capture::logins()
+                    .into_iter()
+                    .map(|(login, locked)| crate::bridge::windows_targets::Target {
+                        number: login.number,
+                        transport: login.transport,
+                        stamp: login.stamp(),
+                        locked,
+                    })
+                    .collect();
+                hub.refresh_targets(sessions);
+            }
+            sleep(Duration::from_millis(500)).await;
         }
-        sleep(Duration::from_secs(2)).await;
-    }
+    };
+    let workers = async {
+        loop {
+            let mut delay = Duration::from_millis(100);
+            if let Some(target) = hub.target().filter(|_| hub.enabled()) {
+                let _ = connect(hub).await;
+                if hub.target().is_some_and(|t| t.stamp == target.stamp) {
+                    delay = Duration::from_secs(1);
+                }
+            }
+            sleep(delay).await;
+        }
+    };
+    tokio::select! { _=discover=>(), _=workers=>() }
+    anyhow::bail!("Windows desktop supervisor stopped")
 }
 
 pub async fn worker_main() -> Result<()> {

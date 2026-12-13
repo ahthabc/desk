@@ -13,7 +13,7 @@ String _explain(String reason) => switch (reason) {
   'NOT_AUTHORIZED' => '当前账号没有访问这台设备的权限',
   'DEVICE_OFFLINE' => '设备已离线，请确认设备已开机并联网',
   'DEVICE_BUSY' => '设备正被其他会话占用，请稍后重试',
-  'NO_ACTIVE_SESSION' => '远端未找到可用的本地桌面，请确认已在本机登录并等待桌面就绪',
+  'NO_ACTIVE_SESSION' => '远端未找到可用的本地桌面或活动远程会话，请确认已登录并等待桌面就绪',
   'DESKTOP_UNAVAILABLE' => '远端桌面暂不可用，请检查锁屏、安全桌面或显示器状态',
   'UNSUPPORTED_ENVIRONMENT' => '不支持远端当前的桌面环境',
   'RECONNECT_REFUSED' => '无法恢复之前的会话，请重新连接',
@@ -23,7 +23,7 @@ String _explain(String reason) => switch (reason) {
   'VERSION_MISMATCH' => '两端协议版本不兼容，请更新客户端',
   'REVOKED' => '权限已收回，或管理员已断开会话',
   'AUTH_CONFIRM_TIMEOUT' => '远端未能及时向服务器确认授权',
-  'LOCAL_SESSION_CHANGED' => '远端用户已切换、注销或桌面进程已退出',
+  'LOCAL_SESSION_CHANGED' => '远端用户已切换、注销或会话已断开，请刷新设备列表后重新选择',
   'CHANNEL_LOST' => '网络连接已中断，请重新连接',
   'BYE' => '对方已断开连接',
   'NOT_CONNECTED' => '未发起连接',
@@ -37,12 +37,14 @@ class RemoteView extends StatefulWidget {
   const RemoteView({
     super.key,
     required this.device,
+    this.desktop,
     required this.origin,
     required this.remote,
     required this.issue,
     required this.onExit,
   });
   final Device device;
+  final WindowsDesktop? desktop;
   final String origin;
   final Remote remote;
   final IssueTicket issue;
@@ -389,6 +391,8 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
                       spacing: 16,
                       runSpacing: 3,
                       children: [
+                        if (widget.desktop case final target?)
+                          Text(target.label),
                         if (_info.phase == RemotePhase.active) ...[
                           Text(
                             control ? '完全控制' : '仅查看',

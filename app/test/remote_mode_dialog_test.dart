@@ -81,6 +81,23 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets(
+    'RDP disconnect keeps local preference but reports the lost session',
+    (tester) async {
+      await device.setUnattended();
+      device.windowsSession = 'rdp';
+      await open(tester);
+      await tap(tester, '取消');
+      expect(find.text('RDP 桌面'), findsOneWidget);
+      device.windowsSession = 'disconnected';
+      device.worker = 'offline';
+      await device.setUnattended();
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Windows 会话已断开'), findsOneWidget);
+      expect(find.text('RDP 桌面'), findsNothing);
+    },
+  );
+
   testWidgets('display retries are visible while unattended mode stays on', (
     tester,
   ) async {

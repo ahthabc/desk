@@ -156,7 +156,7 @@ func (s *Server) controllerSession(ctx context.Context, a *controllerAttempt, no
 	if err := db.Take(&row, "id = ? AND user_id = ?", t.SessionId, u.ID).Error; err != nil ||
 		row.ID != t.SessionId || row.UserID != t.UserId || row.Username != t.Username ||
 		row.DeviceID != t.DeviceId || permissionCode(row.Permission) != t.Permission ||
-		row.IssuedAtMS != t.IssuedAtMs || row.ReconnectOf != t.ReconnectOf {
+		row.IssuedAtMS != t.IssuedAtMs || row.ReconnectOf != t.ReconnectOf || row.DesktopID != t.DesktopId {
 		return nil, deskv1.Reason_REASON_TICKET_INVALID
 	}
 	if row.Reason == "REVOKED" {
@@ -193,6 +193,9 @@ func (s *Server) forwardConnect(ctx context.Context, a *controllerAttempt, msg *
 	p := h.peers[row.DeviceID]
 	if !p.connectable() {
 		return deskv1.Reason_REASON_DEVICE_OFFLINE
+	}
+	if !matchesDesktop(p.agent, row.DesktopID) {
+		return deskv1.Reason_REASON_LOCAL_SESSION_CHANGED
 	}
 	if p.controllers[row.ID] != nil {
 		return deskv1.Reason_REASON_TICKET_INVALID

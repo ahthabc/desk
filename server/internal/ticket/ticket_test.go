@@ -107,6 +107,7 @@ func TestSignRejectsIncompleteTicket(t *testing.T) {
 		want   string
 	}{
 		{"short ticket_id", func(x *deskv1.SessionTicket) { x.TicketId = []byte{1, 2} }, "ticket_id"},
+		{"invalid desktop", func(x *deskv1.SessionTicket) { x.DesktopId = "other" }, "desktop_id"},
 		{"empty session_id", func(x *deskv1.SessionTicket) { x.SessionId = "" }, "session_id"},
 		{"empty user_id", func(x *deskv1.SessionTicket) { x.UserId = "" }, "user_id"},
 		{"short controller_pubkey", func(x *deskv1.SessionTicket) { x.ControllerPubkey = []byte{1} }, "controller_pubkey"},

@@ -151,9 +151,23 @@ void main() {
       await tester.pump();
       final before = marks;
       await tester.tap(find.text('连接'));
+      if (mode == 'switch') {
+        final rdp = find.text('RDP · 会话 1');
+        await waitFor(rdp);
+        await tester.pumpAndSettle();
+        expect(find.text('本地控制台 · 会话 3'), findsOneWidget);
+        await tester.tap(rdp);
+        await waitUntil(
+          () => find.text('选择 Windows 桌面').evaluate().isEmpty,
+          'desktop chooser closing',
+        );
+      }
       await waitFor(frame);
       expect(marks, greaterThan(before));
       expect(find.text(mode), findsOneWidget);
+      if (mode == 'switch') {
+        expect(find.text('RDP · 会话 1'), findsOneWidget);
+      }
       expect(find.text(mode == 'relay' ? '中继' : '直连'), findsOneWidget);
       expect(find.text(mode == 'view' ? '仅查看' : '完全控制'), findsOneWidget);
       expect(remote.value.canControl, mode != 'view');

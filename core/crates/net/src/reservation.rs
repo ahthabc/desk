@@ -90,6 +90,7 @@ impl Reservations {
                         .find(|e| {
                             e.slot.ticket.session_id == t.reconnect_of
                                 && e.slot.ticket.user_id == t.user_id
+                                && e.slot.ticket.desktop_id == t.desktop_id
                         })
                         .ok_or(Reason::ReconnectRefused)?;
                     if old.reason != Reason::ChannelLost {

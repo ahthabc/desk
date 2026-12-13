@@ -45,7 +45,7 @@ class LocalDevice extends ChangeNotifier {
   bool _targetUnattended = false;
   Timer? _ack, _retry;
   bool unattended = false;
-  String? modeError, connectedUsername;
+  String? modeError, connectedUsername, windowsSession;
   String name = '', id = '', state = '', worker = '';
   String? error;
   bool online = false, allowed = false;
@@ -224,6 +224,7 @@ class LocalDevice extends ChangeNotifier {
         if (status['event'] != 'status') throw _invalid;
         final nextState = _field(status, 'state');
         final nextWorker = _field(status, 'worker');
+        final windows = status['windowsSession'] as String?;
         final nextAllowed = status['allowed'] as bool;
         final nextOnline = status['online'] as bool;
         // Older helpers and workers that have not checked yet report no value.
@@ -250,6 +251,7 @@ class LocalDevice extends ChangeNotifier {
             connectedUsername == connected &&
             unattended == nextUnattended &&
             worker == nextWorker &&
+            windowsSession == windows &&
             macosScreenRecording == screen &&
             macosAccessibility == accessibility &&
             allowed == nextAllowed &&
@@ -258,6 +260,7 @@ class LocalDevice extends ChangeNotifier {
         }
         state = nextState;
         worker = nextWorker;
+        windowsSession = windows;
         macosScreenRecording = screen;
         macosAccessibility = accessibility;
         online = nextOnline;
@@ -435,6 +438,7 @@ class LocalDevice extends ChangeNotifier {
     connectedUsername = null;
     online = allowed = false;
     worker = '';
+    windowsSession = null;
     macosScreenRecording = macosAccessibility = null;
     _events?.cancel().ignore();
     _events = null;

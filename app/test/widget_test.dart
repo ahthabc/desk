@@ -10,6 +10,14 @@ import 'package:qr_flutter/qr_flutter.dart';
 import 'fixtures.dart';
 import 'remote_test.dart' show FakeRemote;
 
+class _SelectingRemote extends FakeRemote {
+  @override
+  Future<void> start(String origin, IssueTicket issue) async {
+    await issue('controller', '');
+    await issue('controller', 'original');
+  }
+}
+
 void main() {
   setUp(freshStorage);
   Future<void> open(
@@ -27,6 +35,55 @@ void main() {
     await tester.tap(find.text('登录'));
     await tester.pumpAndSettle();
   }
+
+  testWidgets('choose a Windows desktop and retain that target on reconnect', (
+    tester,
+  ) async {
+    final requests = <Map>[];
+    final account = session((r) async {
+      if (r.url.path == '/api/auth/login') return reply(tokens);
+      if (r.url.path == '/api/client/sessions') {
+        requests.add(payload(r));
+        return reply(ticket);
+      }
+      return reply({
+        'items': [
+          {
+            ...mac,
+            'os': 'windows',
+            'windowsDesktops': [
+              {
+                'id': 'a' * 32,
+                'sessionNumber': 1,
+                'transport': 'console',
+                'locked': true,
+              },
+              {
+                'id': 'b' * 32,
+                'sessionNumber': 4,
+                'transport': 'rdp',
+                'locked': false,
+              },
+            ],
+          },
+        ],
+        'total': 1,
+      });
+    });
+    await open(tester, account, create: _SelectingRemote.new);
+    await tester.tap(find.text('连接'));
+    await tester.pumpAndSettle();
+    expect(find.text('选择 Windows 桌面'), findsOneWidget);
+    await tester.tap(find.text('本地控制台 · 会话 1'));
+    await tester.pumpAndSettle();
+    expect(requests, isEmpty);
+    await tester.tap(find.text('RDP · 会话 4'));
+    await tester.pumpAndSettle();
+    expect(requests.map((r) => r['desktopId']), ['b' * 32, 'b' * 32]);
+    expect(requests.last['reconnectOf'], 'original');
+    expect(find.text('RDP · 会话 4'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets(
     'first login shows local QR, accepts activation and lists authorized devices',

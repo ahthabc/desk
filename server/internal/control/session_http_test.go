@@ -1,6 +1,7 @@
 package control
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/hex"
 	"errors"
@@ -229,4 +230,52 @@ func TestSessionAuditSurvivesDeletes(t *testing.T) {
 	if err := s.DB.Take(&row, "id = ?", id).Error; err != nil || row.Username != u.Username || row.DeviceName != d.Name || row.Reason != "REVOKED" || row.UserID != u.ID || row.DeviceID != d.ID {
 		t.Fatal("identity snapshot lost", err)
 	}
+}
+
+func TestWindowsDesktopSelection(t *testing.T) {
+	s := testServer(t)
+	_, d, _, token := sessionFixture(t, s)
+	a, b := randomID(), randomID()
+	s.hub.peers[d.ID] = &devicePeer{ctx: context.Background(), active: true, agent: &deskv1.AgentStatus{
+		WindowsDesktops: []*deskv1.WindowsDesktop{
+			{Id: a, SessionNumber: 1, Transport: "console"},
+			{Id: b, SessionNumber: 6, Transport: "rdp"},
+		},
+	}}
+	s.Connectable = s.hub.connectable
+	list := request(t, s, "GET", "/api/client/devices", token, nil, 200)["items"].([]any)
+	if len(list[0].(map[string]any)["windowsDesktops"].([]any)) != 2 {
+		t.Fatal("missing sessions")
+	}
+	const path = "/api/client/sessions"
+	in := map[string]string{"deviceId": d.ID, "permission": "control", "controllerPubkey": testDevicePublicKey(t)}
+	request(t, s, "POST", path, token, in, 409)
+	in["desktopId"] = randomID()
+	request(t, s, "POST", path, token, in, 409)
+	in["desktopId"] = b
+	out := request(t, s, "POST", path, token, in, 200)
+	pair := out["ticket"].(map[string]any)
+	raw, _ := hex.DecodeString(pair["ticket"].(string))
+	sig, _ := hex.DecodeString(pair["signature"].(string))
+	claims, err := ticket.Verify(s.Signer.PublicKey(), &deskv1.SignedTicket{Ticket: raw, Signature: sig})
+	if err != nil || claims.DesktopId != b {
+		t.Fatal("ticket not bound to selected desktop", err)
+	}
+	in["reconnectOf"] = claims.SessionId
+	in["desktopId"] = a
+	request(t, s, "POST", path, token, in, 409)
+	delete(in, "reconnectOf")
+	s.hub.peers[d.ID].agent.WindowsDesktops = nil
+	request(t, s, "POST", path, token, in, 409)
+	// An older controller can omit the choice only if it is unambiguous.
+	delete(in, "desktopId")
+	s.hub.peers[d.ID].agent.WindowsDesktops = []*deskv1.WindowsDesktop{{Id: b, SessionNumber: 6, Transport: "rdp"}}
+	legacy := request(t, s, "POST", path, token, in, 200)
+	var issued Session
+	if err := s.DB.Take(&issued, "id = ?", legacy["sessionId"]).Error; err != nil || issued.DesktopID != b {
+		t.Fatal("unbound single desktop", err)
+	}
+	in["reconnectOf"] = issued.ID
+	s.hub.peers[d.ID].agent.WindowsDesktops[0].Id = a
+	request(t, s, "POST", path, token, in, 409)
 }

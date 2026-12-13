@@ -7,6 +7,9 @@ use desk_session::{Backend, Command};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, mpsc, watch};
 
+#[cfg(any(test, windows))]
+pub(crate) mod windows_targets;
+
 #[derive(Default, Clone)]
 pub struct Hub(Arc<Mutex<State>>, Arc<Notify>);
 
@@ -21,6 +24,9 @@ pub struct Snapshot<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     request_id: Option<u64>,
     worker: &'static str,
+    #[cfg(windows)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    windows_session: Option<&'static str>,
     macos_screen_recording: Option<bool>,
     macos_accessibility: Option<bool>,
 }
@@ -44,6 +50,8 @@ struct State {
     deleted: bool,
     state: Option<&'static str>,
     worker: Option<Worker>,
+    #[cfg(any(windows, test))]
+    directory: windows_targets::Directory,
 }
 
 impl State {
@@ -89,6 +97,24 @@ fn absent() -> AgentStatus {
 }
 
 impl Hub {
+    async fn wait_for_probe(&self) -> Result<Desktop, Reason> {
+        let (original, mut pending) = {
+            let s = self.0.lock().unwrap();
+            let w = s.worker.as_ref().ok_or(Reason::NoActiveSession)?;
+            let Some(report) = &w.first_probe else {
+                return w.available();
+            };
+            (w.desktop, report.subscribe())
+        };
+        let _ = timeout(Duration::from_secs(1), pending.changed()).await;
+        let s = self.0.lock().unwrap();
+        let w = s.worker.as_ref().ok_or(Reason::LocalSessionChanged)?;
+        if w.desktop.session != original.session || w.desktop.worker != original.worker {
+            return Err(Reason::LocalSessionChanged);
+        }
+        w.available()
+    }
+
     pub fn companion() -> Self {
         let hub = Self::default();
         hub.0.lock().unwrap().allowed = Some(false);
@@ -147,7 +173,7 @@ impl Hub {
     }
     pub fn snapshot<'a>(&self, initial: &'a str) -> Snapshot<'a> {
         let s = self.0.lock().unwrap();
-        let status = s.worker.as_ref().map_or_else(absent, |w| w.status);
+        let status = s.worker.as_ref().map_or_else(absent, |w| w.status.clone());
         Snapshot {
             state: s.state.unwrap_or(initial),
             online: s.online,
@@ -157,6 +183,9 @@ impl Hub {
             request_id: s.request_id,
             macos_screen_recording: permission(status.macos_screen_recording()),
             macos_accessibility: permission(status.macos_accessibility()),
+            #[cfg(windows)]
+            windows_session: (s.allowed == Some(true) && s.can_activate())
+                .then(desk_capture::session_state),
             worker: match &s.worker {
                 None => "offline",
                 Some(w) if w.status.desktop_available => "ready",
@@ -206,6 +235,10 @@ impl Hub {
         match msg.kind() {
             Kind::Ready => {
                 let status = msg.status.context("missing status")?;
+                ensure!(
+                    status.windows_desktops.is_empty(),
+                    "worker cannot advertise sessions"
+                );
                 if status.desktop_available {
                     ensure!(
                         msg.width != 0
@@ -215,10 +248,10 @@ impl Hub {
                     w.desktop.width = msg.width;
                     w.desktop.height = msg.height;
                 }
-                w.status = status;
                 w.display_pending = msg.display_pending
                     && !status.desktop_available
                     && status.unavailable_reason() == Reason::DesktopUnavailable;
+                w.status = status;
                 // 只有首次探测主屏失败时继续等待。锁屏、权限不足等立即返回。
                 // 结束探测或移除 worker 都会关闭通道，唤醒等待者。
                 if !w.display_pending {
@@ -373,8 +406,13 @@ impl Backend for Hub {
     }
     fn status(&self) -> AgentStatus {
         let s = self.0.lock().unwrap();
-        let mut status = s.worker.as_ref().map_or_else(absent, |w| w.status);
+        let mut status = s.worker.as_ref().map_or_else(absent, |w| w.status.clone());
         status.remote_control_allowed = s.allowed;
+        status.windows_desktops.clear();
+        #[cfg(any(windows, test))]
+        {
+            status.windows_desktops = s.directory.advertised();
+        }
         status
     }
     fn instance(&self) -> Option<(u64, u64)> {
@@ -392,22 +430,18 @@ impl Backend for Hub {
             .ok_or(Reason::NoActiveSession)?
             .available()
     }
-    async fn initial_desktop(&self) -> Result<Desktop, Reason> {
-        let (original, mut pending) = {
-            let s = self.0.lock().unwrap();
-            let w = s.worker.as_ref().ok_or(Reason::NoActiveSession)?;
-            let Some(report) = &w.first_probe else {
-                return w.available();
-            };
-            (w.desktop, report.subscribe())
-        };
-        let _ = timeout(Duration::from_secs(1), pending.changed()).await;
-        let s = self.0.lock().unwrap();
-        let w = s.worker.as_ref().ok_or(Reason::LocalSessionChanged)?;
-        if w.desktop.session != original.session || w.desktop.worker != original.worker {
-            return Err(Reason::LocalSessionChanged);
+    async fn initial_desktop(&self, target: &str) -> Result<Desktop, Reason> {
+        #[cfg(any(windows, test))]
+        {
+            self.for_target(target).await
         }
-        w.available()
+        #[cfg(not(any(windows, test)))]
+        {
+            if !target.is_empty() {
+                return Err(Reason::LocalSessionChanged);
+            }
+            self.wait_for_probe().await
+        }
     }
     fn command(&self, cmd: Command) -> Result<()> {
         let mut s = self.0.lock().unwrap();
@@ -530,7 +564,7 @@ mod tests {
         hub.signal(Some(DeviceState::Active));
         hub.configure(true, true, Some(1));
         let _rx = hub.attach(3)?;
-        let (result, _) = tokio::join!(biased; hub.initial_desktop(), async {
+        let (result, _) = tokio::join!(biased; hub.initial_desktop(""), async {
             let mut pending = Packet::new(Kind::Ready);
             pending.status = Some(AgentStatus {
                 unavailable_reason: Reason::DesktopUnavailable as _,
@@ -546,7 +580,7 @@ mod tests {
         for sid in [3, 4] {
             hub.detach();
             let _rx = hub.attach(3)?;
-            let (result, _) = tokio::join!(biased; hub.initial_desktop(), async {
+            let (result, _) = tokio::join!(biased; hub.initial_desktop(""), async {
                 hub.detach();
                 let _new = hub.attach(sid).unwrap();
                 hub.receive(ready()).unwrap();
@@ -557,7 +591,7 @@ mod tests {
         let _rx = hub.attach(3)?;
         let start = Instant::now();
         assert_eq!(
-            hub.initial_desktop().await.unwrap_err(),
+            hub.initial_desktop("").await.unwrap_err(),
             Reason::DesktopUnavailable
         );
         assert_eq!(start.elapsed(), Duration::from_secs(1));

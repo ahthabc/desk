@@ -39,7 +39,9 @@ type SessionTicket struct {
 	IssuedAtMs  int64 `protobuf:"varint,9,opt,name=issued_at_ms,json=issuedAtMs,proto3" json:"issued_at_ms,omitempty"`
 	ExpiresAtMs int64 `protobuf:"varint,10,opt,name=expires_at_ms,json=expiresAtMs,proto3" json:"expires_at_ms,omitempty"`
 	// 自动重连时填原会话的编号，否则为空。
-	ReconnectOf   string `protobuf:"bytes,11,opt,name=reconnect_of,json=reconnectOf,proto3" json:"reconnect_of,omitempty"`
+	ReconnectOf string `protobuf:"bytes,11,opt,name=reconnect_of,json=reconnectOf,proto3" json:"reconnect_of,omitempty"`
+	// Windows 服务本次登录桌面的随机编号。用户切换或重连后不得复用。
+	DesktopId     string `protobuf:"bytes,12,opt,name=desktop_id,json=desktopId,proto3" json:"desktop_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -151,6 +153,13 @@ func (x *SessionTicket) GetReconnectOf() string {
 	return ""
 }
 
+func (x *SessionTicket) GetDesktopId() string {
+	if x != nil {
+		return x.DesktopId
+	}
+	return ""
+}
+
 // 签名后的票据。signature 是对 "desk-ticket-v1" || ticket 的 Ed25519 签名。
 // 校验方必须先对 ticket 的原始字节验签，通过之后才解析。
 type SignedTicket struct {
@@ -210,7 +219,7 @@ var File_desk_v1_ticket_proto protoreflect.FileDescriptor
 
 const file_desk_v1_ticket_proto_rawDesc = "" +
 	"\n" +
-	"\x14desk/v1/ticket.proto\x12\adesk.v1\x1a\x14desk/v1/common.proto\"\xff\x02\n" +
+	"\x14desk/v1/ticket.proto\x12\adesk.v1\x1a\x14desk/v1/common.proto\"\x9e\x03\n" +
 	"\rSessionTicket\x12\x1b\n" +
 	"\tticket_id\x18\x01 \x01(\fR\bticketId\x12\x15\n" +
 	"\x06key_id\x18\x02 \x01(\tR\x05keyId\x12\x1d\n" +
@@ -227,7 +236,9 @@ const file_desk_v1_ticket_proto_rawDesc = "" +
 	"issuedAtMs\x12\"\n" +
 	"\rexpires_at_ms\x18\n" +
 	" \x01(\x03R\vexpiresAtMs\x12!\n" +
-	"\freconnect_of\x18\v \x01(\tR\vreconnectOf\"D\n" +
+	"\freconnect_of\x18\v \x01(\tR\vreconnectOf\x12\x1d\n" +
+	"\n" +
+	"desktop_id\x18\f \x01(\tR\tdesktopId\"D\n" +
 	"\fSignedTicket\x12\x16\n" +
 	"\x06ticket\x18\x01 \x01(\fR\x06ticket\x12\x1c\n" +
 	"\tsignature\x18\x02 \x01(\fR\tsignatureB(Z&desk/server/internal/pb/desk/v1;deskv1b\x06proto3"

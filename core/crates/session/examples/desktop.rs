@@ -90,6 +90,7 @@ struct State {
     sent: Option<u8>,
 }
 struct Fake {
+    select_desktop: bool,
     state: Arc<Mutex<State>>,
     mode: String,
     ack: mpsc::UnboundedSender<(SessionEvent, i32)>,
@@ -140,9 +141,35 @@ impl Backend for Fake {
             },
         })
     }
+    async fn initial_desktop(&self, target: &str) -> Result<Desktop, Reason> {
+        if self.select_desktop && target != "b".repeat(32)
+            || !self.select_desktop && !target.is_empty()
+        {
+            return Err(Reason::LocalSessionChanged);
+        }
+        self.desktop()
+    }
     fn status(&self) -> AgentStatus {
         let err = self.desktop().err();
         AgentStatus {
+            windows_desktops: if self.select_desktop {
+                vec![
+                    WindowsDesktop {
+                        id: "a".repeat(32),
+                        session_number: 3,
+                        transport: "console".into(),
+                        locked: false,
+                    },
+                    WindowsDesktop {
+                        id: "b".repeat(32),
+                        session_number: 1,
+                        transport: "rdp".into(),
+                        locked: false,
+                    },
+                ]
+            } else {
+                vec![]
+            },
             desktop_available: err.is_none(),
             unavailable_reason: err.unwrap_or_default() as i32,
             ..Default::default()
@@ -243,6 +270,7 @@ async fn agent(
     let (tx, mut rx) = mpsc::unbounded_channel();
     let state = Arc::new(Mutex::new(State::default()));
     let fake = Fake {
+        select_desktop: cfg.contains_key("select_desktop"),
         state: state.clone(),
         ack: tx,
         mode: cfg["mode"].clone(),

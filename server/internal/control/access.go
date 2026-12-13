@@ -40,6 +40,9 @@ func (s *Server) accessRoutes(r *http.ServeMux) {
 		}
 		for i := range rows {
 			rows[i].Online = s.Connectable(rows[i].ID)
+			if rows[i].Online && c.Client == "desktop" {
+				rows[i].WindowsDesktops = desktopChoices(s.AgentStatus(rows[i].ID))
+			}
 		}
 		return paginate(c, rows)
 	})
@@ -98,12 +101,54 @@ func writePolicy(c *Call) (any, error) {
 	return p, nil
 }
 
+type desktopChoice struct {
+	ID            string `json:"id"`
+	SessionNumber uint32 `json:"sessionNumber"`
+	Transport     string `json:"transport"`
+	Locked        bool   `json:"locked"`
+}
+
+// Desktop names come from a fixed set. Never pass arbitrary account names or
+// display strings from a device to other users.
+func desktopChoices(status *deskv1.AgentStatus) []desktopChoice {
+	desks := status.GetWindowsDesktops()
+	if len(desks) > 64 {
+		return nil
+	}
+	var out []desktopChoice
+	ids := make(map[string]bool)
+	numbers := make(map[uint32]bool)
+	for _, d := range desks {
+		if d == nil || !lowerHex(d.Id, 16) || ids[d.Id] || d.SessionNumber == 0 || d.SessionNumber == ^uint32(0) || numbers[d.SessionNumber] ||
+			(d.Transport != "console" && d.Transport != "rdp" && d.Transport != "ica") {
+			return nil
+		}
+		ids[d.Id] = true
+		numbers[d.SessionNumber] = true
+		out = append(out, desktopChoice{d.Id, d.SessionNumber, d.Transport, d.Locked})
+	}
+	return out
+}
+
+func matchesDesktop(status *deskv1.AgentStatus, id string) bool {
+	if len(status.GetWindowsDesktops()) == 0 {
+		return id == ""
+	}
+	for _, d := range desktopChoices(status) {
+		if id == d.ID {
+			return true
+		}
+	}
+	return false
+}
+
 type deviceGrant struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	OS         string `json:"os"`
-	Online     bool   `json:"online"`
-	Permission string `json:"permission"`
+	WindowsDesktops []desktopChoice `json:"windowsDesktops,omitempty"`
+	ID              string          `json:"id"`
+	Name            string          `json:"name"`
+	OS              string          `json:"os"`
+	Online          bool            `json:"online"`
+	Permission      string          `json:"permission"`
 }
 
 // deviceGrants 供列表和单设备判定共用。一次检查账号，每级权限一次批量查询，

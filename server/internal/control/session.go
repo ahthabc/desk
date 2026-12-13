@@ -18,6 +18,7 @@ type Session struct {
 	Permission   string `gorm:"size:16" json:"permission"`
 	ControllerIP string `gorm:"column:controller_ip;size:64" json:"controllerIp"`
 	RelayAddr    string `json:"relayAddr"`
+	DesktopID    string `gorm:"size:32" json:"desktopId,omitempty"`
 	ReconnectOf  string `gorm:"size:32" json:"reconnectOf,omitempty"`
 	State        string `gorm:"size:16;index" json:"state"`
 	Path         string `gorm:"size:16" json:"path"`

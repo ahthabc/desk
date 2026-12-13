@@ -114,7 +114,8 @@ def exercise(work, target, stack):
     hidden = ""
     for mode in modes:
         seed, public = device_key()
-        device = post("device/enroll", {"hostname": mode, "os": "linux", "token": token["token"],
+        device = post("device/enroll", {"hostname": mode, "os": "windows" if mode == "switch" else "linux",
+                                         "token": token["token"],
                                          "publicKey": public})
         if mode == "hidden":
             hidden = device["deviceId"]
@@ -128,6 +129,8 @@ def exercise(work, target, stack):
         payload = {"origin": origin, "cert": cert, "mode": mode, "seed": seed,
                    "device_id": device["deviceId"], "key_id": device["keyId"],
                    "ticket_public_key": device["ticketPublicKey"]}
+        if mode == "switch":
+            payload["select_desktop"] = "rdp"
         agent.stdin.write(json.dumps(payload).encode() + b"\n")
         agent.stdin.close()
         if agent.stdout.readline() != b"READY\n":

@@ -34,6 +34,7 @@ class _WorkspaceState extends State<Workspace> {
   late final Timer _poll;
   Remote? _remote;
   Device? _selected;
+  WindowsDesktop? _desktop;
 
   static const _menu = OptionalMethodChannel('desk/menu');
   final _hasTray =
@@ -141,7 +142,7 @@ class _WorkspaceState extends State<Workspace> {
     if (!settings) _refresh();
   }
 
-  void _connect(Device device) {
+  Future<void> _connect(Device device) async {
     final local = widget.account.localDevice;
     if (!device.online ||
         _remote != null ||
@@ -149,7 +150,66 @@ class _WorkspaceState extends State<Workspace> {
         local?.registering == true) {
       return;
     }
+    WindowsDesktop? desktop;
+    if (device.desktops.length == 1 && !device.desktops.single.locked) {
+      desktop = device.desktops.single;
+    } else if (device.desktops.isNotEmpty) {
+      desktop = await showDialog<WindowsDesktop>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('选择 Windows 桌面'),
+          content: SizedBox(
+            width: 360,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    device.name,
+                    style: const TextStyle(color: muted),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  const SizedBox(height: 10),
+                  for (final choice in device.desktops)
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      enabled: !choice.locked,
+                      leading: Icon(
+                        choice.locked
+                            ? Icons.lock_outline
+                            : Icons.desktop_windows_outlined,
+                      ),
+                      title: Text(choice.label),
+                      trailing: choice.locked
+                          ? const Text('已锁屏')
+                          : const Icon(Icons.chevron_right),
+                      onTap: choice.locked
+                          ? null
+                          : () => Navigator.pop(context, choice),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('取消'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted ||
+          desktop == null ||
+          _remote != null ||
+          widget.account.localDevice?.id == device.id) {
+        return;
+      }
+    }
     setState(() {
+      _desktop = desktop;
       // Access may be revoked during the session. On return, render only
       // the fresh list, even if a previous poll completes out of order.
       _loading = null;
@@ -163,6 +223,7 @@ class _WorkspaceState extends State<Workspace> {
   void _exit() {
     setState(() {
       _selected = null;
+      _desktop = null;
       _remote = null;
     });
     _updateMenu();
@@ -488,9 +549,11 @@ class _WorkspaceState extends State<Workspace> {
       final device = _selected!;
       return RemoteView(
         device: device,
+        desktop: _desktop,
         origin: widget.account.origin,
         remote: _remote!,
-        issue: (key, original) => widget.account.issue(device, key, original),
+        issue: (key, original) =>
+            widget.account.issue(device, key, original, desktop: _desktop),
         onExit: _exit,
       );
     }
@@ -567,7 +630,11 @@ class _DeviceRow extends StatelessWidget {
         ],
       );
       final os = Text(
-        device.os,
+        device.desktops.isEmpty
+            ? device.os
+            : device.desktops.length == 1
+            ? '${device.os} · ${device.desktops.single.kind}'
+            : '${device.os} · ${device.desktops.length} 个桌面',
         overflow: TextOverflow.ellipsis,
         style: const TextStyle(fontSize: 13, color: muted),
       );

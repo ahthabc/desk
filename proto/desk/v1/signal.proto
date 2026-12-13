@@ -197,4 +197,14 @@ message AgentStatus {
   MacosPermissionStatus macos_accessibility = 4;
   // 客户端登记的设备报告本地开关。旧版和独立系统服务不发送该字段。
   optional bool remote_control_allowed = 5;
+  // 仅由支持桌面选择的 Windows 系统服务上报。
+  repeated WindowsDesktop windows_desktops = 6;
+}
+
+message WindowsDesktop {
+  string id = 1;
+  uint32 session_number = 2;
+  // console、rdp 或 ica。增强会话按协议标记为 rdp。
+  string transport = 3;
+  bool locked = 4;
 }

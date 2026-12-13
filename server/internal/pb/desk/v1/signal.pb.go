@@ -1632,8 +1632,10 @@ type AgentStatus struct {
 	MacosAccessibility   MacosPermissionStatus `protobuf:"varint,4,opt,name=macos_accessibility,json=macosAccessibility,proto3,enum=desk.v1.MacosPermissionStatus" json:"macos_accessibility,omitempty"`
 	// 客户端登记的设备报告本地开关。旧版和独立系统服务不发送该字段。
 	RemoteControlAllowed *bool `protobuf:"varint,5,opt,name=remote_control_allowed,json=remoteControlAllowed,proto3,oneof" json:"remote_control_allowed,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// 仅由支持桌面选择的 Windows 系统服务上报。
+	WindowsDesktops []*WindowsDesktop `protobuf:"bytes,6,rep,name=windows_desktops,json=windowsDesktops,proto3" json:"windows_desktops,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *AgentStatus) Reset() {
@@ -1697,6 +1699,82 @@ func (x *AgentStatus) GetMacosAccessibility() MacosPermissionStatus {
 func (x *AgentStatus) GetRemoteControlAllowed() bool {
 	if x != nil && x.RemoteControlAllowed != nil {
 		return *x.RemoteControlAllowed
+	}
+	return false
+}
+
+func (x *AgentStatus) GetWindowsDesktops() []*WindowsDesktop {
+	if x != nil {
+		return x.WindowsDesktops
+	}
+	return nil
+}
+
+type WindowsDesktop struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	SessionNumber uint32                 `protobuf:"varint,2,opt,name=session_number,json=sessionNumber,proto3" json:"session_number,omitempty"`
+	// console、rdp 或 ica。增强会话按协议标记为 rdp。
+	Transport     string `protobuf:"bytes,3,opt,name=transport,proto3" json:"transport,omitempty"`
+	Locked        bool   `protobuf:"varint,4,opt,name=locked,proto3" json:"locked,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WindowsDesktop) Reset() {
+	*x = WindowsDesktop{}
+	mi := &file_desk_v1_signal_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WindowsDesktop) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WindowsDesktop) ProtoMessage() {}
+
+func (x *WindowsDesktop) ProtoReflect() protoreflect.Message {
+	mi := &file_desk_v1_signal_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WindowsDesktop.ProtoReflect.Descriptor instead.
+func (*WindowsDesktop) Descriptor() ([]byte, []int) {
+	return file_desk_v1_signal_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *WindowsDesktop) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+func (x *WindowsDesktop) GetSessionNumber() uint32 {
+	if x != nil {
+		return x.SessionNumber
+	}
+	return 0
+}
+
+func (x *WindowsDesktop) GetTransport() string {
+	if x != nil {
+		return x.Transport
+	}
+	return ""
+}
+
+func (x *WindowsDesktop) GetLocked() bool {
+	if x != nil {
+		return x.Locked
 	}
 	return false
 }
@@ -1797,14 +1875,20 @@ const file_desk_v1_signal_proto_rawDesc = "" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12'\n" +
 	"\x06reason\x18\x02 \x01(\x0e2\x0f.desk.v1.ReasonR\x06reason\"\x10\n" +
-	"\x0eDeviceApproved\"\xf7\x02\n" +
+	"\x0eDeviceApproved\"\xbb\x03\n" +
 	"\vAgentStatus\x12+\n" +
 	"\x11desktop_available\x18\x01 \x01(\bR\x10desktopAvailable\x12>\n" +
 	"\x12unavailable_reason\x18\x02 \x01(\x0e2\x0f.desk.v1.ReasonR\x11unavailableReason\x12T\n" +
 	"\x16macos_screen_recording\x18\x03 \x01(\x0e2\x1e.desk.v1.MacosPermissionStatusR\x14macosScreenRecording\x12O\n" +
 	"\x13macos_accessibility\x18\x04 \x01(\x0e2\x1e.desk.v1.MacosPermissionStatusR\x12macosAccessibility\x129\n" +
-	"\x16remote_control_allowed\x18\x05 \x01(\bH\x00R\x14remoteControlAllowed\x88\x01\x01B\x19\n" +
-	"\x17_remote_control_allowed*^\n" +
+	"\x16remote_control_allowed\x18\x05 \x01(\bH\x00R\x14remoteControlAllowed\x88\x01\x01\x12B\n" +
+	"\x10windows_desktops\x18\x06 \x03(\v2\x17.desk.v1.WindowsDesktopR\x0fwindowsDesktopsB\x19\n" +
+	"\x17_remote_control_allowed\"}\n" +
+	"\x0eWindowsDesktop\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12%\n" +
+	"\x0esession_number\x18\x02 \x01(\rR\rsessionNumber\x12\x1c\n" +
+	"\ttransport\x18\x03 \x01(\tR\ttransport\x12\x16\n" +
+	"\x06locked\x18\x04 \x01(\bR\x06locked*^\n" +
 	"\vDeviceState\x12\x1c\n" +
 	"\x18DEVICE_STATE_UNSPECIFIED\x10\x00\x12\x18\n" +
 	"\x14DEVICE_STATE_PENDING\x10\x01\x12\x17\n" +
@@ -1850,7 +1934,7 @@ func file_desk_v1_signal_proto_rawDescGZIP() []byte {
 }
 
 var file_desk_v1_signal_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
-var file_desk_v1_signal_proto_msgTypes = make([]protoimpl.MessageInfo, 19)
+var file_desk_v1_signal_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
 var file_desk_v1_signal_proto_goTypes = []any{
 	(DeviceState)(0),              // 0: desk.v1.DeviceState
 	(AuthRejectReason)(0),         // 1: desk.v1.AuthRejectReason
@@ -1878,8 +1962,9 @@ var file_desk_v1_signal_proto_goTypes = []any{
 	(*Revoke)(nil),                // 23: desk.v1.Revoke
 	(*DeviceApproved)(nil),        // 24: desk.v1.DeviceApproved
 	(*AgentStatus)(nil),           // 25: desk.v1.AgentStatus
-	(*SignedTicket)(nil),          // 26: desk.v1.SignedTicket
-	(Reason)(0),                   // 27: desk.v1.Reason
+	(*WindowsDesktop)(nil),        // 26: desk.v1.WindowsDesktop
+	(*SignedTicket)(nil),          // 27: desk.v1.SignedTicket
+	(Reason)(0),                   // 28: desk.v1.Reason
 }
 var file_desk_v1_signal_proto_depIdxs = []int32{
 	8,  // 0: desk.v1.SignalMessage.challenge:type_name -> desk.v1.Challenge
@@ -1900,26 +1985,27 @@ var file_desk_v1_signal_proto_depIdxs = []int32{
 	18, // 15: desk.v1.SignalMessage.session_event_ack:type_name -> desk.v1.SessionEventAck
 	0,  // 16: desk.v1.AuthOk.device_state:type_name -> desk.v1.DeviceState
 	1,  // 17: desk.v1.AuthRejected.reason:type_name -> desk.v1.AuthRejectReason
-	26, // 18: desk.v1.ConnectRequest.ticket:type_name -> desk.v1.SignedTicket
-	27, // 19: desk.v1.ConnectResponse.reason:type_name -> desk.v1.Reason
+	27, // 18: desk.v1.ConnectRequest.ticket:type_name -> desk.v1.SignedTicket
+	28, // 19: desk.v1.ConnectResponse.reason:type_name -> desk.v1.Reason
 	2,  // 20: desk.v1.SessionEvent.type:type_name -> desk.v1.SessionEventType
 	3,  // 21: desk.v1.SessionEvent.path:type_name -> desk.v1.ConnectionPath
-	27, // 22: desk.v1.SessionEvent.reason:type_name -> desk.v1.Reason
+	28, // 22: desk.v1.SessionEvent.reason:type_name -> desk.v1.Reason
 	2,  // 23: desk.v1.SessionEventAck.type:type_name -> desk.v1.SessionEventType
 	4,  // 24: desk.v1.SessionEventAck.reject_reason:type_name -> desk.v1.SessionEventRejectReason
 	5,  // 25: desk.v1.ReportedSession.state:type_name -> desk.v1.ReportedState
 	19, // 26: desk.v1.SessionReport.sessions:type_name -> desk.v1.ReportedSession
-	27, // 27: desk.v1.Verdict.reason:type_name -> desk.v1.Reason
+	28, // 27: desk.v1.Verdict.reason:type_name -> desk.v1.Reason
 	21, // 28: desk.v1.SessionVerdict.verdicts:type_name -> desk.v1.Verdict
-	27, // 29: desk.v1.Revoke.reason:type_name -> desk.v1.Reason
-	27, // 30: desk.v1.AgentStatus.unavailable_reason:type_name -> desk.v1.Reason
+	28, // 29: desk.v1.Revoke.reason:type_name -> desk.v1.Reason
+	28, // 30: desk.v1.AgentStatus.unavailable_reason:type_name -> desk.v1.Reason
 	6,  // 31: desk.v1.AgentStatus.macos_screen_recording:type_name -> desk.v1.MacosPermissionStatus
 	6,  // 32: desk.v1.AgentStatus.macos_accessibility:type_name -> desk.v1.MacosPermissionStatus
-	33, // [33:33] is the sub-list for method output_type
-	33, // [33:33] is the sub-list for method input_type
-	33, // [33:33] is the sub-list for extension type_name
-	33, // [33:33] is the sub-list for extension extendee
-	0,  // [0:33] is the sub-list for field type_name
+	26, // 33: desk.v1.AgentStatus.windows_desktops:type_name -> desk.v1.WindowsDesktop
+	34, // [34:34] is the sub-list for method output_type
+	34, // [34:34] is the sub-list for method input_type
+	34, // [34:34] is the sub-list for extension type_name
+	34, // [34:34] is the sub-list for extension extendee
+	0,  // [0:34] is the sub-list for field type_name
 }
 
 func init() { file_desk_v1_signal_proto_init() }
@@ -1954,7 +2040,7 @@ func file_desk_v1_signal_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_desk_v1_signal_proto_rawDesc), len(file_desk_v1_signal_proto_rawDesc)),
 			NumEnums:      7,
-			NumMessages:   19,
+			NumMessages:   20,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

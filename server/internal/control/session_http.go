@@ -35,6 +35,7 @@ func issueSession(c *Call) (any, error) {
 		DeviceID         string `json:"deviceId"`
 		Permission       string `json:"permission"`
 		ControllerPubkey string `json:"controllerPubkey"`
+		DesktopID        string `json:"desktopId"`
 		ReconnectOf      string `json:"reconnectOf"`
 	}
 	if err := decode(c, &in); err != nil {
@@ -42,11 +43,12 @@ func issueSession(c *Call) (any, error) {
 	}
 	if !lowerHex(in.DeviceID, 16) || !lowerHex(in.ControllerPubkey, ed25519.PublicKeySize) ||
 		permissionCode(in.Permission) == deskv1.Permission_PERMISSION_UNSPECIFIED ||
+		(in.DesktopID != "" && !lowerHex(in.DesktopID, 16)) ||
 		(in.ReconnectOf != "" && !lowerHex(in.ReconnectOf, 16)) {
 		return nil, fail(400, "invalid session request")
 	}
 	row := Session{ID: randomID(), UserID: c.User.ID, Username: c.User.Username, DeviceID: in.DeviceID, Permission: in.Permission,
-		ControllerIP: c.clientIP(), IssuedAtMS: c.Now, State: "issued", ReconnectOf: in.ReconnectOf}
+		ControllerIP: c.clientIP(), IssuedAtMS: c.Now, State: "issued", DesktopID: in.DesktopID, ReconnectOf: in.ReconnectOf}
 	if row.ReconnectOf != "" {
 		var prev Session
 		err := c.DB.Take(&prev, "id = ? AND user_id = ? AND device_id = ?", row.ReconnectOf, row.UserID, row.DeviceID).Error
@@ -55,6 +57,12 @@ func issueSession(c *Call) (any, error) {
 		}
 		if err != nil {
 			return nil, err
+		}
+		if row.DesktopID == "" {
+			row.DesktopID = prev.DesktopID
+		}
+		if prev.DesktopID != row.DesktopID {
+			return nil, fail(409, "RECONNECT_REFUSED")
 		}
 		if prev.State == "failed" && prev.Reason == "CHANNEL_LOST" {
 			return nil, fail(409, "RECONNECT_REFUSED")
@@ -76,6 +84,15 @@ func issueSession(c *Call) (any, error) {
 	if !c.S.Connectable(row.DeviceID) {
 		return nil, fail(409, "DEVICE_OFFLINE")
 	}
+	status := c.S.AgentStatus(row.DeviceID)
+	if row.DesktopID == "" && row.ReconnectOf == "" {
+		if choices := desktopChoices(status); len(choices) == 1 {
+			row.DesktopID = choices[0].ID
+		}
+	}
+	if !matchesDesktop(status, row.DesktopID) {
+		return nil, fail(409, "LOCAL_SESSION_CHANGED")
+	}
 	var d Device
 	if err := c.DB.Take(&d, "id = ? AND state = ?", row.DeviceID, "active").Error; err != nil {
 		return nil, err
@@ -93,7 +110,7 @@ func issueSession(c *Call) (any, error) {
 	rand.Read(id)
 	signed, err := c.S.Signer.Sign(&deskv1.SessionTicket{
 		TicketId: id, SessionId: row.ID, UserId: row.UserID, Username: row.Username, DeviceId: row.DeviceID,
-		ControllerPubkey: key, Permission: permissionCode(row.Permission), IssuedAtMs: c.Now, ExpiresAtMs: c.Now + 60000, ReconnectOf: row.ReconnectOf,
+		ControllerPubkey: key, Permission: permissionCode(row.Permission), IssuedAtMs: c.Now, ExpiresAtMs: c.Now + 60000, ReconnectOf: row.ReconnectOf, DesktopId: row.DesktopID,
 	})
 	if err != nil {
 		return nil, err

@@ -19,6 +19,7 @@ fn session_ticket_round_trip() {
         issued_at_ms: 1_800_000_000_000,
         expires_at_ms: 1_800_000_060_000,
         reconnect_of: "s0".into(),
+        desktop_id: "01".repeat(16),
     };
 
     let raw = ticket.encode_to_vec();
@@ -97,6 +98,7 @@ fn agent_status_reports_macos_permissions_independently() {
                 macos_screen_recording: screen_recording as i32,
                 macos_accessibility: accessibility as i32,
                 remote_control_allowed: None,
+                ..Default::default()
             })),
         };
 

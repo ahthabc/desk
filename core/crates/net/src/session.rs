@@ -184,6 +184,17 @@ impl Device {
         Ok((wire, auth))
     }
 
+    /// Verify before choosing a local worker. Reservation rechecks time and consumes the ticket.
+    pub fn verified_target(&self, req: &ConnectRequest) -> Result<String, Reason> {
+        let (base, at) = self.clock.ok_or(Reason::TicketInvalid)?;
+        let now = base.saturating_add(at.elapsed().as_millis() as i64);
+        self.slots
+            .verifier
+            .check(req.ticket.as_ref().ok_or(Reason::TicketInvalid)?, now)
+            .map(|ticket| ticket.desktop_id)
+            .map_err(|_| Reason::TicketInvalid)
+    }
+
     pub fn end(&mut self, reason: Reason) {
         if let Some(connection) = self.active.take() {
             connection.close(0u32.into(), b"end");
