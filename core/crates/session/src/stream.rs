@@ -61,7 +61,7 @@ pub(crate) async fn serve<B: Backend>(
     backend: Arc<B>,
     mut gate: Gate,
     mut lease: watch::Receiver<Result<Instant, Reason>>,
-) -> Reason {
+) -> (Reason, Instant) {
     let stop = Stop(backend.clone());
     let mut send = link.channel.send;
     let conn = link.channel.connection;
@@ -88,6 +88,7 @@ pub(crate) async fn serve<B: Backend>(
                 .command(cmd)
                 .map_err(|_| Reason::LocalSessionChanged)
         };
+        gate.check(Instant::now())?;
         local(Command::Start {
             epoch: 1,
             desktop: gate.desktop,
@@ -102,8 +103,8 @@ pub(crate) async fn serve<B: Backend>(
                     gate.confirm((*lease.borrow_and_update())?)?;
                 }
                 _ = clock.tick() => {
-                    let now = Instant::now();
                     let desktop = backend.desktop();
+                    let now = Instant::now();
                     if matches!(desktop, Err(Reason::DesktopUnavailable))
                         && backend.instance()
                             != Some((gate.desktop.session, gate.desktop.worker))
@@ -128,18 +129,24 @@ pub(crate) async fn serve<B: Backend>(
                             }
                             Change::None => unreachable!(),
                         }
+                        let available = gate.running();
                         let msg = DesktopState {
-                            available: gate.running(),
+                            available,
                             desktop_epoch: gate.epoch,
-                            reason: if gate.running() {
+                            reason: if available {
                                 0
                             } else {
                                 Reason::DesktopUnavailable as i32
                             },
                         };
-                        wire::control(&mut send, Body::DesktopState(msg))
-                            .await
-                            .map_err(|_| Reason::ChannelLost)?;
+                        // A blocked control write must not postpone local Stop.
+                        let sent = tokio::time::timeout_at(
+                            gate.deadline(), wire::control(&mut send, Body::DesktopState(msg))
+                        ).await;
+                        if !matches!(sent, Ok(Ok(()))) {
+                            gate.check(Instant::now())?;
+                            return Err(Reason::ChannelLost);
+                        }
                     }
                     if now.duration_since(sample) >= Duration::from_secs(1) {
                         if expected > 0 {
@@ -165,6 +172,7 @@ pub(crate) async fn serve<B: Backend>(
                 }
                 _ = sleep_until(next), if gate.running() => {
                     let now = Instant::now();
+                    gate.check(now)?;
                     next = now + Duration::from_secs_f64(1. / rate.fps() as f64);
                     expected += 1;
                     // 用实际出站字节估算尚未发送的积压，不能把等待 ACK 的全部内容计为积压。
@@ -225,6 +233,8 @@ pub(crate) async fn serve<B: Backend>(
     .await;
     let reason = result.err().unwrap_or(Reason::Bye);
     drop(stop);
+    // 审计记录停止桌面操作的时刻，不包含随后等待对端确认结束消息的时间。
+    let stopped = Instant::now();
     drop(writes);
     drop(readers);
     let _ = timeout(Duration::from_millis(400), async {
@@ -241,7 +251,7 @@ pub(crate) async fn serve<B: Backend>(
     })
     .await;
     conn.close(0u32.into(), b"session end");
-    reason
+    (reason, stopped)
 }
 
 #[cfg(test)]

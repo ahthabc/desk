@@ -210,10 +210,7 @@ impl<B: Backend + 'static> Runtime<B> {
             link.channel.ack.permission(),
             confirmed,
         );
-        self.media.spawn(async move {
-            let reason = stream::serve(link, backend, gate, rx).await;
-            (reason, Instant::now())
-        });
+        self.media.spawn(stream::serve(link, backend, gate, rx));
         self.active = Some(live);
         Ok(())
     }

@@ -4,6 +4,9 @@ use std::{collections::VecDeque, time::Duration};
 use tokio::time::Instant;
 
 const LIMIT: Duration = Duration::from_secs(120);
+// Leave time for scheduling and Stop delivery inside the hard 120 s bound.
+// Pausing has a separate deadline, unaffected by this authorization margin.
+const AUTH_WINDOW: Duration = LIMIT.saturating_sub(Duration::from_millis(100));
 
 #[derive(PartialEq, Debug)]
 pub(crate) enum Change {
@@ -34,15 +37,16 @@ impl Gate {
         self.permission == Permission::Control && self.running() && epoch == self.epoch
     }
     pub fn running(&self) -> bool {
-        self.paused.is_none()
+        // 输入和已编码帧可能先于计时器被轮询，使用时也要检查授权。
+        self.paused.is_none() && self.check(Instant::now()).is_ok()
     }
     pub fn deadline(&self) -> Instant {
+        let authorization = self.confirmed + AUTH_WINDOW;
         self.paused
-            .map_or(self.confirmed, |p| p.min(self.confirmed))
-            + LIMIT
+            .map_or(authorization, |p| authorization.min(p + LIMIT))
     }
     pub fn check(&self, now: Instant) -> Result<(), Reason> {
-        if now >= self.confirmed + LIMIT {
+        if now >= self.confirmed + AUTH_WINDOW {
             return Err(Reason::AuthConfirmTimeout);
         }
         if self.paused.is_some_and(|p| now >= p + LIMIT) {
@@ -62,7 +66,7 @@ impl Gate {
     ) -> Result<Change, Reason> {
         self.check(now)?;
         match desktop {
-            Err(Reason::DesktopUnavailable) if self.running() => {
+            Err(Reason::DesktopUnavailable) if self.paused.is_none() => {
                 self.paused = Some(now);
                 Ok(Change::Pause)
             }
@@ -72,7 +76,7 @@ impl Gate {
             Ok(d) if d.session != self.desktop.session || d.worker != self.desktop.worker => {
                 Err(Reason::LocalSessionChanged)
             }
-            Ok(_) if !self.running() => {
+            Ok(_) if self.paused.is_some() => {
                 self.epoch = self
                     .epoch
                     .checked_add(1)
@@ -171,6 +175,20 @@ mod tests {
             g.observe(Err(Reason::PermissionNotGranted), now),
             Err(Reason::PermissionNotGranted)
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_input_cannot_outlive_authorization_between_timer_polls() {
+        let gate = Gate::new(desktop(), Permission::Control, Instant::now());
+        tokio::time::advance(Duration::from_millis(119_899)).await;
+        assert!(gate.input(1));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(!gate.input(1));
+        assert!(!gate.running());
+        assert_eq!(gate.check(Instant::now()), Err(Reason::AuthConfirmTimeout));
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert!(!gate.input(1));
+        assert_eq!(gate.check(Instant::now()), Err(Reason::AuthConfirmTimeout));
     }
 
     #[tokio::test(start_paused = true)]
