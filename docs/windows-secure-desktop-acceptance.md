@@ -1,6 +1,6 @@
 # Windows 安全桌面阶段性实机验收（第 1–3、6 步）
 
-- 被测版本：分支 `feat/secure-desktop-step1`，提交 `edf2244`。对照的旧版本为 `main@5a0af24`（已推送的 `origin/main`）。
+- 被测版本：分支 `feat/secure-desktop-step1`。设备端和主控代码为 `edf2244`，服务端和 Web 后台代码为 `a178786`；此后只有文档提交。对照的旧版本为 `main@5a0af24`（已推送的 `origin/main`）。
 - 设计：[Windows 安全桌面远控设计](superpowers/specs/2026-12-13-windows-secure-desktop-design.md)。
 - 本轮不验收第 4、5 步。当前版本**不会**在登录界面、锁屏或 UAC 安全桌面上采集画面或注入输入。本机和后台开关只保存、审计和联动撤销，设备端始终上报 `supports_secure_desktop = false`。任何步骤若看到登录界面画面或能在 UAC 提示上操作，按严重缺陷记录并停止测试。
 
@@ -8,9 +8,9 @@
 
 | 产物 | 位置 | SHA-256 | 说明 |
 |---|---|---|---|
-| Mac 主控 | `app/build/installers/desk-0.1.0-dev-macos-arm64.pkg` | `331f06a1…87a14` | 开发包，pkg 未签名，应用为 ad-hoc 签名。同目录 12-13 的 deb/rpm 是旧提交构建的，不要使用 |
-| 服务端 | `server/bin/test-edf2244/desk-server-0.1.0-test.edf2244-<平台>.{tar.gz,zip}` | 见同目录 `SHA256SUMS` | linux-amd64、linux-arm64、darwin-arm64、windows-amd64，内嵌本版 Web 后台 |
-| 源码 | `.tmp/desk-secure-desktop-edf2244.bundle` | `0d657c09…13126` | 分支的 git bundle，用于在 Windows 构建机上构建，无需推送 |
+| Mac 主控 | `app/build/installers/desk-0.1.0-dev-macos-arm64.pkg` | `331f06a1…87a14` | 由 `edf2244` 构建的开发包，pkg 未签名，应用为 ad-hoc 签名。同目录 12-13 的 deb/rpm 是旧提交构建的，不要使用 |
+| 服务端 | `server/bin/test-a178786/desk-server-0.1.0-test.a178786-<平台>.{tar.gz,zip}` | 见同目录 `SHA256SUMS` | linux-amd64、linux-arm64、darwin-arm64、windows-amd64，内嵌本版 Web 后台 |
+| 源码 | `.tmp/desk-secure-desktop.bundle` | 随交付说明提供 | 分支的 git bundle，含本文件，用于在 Windows 构建机上构建，无需推送 |
 | Windows x64 MSI | 需在 Windows 构建机生成 | — | 见第 2 节 |
 
 完整哈希以生成时的终端输出和 `SHA256SUMS` 为准，拷贝到测试机后先核对。
@@ -25,9 +25,9 @@ Flutter 的 Windows 桌面端和 WiX 只能在原生 Windows 上构建。构建�
 - WiX 5.0.2 及同版本 Util 扩展：`dotnet tool install --global wix --version 5.0.2`，`wix extension add -g WixToolset.Util.wixext/5.0.2`。
 
 ```powershell
-git clone -b feat/secure-desktop-step1 desk-secure-desktop-edf2244.bundle desk
+git clone -b feat/secure-desktop-step1 desk-secure-desktop.bundle desk
 cd desk
-git rev-parse --short HEAD   # 应为 edf2244
+git log --oneline -6         # 应包含 a178786 和 edf2244，之后只有文档提交
 python -B app/tool/build.py --package development
 Get-FileHash app\build\installers\*.msi -Algorithm SHA256
 ```
