@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'design.dart';
@@ -7,6 +9,7 @@ import 'desk_session.dart';
 import 'local_device_card.dart';
 import 'login_startup.dart';
 import 'remote.dart';
+import 'remote_mode_dialog.dart';
 import 'remote_view.dart';
 
 class Workspace extends StatefulWidget {
@@ -32,15 +35,81 @@ class _WorkspaceState extends State<Workspace> {
   Remote? _remote;
   Device? _selected;
 
+  static const _menu = OptionalMethodChannel('desk/menu');
+  final _hasTray =
+      defaultTargetPlatform == TargetPlatform.macOS ||
+      defaultTargetPlatform == TargetPlatform.windows;
+
+  void _updateMenu() {
+    final local = widget.account.localDevice;
+    if (!_hasTray || local == null) return;
+    unawaited(
+      _menu.invokeMethod<void>('status', {
+        'online': local.online,
+        'mode': RemoteMode.of(local).label,
+        'visitor': local.connectedUsername,
+        'canChange': local.canToggle,
+        'viewing': _remote != null,
+      }),
+    );
+  }
+
+  Future<void> _menuAction(MethodCall call) async {
+    final local = widget.account.localDevice;
+    if (!mounted || local == null) return;
+    if (call.method == 'stop') {
+      if (local.connectedUsername != null && local.canToggle) {
+        local.allow(false);
+      }
+      return;
+    }
+    // Keep an active controller view and any open confirmation intact.
+    if (_remote != null || ModalRoute.of(context)?.isCurrent != true) return;
+    switch (call.method) {
+      case 'settings':
+        _navigate(true);
+      case 'mode':
+        if (local.canToggle && local.connectedUsername == null) {
+          unawaited(
+            showDialog<void>(
+              context: context,
+              builder: (_) => RemoteModeDialog(device: local),
+            ),
+          );
+        }
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    if (_hasTray) {
+      _menu.setMethodCallHandler(_menuAction);
+      widget.account.localDevice?.addListener(_updateMenu);
+      _updateMenu();
+    }
     _refresh();
     _poll = Timer.periodic(const Duration(seconds: 10), (_) => _refresh());
   }
 
   @override
+  void didUpdateWidget(Workspace oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_hasTray &&
+        oldWidget.account.localDevice != widget.account.localDevice) {
+      oldWidget.account.localDevice?.removeListener(_updateMenu);
+      widget.account.localDevice?.addListener(_updateMenu);
+      _updateMenu();
+    }
+  }
+
+  @override
   void dispose() {
+    if (_hasTray) {
+      widget.account.localDevice?.removeListener(_updateMenu);
+      _menu.setMethodCallHandler(null);
+      unawaited(_menu.invokeMethod<void>('status'));
+    }
     _poll.cancel();
     _query.dispose();
     super.dispose();
@@ -88,6 +157,7 @@ class _WorkspaceState extends State<Workspace> {
       _selected = device;
       _remote = widget.createRemote();
     });
+    _updateMenu();
   }
 
   void _exit() {
@@ -95,6 +165,7 @@ class _WorkspaceState extends State<Workspace> {
       _selected = null;
       _remote = null;
     });
+    _updateMenu();
     _refresh();
   }
 

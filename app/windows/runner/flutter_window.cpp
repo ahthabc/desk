@@ -5,9 +5,10 @@
 #include "desk_texture.h"
 #include "flutter/generated_plugin_registrant.h"
 #include "login_startup.h"
+#include "tray_menu.h"
 
-FlutterWindow::FlutterWindow(const flutter::DartProject& project)
-    : project_(project) {}
+FlutterWindow::FlutterWindow(const flutter::DartProject& project, bool login_start)
+    : project_(project), login_start_(login_start) {}
 
 FlutterWindow::~FlutterWindow() {}
 
@@ -29,10 +30,11 @@ bool FlutterWindow::OnCreate() {
   RegisterPlugins(flutter_controller_->engine());
   RegisterDeskTextures(flutter_controller_->engine());
   RegisterLoginStartup(flutter_controller_->engine());
+  tray_ = std::make_unique<TrayMenu>(GetHandle(), flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
-  flutter_controller_->engine()->SetNextFrameCallback([&]() {
-    this->Show();
+  flutter_controller_->engine()->SetNextFrameCallback([this]() {
+    if (!login_start_ || !tray_->available()) Show();
   });
 
   // Flutter can complete the first frame before the "show window" callback is
@@ -44,6 +46,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  tray_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -55,6 +58,9 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // WM_CLOSE must be consumed before Flutter requests application exit.
+  if (tray_ && tray_->HandleMessage(message, wparam, lparam)) return 0;
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

@@ -1,9 +1,36 @@
+import AppKit
 import CoreVideo
 import Testing
 
 @testable import desk_app
 
 struct RunnerTests {
+  @Test @MainActor func menuKeepsFlutterWindowAlive() throws {
+    let delegate = try #require(NSApp.delegate as? AppDelegate)
+    let window = try #require(delegate.mainFlutterWindow as? MainFlutterWindow)
+    let controller = try #require(window.contentViewController)
+    let tray = try #require(window.deskMenu)
+    let open = tray.menu.indexOfItem(withTitle: "打开主窗口")
+    try #require(open >= 0)
+    window.showDesk()
+    window.performClose(nil)
+    #expect(!window.isVisible)
+    #expect(!delegate.applicationShouldTerminateAfterLastWindowClosed(NSApp))
+    tray.menu.performActionForItem(at: open)
+    #expect(window.isVisible)
+    #expect(window.contentViewController === controller)
+    let quit = try #require(tray.menu.item(withTitle: "退出 Desk"))
+    #expect(quit.action == #selector(NSApplication.terminate(_:)))
+    #expect(quit.target === NSApp)
+    let stop = try #require(tray.menu.item(withTitle: "断开并关闭远控"))
+    tray.update(["online": true, "visitor": "alice", "canChange": true, "mode": "无人值守"])
+    #expect(!stop.isHidden && stop.isEnabled)
+    #expect(tray.menu.items.first?.title.contains("alice") == true)
+    tray.update(nil)
+    #expect(stop.isHidden && !stop.isEnabled)
+    #expect(tray.menu.items.first?.title.contains("alice") == false)
+  }
+
   @Test func noFrame() {
     let texture = DeskTexture(handle: 1) { _, _, _, _, width, height in
       width.pointee = 0

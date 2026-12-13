@@ -122,10 +122,12 @@ class _LoginStartupSettingState extends State<LoginStartupSetting> {
       'pending' => '等待系统批准。请在系统设置的「登录项与扩展」中允许 Desk。',
       'conflict' => '已存在其他同名启动项，请先在系统中核对。',
       'notInstalled' => '请使用安装包安装 Desk 后设置登录启动。',
-      'enabled' || 'disabled' =>
-        defaultTargetPlatform == TargetPlatform.windows
-            ? '在当前用户的启动文件夹中添加快捷方式。请在系统的启动应用中允许 Desk。'
-            : '仅在当前用户登录系统后打开客户端。远控权限由本机模式决定。',
+      'enabled' || 'disabled' => switch (defaultTargetPlatform) {
+        TargetPlatform.windows =>
+          '登录后启动到系统托盘。点关闭按钮可收起窗口，右键托盘图标可退出 Desk。请在系统的启动应用中允许 Desk。',
+        TargetPlatform.macOS => '登录后在菜单栏启动。点红色关闭按钮可隐藏窗口，选择菜单栏中的「退出 Desk」可停止运行。',
+        _ => '仅在当前用户登录系统后打开客户端。远控权限由本机模式决定。',
+      },
       _ => '无法读取启动项，请在系统设置中检查。',
     };
     return Column(

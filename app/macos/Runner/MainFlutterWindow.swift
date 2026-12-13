@@ -2,7 +2,22 @@ import Cocoa
 import FlutterMacOS
 import ServiceManagement
 
-class MainFlutterWindow: NSWindow {
+class MainFlutterWindow: NSWindow, NSWindowDelegate {
+  private(set) var deskMenu: DeskMenu?
+
+  func windowShouldClose(_ sender: NSWindow) -> Bool {
+    // Closing the Flutter window disposes the engine and its device agent.
+    // Keep both alive until the user explicitly quits the application.
+    sender.orderOut(nil)
+    return false
+  }
+
+  @objc func showDesk() {
+    if isMiniaturized { deminiaturize(nil) }
+    makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
+  }
+
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
     let windowFrame = self.frame
@@ -49,5 +64,94 @@ class MainFlutterWindow: NSWindow {
     }
 
     super.awakeFromNib()
+    delegate = self
+    deskMenu = DeskMenu(window: self, messenger: flutterViewController.engine.binaryMessenger)
+  }
+}
+
+// AppKit owns the menu. Flutter owns the authenticated session, all consent
+// prompts and device state. The menu never stores credentials or enables access.
+@MainActor
+final class DeskMenu: NSObject {
+  private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+  private let channel: FlutterMethodChannel
+  private weak var window: MainFlutterWindow?
+  let menu = NSMenu()
+  private let status = NSMenuItem()
+  private let mode = NSMenuItem()
+  private let settings = NSMenuItem()
+  private let stop = NSMenuItem()
+
+  init(window: MainFlutterWindow, messenger: FlutterBinaryMessenger) {
+    self.window = window
+    channel = FlutterMethodChannel(name: "desk/menu", binaryMessenger: messenger)
+    super.init()
+    menu.autoenablesItems = false
+    status.isEnabled = false
+    menu.addItem(status)
+    menu.addItem(.separator())
+    menu.addItem(withTitle: "打开主窗口", action: #selector(MainFlutterWindow.showDesk),
+                 keyEquivalent: "").target = window
+    mode.target = self
+    mode.action = #selector(changeMode)
+    menu.addItem(mode)
+    settings.title = "设置…"
+    settings.target = self
+    settings.action = #selector(openSettings)
+    menu.addItem(settings)
+    stop.title = "断开并关闭远控"
+    stop.target = self
+    stop.action = #selector(stopAccess)
+    menu.addItem(stop)
+    menu.addItem(.separator())
+    menu.addItem(withTitle: "退出 Desk", action: #selector(NSApplication.terminate(_:)),
+                 keyEquivalent: "q").target = NSApp
+    item.menu = menu
+    update(nil)
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard call.method == "status" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      self?.update(call.arguments as? [String: Any])
+      result(nil)
+    }
+  }
+
+  func update(_ state: [String: Any]?) {
+    let online = state?["online"] as? Bool == true
+    let visitor = state?["visitor"] as? String
+    let canChange = state?["canChange"] as? Bool == true
+    let viewing = state?["viewing"] as? Bool == true
+    let label = state == nil ? "未登录" : (online ? "在线" : "离线")
+    status.title = visitor.map { "正在远程访问本机 · " + $0 } ?? "Desk · " + label
+    let symbol = visitor != nil ? "person.crop.rectangle" : (online ? "desktopcomputer" : "power")
+    if let button = item.button {
+      button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Desk")
+      button.imagePosition = .imageLeading
+      button.title = visitor == nil ? " Desk" : " Desk · 远程访问中"
+      button.toolTip = status.title
+      button.setAccessibilityLabel(status.title)
+    }
+    mode.isHidden = state == nil
+    mode.title = "远控模式 · " + (state?["mode"] as? String ?? "禁止远控") + "…"
+    mode.isEnabled = canChange && !viewing && visitor == nil
+    settings.isEnabled = state != nil && !viewing
+    stop.isHidden = visitor == nil
+    stop.isEnabled = canChange && visitor != nil
+  }
+
+  @objc private func changeMode() {
+    window?.showDesk()
+    channel.invokeMethod("mode", arguments: nil)
+  }
+
+  @objc private func openSettings() {
+    window?.showDesk()
+    channel.invokeMethod("settings", arguments: nil)
+  }
+
+  @objc private func stopAccess() {
+    channel.invokeMethod("stop", arguments: nil)
   }
 }

@@ -2,6 +2,8 @@ import 'package:desk_app/desk_session.dart';
 import 'package:desk_app/local_device_card.dart';
 import 'package:desk_app/login_startup.dart';
 import 'package:desk_app/workspace.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -126,6 +128,60 @@ void main() {
     expect(device.allowed, isFalse);
   });
 
+  for (final platform in [TargetPlatform.macOS, TargetPlatform.windows]) {
+    testWidgets(
+      '$platform tray reflects live access, requires consent and stops an active session',
+      (tester) async {
+        debugDefaultTargetPlatformOverride = platform;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        const channel = MethodChannel('desk/menu');
+        final messenger = tester.binding.defaultBinaryMessenger;
+        Map? status;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          expect(call.method, 'status');
+          status = call.arguments as Map?;
+          return null;
+        });
+        Future<void> menu(String action) async {
+          await messenger.handlePlatformMessage(
+            channel.name,
+            channel.codec.encodeMethodCall(MethodCall(action)),
+            (_) {},
+          );
+          await tester.pumpAndSettle();
+        }
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Workspace(
+              account: account,
+              createRemote: () => fail('unexpected connection'),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(status?['online'], isTrue);
+        expect(status?['mode'], '禁止远控');
+        await menu('settings');
+        expect(find.byType(LoginStartupSetting), findsOneWidget);
+        await menu('mode');
+        await tap(tester, '无人值守');
+        expect(device.allowed, isFalse);
+        await tap(tester, '确认开启无人值守');
+        expect(status?['mode'], '无人值守');
+        device.connect();
+        expect(status?['visitor'], 'alice');
+        await menu('stop');
+        expect(device.allowed, isFalse);
+        expect(status?['visitor'], isNull);
+        device.allow(true);
+        await menu('stop');
+        expect(device.allowed, isTrue, reason: 'ignore a stale disconnect');
+        await tester.pumpWidget(const SizedBox());
+        expect(status, isNull);
+      },
+    );
+  }
   testWidgets('settings disable startup changes but still expose stop', (
     tester,
   ) async {

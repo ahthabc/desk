@@ -52,7 +52,9 @@ const char* LoginItem(const std::string& method) {
     if (FAILED(file->Load(path.c_str(), STGM_READ)) ||
         shortcut->GetPath(target, MAX_PATH, nullptr, SLGP_RAWPATH) != S_OK ||
         _wcsicmp(target, exe) != 0 ||
-        FAILED(shortcut->GetArguments(arguments, MAX_PATH)) || arguments[0]) {
+        FAILED(shortcut->GetArguments(arguments, MAX_PATH)) ||
+        // Only manage Desk's original shortcut or the tray-aware version.
+        (arguments[0] && wcscmp(arguments, kLoginArgument) != 0)) {
       return "conflict";
     }
     if (method == "disable") {
@@ -64,6 +66,7 @@ const char* LoginItem(const std::string& method) {
   const std::wstring executable(exe);
   const auto directory = executable.substr(0, executable.find_last_of(L'\\'));
   if (FAILED(shortcut->SetPath(exe)) ||
+      FAILED(shortcut->SetArguments(kLoginArgument)) ||
       FAILED(shortcut->SetWorkingDirectory(directory.c_str())) ||
       FAILED(shortcut->SetShowCmd(SW_SHOWNORMAL))) {
     return nullptr;
