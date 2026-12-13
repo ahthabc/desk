@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:desk_app/desk_app.dart';
 import 'package:desk_app/desk_session.dart';
 import 'package:desk_app/remote.dart';
@@ -140,4 +142,51 @@ void main() {
     expect(find.text('Studio'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
+
+  testWidgets(
+    'return from a revoked session invalidates pre-session refreshes',
+    (tester) async {
+      final refresh = Completer<void>();
+      final after = Completer<void>();
+      var page = 0;
+      final account = session((request) async {
+        if (request.url.path == '/api/auth/login') return reply(tokens);
+        final current = ++page;
+        if (current == 2) await refresh.future;
+        if (current == 3) await after.future;
+        return current < 3
+            ? reply({
+                'items': [mac],
+                'total': 1,
+              })
+            : reply({
+                'items': [linux],
+                'total': 1,
+              });
+      });
+      final remote = FakeRemote();
+      await open(tester, account, create: () => remote);
+      await tester.pump(const Duration(seconds: 10));
+      await tester.tap(find.text('连接'));
+      await tester.pumpAndSettle();
+      remote.value = const RemoteInfo(
+        phase: RemotePhase.ended,
+        reason: 'REVOKED',
+      );
+      await tester.pump();
+      await tester.tap(find.text('返回设备列表'));
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('我的设备'), findsOneWidget);
+      expect(find.text('Studio'), findsNothing);
+      after.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('Server'), findsOneWidget);
+      refresh.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('Studio'), findsNothing);
+      expect(find.text('Server'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 }

@@ -23,7 +23,7 @@ class _WorkspaceState extends State<Workspace> {
   bool _settings = false;
   final _query = TextEditingController();
   bool _online = false;
-  bool _loading = false;
+  Future<List<Device>>? _loading;
   List<Device>? _devices;
   String? _error;
   late final Timer _poll;
@@ -45,17 +45,24 @@ class _WorkspaceState extends State<Workspace> {
   }
 
   Future<void> _refresh() async {
-    if (_loading || _remote != null || _settings) return;
-    setState(() => _loading = true);
+    if (_loading != null || _remote != null || _settings) return;
+    final request = widget.account.devices();
+    setState(() {
+      _loading = request;
+    });
+    List<Device>? devices;
+    String? error;
     try {
-      _devices = await widget.account.devices();
-      _error = null;
+      devices = await request;
     } on DeskError catch (e) {
-      _error = e.message;
-      _devices = null;
-    } finally {
-      if (mounted) setState(() => _loading = false);
+      error = e.message;
     }
+    if (!mounted || _loading != request) return;
+    setState(() {
+      _loading = null;
+      _devices = devices;
+      _error = error;
+    });
   }
 
   void _navigate(bool settings) {
@@ -66,6 +73,10 @@ class _WorkspaceState extends State<Workspace> {
   void _connect(Device device) {
     if (!device.online || _remote != null) return;
     setState(() {
+      // Access may be revoked during the session. On return, render only
+      // the fresh list, even if a previous poll completes out of order.
+      _loading = null;
+      _devices = null;
       _selected = device;
       _remote = widget.createRemote();
     });
@@ -185,7 +196,7 @@ class _WorkspaceState extends State<Workspace> {
             const SizedBox(width: 8),
             IconButton(
               tooltip: '刷新设备',
-              onPressed: _loading ? null : _refresh,
+              onPressed: _loading != null ? null : _refresh,
               icon: const Icon(Icons.refresh_rounded, size: 20),
             ),
           ],
