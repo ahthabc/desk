@@ -42,6 +42,17 @@ impl Drop for Identity {
 }
 
 impl Identity {
+    pub fn new(reply: Reply, server: String, ca: Vec<u8>, seed: [u8; 32]) -> Result<Self> {
+        let id = Self {
+            reply,
+            server,
+            ca,
+            seed,
+        };
+        id.validate()?;
+        Ok(id)
+    }
+
     pub fn key(&self) -> DeviceKey {
         DeviceKey::from_seed(self.seed)
     }
@@ -165,13 +176,7 @@ pub async fn enroll(store: &Store, args: &[String]) -> Result<()> {
         "os":std::env::consts::OS, "clientVersion":env!("CARGO_PKG_VERSION"),"token":token
     }))?;
     let reply = timeout(Duration::from_secs(20), post(server, &ca, body)).await??;
-    let id = Identity {
-        reply,
-        server: server.into(),
-        ca,
-        seed: *seed,
-    };
-    id.validate()?;
+    let id = Identity::new(reply, server.into(), ca, *seed)?;
     store.create(&Zeroizing::new(serde_json::to_vec(&id)?))?;
     println!("{} {}", id.reply.device_id, id.reply.state);
     Ok(())

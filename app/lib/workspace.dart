@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'design.dart';
 import 'desk_session.dart';
+import 'local_device_card.dart';
 import 'remote.dart';
 import 'remote_view.dart';
 
@@ -71,7 +72,13 @@ class _WorkspaceState extends State<Workspace> {
   }
 
   void _connect(Device device) {
-    if (!device.online || _remote != null) return;
+    final local = widget.account.localDevice;
+    if (!device.online ||
+        _remote != null ||
+        local?.id == device.id ||
+        local?.registering == true) {
+      return;
+    }
     setState(() {
       // Access may be revoked during the session. On return, render only
       // the fresh list, even if a previous poll completes out of order.
@@ -172,7 +179,29 @@ class _WorkspaceState extends State<Workspace> {
   );
 
   Widget _devicesView() {
-    final all = _devices ?? [];
+    final local = widget.account.localDevice;
+    if (local == null) return _deviceList();
+    return ListenableBuilder(
+      listenable: local,
+      builder: (context, _) => LayoutBuilder(
+        builder: (context, bounds) {
+          // Leave room for the empty/error view even on short windows.
+          final height =
+              (bounds.maxWidth < 470 ? 496.0 : 430.0) +
+              (widget.account.warning == null ? 0 : 80);
+          if (bounds.maxHeight >= height) return _deviceList(local);
+          return SingleChildScrollView(
+            child: SizedBox(height: height, child: _deviceList(local)),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _deviceList([LocalDevice? local]) {
+    final hasLocal = local != null && local.id.isNotEmpty;
+    final all =
+        _devices?.where((d) => d.id != local?.id).toList() ?? <Device>[];
     final visible = all
         .where((d) => (!_online || d.online) && d.matches(_query.text))
         .toList();
@@ -180,6 +209,13 @@ class _WorkspaceState extends State<Workspace> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        if (local != null) ...[
+          LocalDeviceCard(
+            device: local,
+            onRetry: () => local.retry(widget.account),
+          ),
+          const SizedBox(height: 16),
+        ],
         Row(
           children: [
             const Expanded(
@@ -188,7 +224,7 @@ class _WorkspaceState extends State<Workspace> {
                 style: TextStyle(fontSize: 25, fontWeight: FontWeight.w700),
               ),
             ),
-            if (_devices != null)
+            if (_devices != null && local?.registering != true)
               Text(
                 '$online 在线  /  共 ${all.length} 台',
                 style: const TextStyle(color: muted, fontSize: 13),
@@ -260,7 +296,7 @@ class _WorkspaceState extends State<Workspace> {
                       ],
                     ),
                   )
-                : _devices == null
+                : _devices == null || local?.registering == true
                 ? const Center(child: CircularProgressIndicator())
                 : visible.isEmpty
                 ? Center(
@@ -274,14 +310,18 @@ class _WorkspaceState extends State<Workspace> {
                         ),
                         const SizedBox(height: 12),
                         Text(
-                          all.isEmpty ? '暂无可访问的设备' : '没有匹配的设备',
+                          all.isNotEmpty
+                              ? '没有匹配的设备'
+                              : hasLocal
+                              ? '暂无可访问的其他设备'
+                              : '暂无可访问的设备',
                           style: const TextStyle(fontWeight: FontWeight.w600),
                         ),
                         const SizedBox(height: 8),
                         if (all.isEmpty)
-                          const Text(
-                            '请联系管理员分配设备权限',
-                            style: TextStyle(color: muted),
+                          Text(
+                            hasLocal ? '本机已单独列出，其他设备需管理员授权' : '请联系管理员分配设备权限',
+                            style: const TextStyle(color: muted),
                           )
                         else
                           TextButton(
@@ -561,6 +601,13 @@ class _SettingsState extends State<_Settings> {
                 '切换服务器会退出当前账号，需要重新登录。',
                 style: TextStyle(fontSize: 13, color: muted),
               ),
+              if (widget.account.localDevice != null) ...[
+                const SizedBox(height: 8),
+                const Text(
+                  '远控开关仅管理本次登录登记的设备。管理员另行入网的系统服务由管理员管理。',
+                  style: TextStyle(fontSize: 13, color: muted),
+                ),
+              ],
               if (_error != null) Notice(_error!),
               const SizedBox(height: 20),
               Wrap(

@@ -44,6 +44,12 @@ def embed(target, bundle, rust):
         vpx = vpx_path(subprocess.check_output(["otool", "-L", ffi], text=True))
         library = frameworks / vpx.name
         shutil.copy(vpx, library)
+        agent = bundle / "Contents/Helpers/desk-agent"
+        agent.parent.mkdir(exist_ok=True)
+        shutil.copy(rust / agent.name, agent)
+        agent.chmod(0o755)
+        run("install_name_tool", "-change", vpx, "@loader_path/../Frameworks/" + library.name, agent)
+        run("codesign", "--force", "--sign", "-", "--identifier", "com.desk.agent", agent)
         for path in (ffi, library):
             path.chmod(0o755)
             run("install_name_tool", "-id", "@rpath/" + path.name, path)
@@ -56,10 +62,12 @@ def embed(target, bundle, rust):
             APP / "macos/Runner/Release.entitlements", bundle)
         run("codesign", "--verify", "--strict", "--deep", bundle)
     elif target == "linux":
+        shutil.copy(rust / "desk-agent", bundle)
         shutil.copy(rust / "libdesk_ffi.so", bundle / "lib")
         shutil.copy(APP / "assets/desk.png", bundle / "data")
         shutil.copy(APP / "licenses/libvpx.txt", bundle / "data")
     elif target == "windows":
+        shutil.copy(rust / "desk-agent.exe", bundle)
         shutil.copy(rust / "desk_ffi.dll", bundle)
         shutil.copy(APP / "licenses/libvpx.txt", bundle)
     else:

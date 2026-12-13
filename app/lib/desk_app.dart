@@ -1,3 +1,5 @@
+import 'dart:ui' show AppExitResponse;
+
 import 'package:material_ui/material_ui.dart';
 
 import 'desk_session.dart';
@@ -16,19 +18,49 @@ class DeskApp extends StatefulWidget {
 
 class _DeskAppState extends State<DeskApp> {
   bool _loading = true;
+  late final AppLifecycleListener _lifecycle;
   @override
   void initState() {
     super.initState();
+    _lifecycle = AppLifecycleListener(
+      onDetach: () => widget.account.localDevice?.stop(),
+      onExitRequested: () async {
+        widget.account.localDevice?.stop();
+        return AppExitResponse.exit;
+      },
+    );
     _restore();
   }
 
+  @override
+  void didUpdateWidget(DeskApp oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.account != widget.account) {
+      oldWidget.account.localDevice?.stop();
+      _loading = true;
+      _restore();
+    }
+  }
+
+  @override
+  void dispose() {
+    _lifecycle.dispose();
+    widget.account.localDevice?.stop();
+    super.dispose();
+  }
+
   Future<void> _restore() async {
+    final account = widget.account;
     try {
-      await widget.account.restore();
+      await account.restore();
     } on DeskError catch (e) {
-      widget.account.warning = e.message;
+      account.warning = e.message;
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && account == widget.account) {
+        setState(() => _loading = false);
+      } else {
+        account.localDevice?.stop();
+      }
     }
   }
 

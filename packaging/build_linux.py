@@ -74,6 +74,10 @@ def build(args, work, name):
     root = work / "root"
     copy_bundle(args.app, root / "usr/lib/desk")
     copy_file(args.agent, root / AGENT, 0o755)
+    # Both desktop and system service modes use the same executable.
+    companion = root / "usr/lib/desk/desk-agent"
+    companion.unlink(missing_ok=True)
+    companion.symlink_to("../../bin/desk-agent")
     copy_file(args.app / "data/desk.png", root / ICON)
     for path in ENTRIES:
         copy_file(LINUX / Path(path).name, root / path)
@@ -91,7 +95,7 @@ def build(args, work, name):
     for package in packages:
         extracted = work / package.suffix[1:]
         verify_vpx_notice(extracted / "usr/lib/desk/data/libvpx.txt")
-        for path in (AGENT, APP, FFI, *ENTRIES, ICON):
+        for path in (AGENT, APP, FFI, *ENTRIES, ICON, "usr/lib/desk/desk-agent"):
             require((extracted / path).read_bytes() == (root / path).read_bytes(),
                     f"Unexpected content in {package.name}: {path}")
     return packages

@@ -101,6 +101,7 @@ class PackageTest(unittest.TestCase):
         run("cl", "/nologo", "/LD", src, "/Fe:desk_ffi.dll", cwd=self.app)
         (self.app / "fixture.obj").unlink()
         shutil.copy(self.app / "desk-app.exe", self.agent)
+        shutil.copy(self.agent, self.app / "desk-agent.exe")
         (self.app / "data").mkdir()
         (self.app / "data/sample").write_bytes(b"test")
         copy_file(NOTICE, self.app / "libvpx.txt")
@@ -138,6 +139,8 @@ class PackageTest(unittest.TestCase):
         self.assertIn("libvpx", output("dpkg-deb", "-f", deb, "Depends"))
         self.assertIn("libvpx.so", output("rpm", "-qpR", rpm))
         run("dpkg-deb", "--control", deb, self.root / "control")
+        run("dpkg-deb", "--extract", deb, self.root / "deb")
+        self.assertEqual((self.root / "deb/usr/lib/desk/desk-agent").read_bytes(), self.agent.read_bytes())
         for scripts in ((self.root / "control/postinst").read_text(), output("rpm", "-qp", "--scripts", rpm)):
             self.assertIn("systemctl --global enable desk-worker.service", scripts)
             self.assertNotIn("enroll", scripts)

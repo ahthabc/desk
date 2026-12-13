@@ -18,10 +18,24 @@ class BuildTests(unittest.TestCase):
             root = Path(temp)
             (root / "lib").mkdir()
             (root / "data").mkdir()
-            (root / "libdesk_ffi.so").write_bytes(b"fixture")
-            build.embed("linux", root, root)
+            rust = root / "rust"
+            rust.mkdir()
+            (rust / "desk-agent").write_bytes(b"companion")
+            (rust / "libdesk_ffi.so").write_bytes(b"fixture")
+            build.embed("linux", root, rust)
+            self.assertEqual((root / "desk-agent").read_bytes(), b"companion")
             self.assertEqual((root / "lib/libdesk_ffi.so").read_bytes(), b"fixture")
             self.assertEqual((root / "data/desk.png").read_bytes()[:4], b"\x89PNG")
+
+    def test_windows_bundle_includes_companion(self):
+        with tempfile.TemporaryDirectory() as temp:
+            rust = Path(temp)
+            bundle = rust / "bundle"
+            bundle.mkdir()
+            (rust / "desk_ffi.dll").write_bytes(b"fixture")
+            (rust / "desk-agent.exe").write_bytes(b"companion")
+            build.embed("windows", bundle, rust)
+            self.assertEqual((bundle / "desk-agent.exe").read_bytes(), b"companion")
 
     def test_vpx_dependency(self):
         self.assertEqual(build.vpx_path("name:\n\t/path with spaces/libvpx.12.dylib (compatibility version 1)"),

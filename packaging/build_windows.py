@@ -42,8 +42,13 @@ def build(args, work, name):
     copy_bundle(args.app, bundle)
     verify_vpx_notice(bundle / "libvpx.txt")
     copy_file(args.agent, agent)
-    require(not (bundle / agent.name).exists() and (bundle / "desk_ffi.dll").is_file(),
-            "Expected a bundle with desk_ffi.dll and a separate agent")
+    # WiX installs the service binary beside desk-app.exe using its own component.
+    embedded = bundle / agent.name
+    if embedded.exists():
+        require(not embedded.is_symlink() and embedded.read_bytes() == agent.read_bytes(),
+                "Bundled and separate desk-agent.exe must match")
+        embedded.unlink()
+    require((bundle / "desk_ffi.dll").is_file(), "Expected a bundle with desk_ffi.dll")
     arch = architecture(bundle / "desk-app.exe")
     for path in payload.rglob("*"):
         if path.suffix.lower() in (".exe", ".dll") and path.is_file():

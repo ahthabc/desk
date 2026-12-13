@@ -43,7 +43,14 @@ pub async fn confirm() -> Result<bool> {
             c
         }
     };
-    Ok(dialog.kill_on_drop(true).status().await?.success())
+    // 子进程不得读写桌面客户端的控制管道。
+    Ok(dialog
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await?
+        .success())
 }
 
 #[cfg(target_os = "macos")]

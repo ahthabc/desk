@@ -182,7 +182,7 @@ class _LoginState extends State<Login> {
               const SizedBox(height: 7),
               Text(
                 pending == null
-                    ? '使用组织账号访问已授权的设备'
+                    ? '登录后自动登记本机，默认关闭远程控制。'
                     : setup
                     ? '请在身份验证器中添加账号，并扫描下方二维码。'
                     : '请打开身份验证器，查看 ${widget.account.username} 的动态验证码。',

@@ -6,5 +6,10 @@ import 'desk_session.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(DeskApp(account: DeskSession(), createRemote: createRemote));
+  runApp(
+    DeskApp(
+      account: DeskSession(localDevice: LocalDevice()),
+      createRemote: createRemote,
+    ),
+  );
 }

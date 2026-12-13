@@ -5,18 +5,34 @@ use desk_net::Desktop;
 use desk_proto::v1::{AgentStatus, DeviceState, Reason, VideoCodec};
 use desk_session::{Backend, Command};
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 #[derive(Default, Clone)]
-pub struct Hub(Arc<Mutex<State>>);
+pub struct Hub(Arc<Mutex<State>>, Arc<Notify>);
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct Snapshot<'a> {
+    state: &'a str,
+    online: bool,
+    allowed: bool,
+    worker: &'static str,
+}
 
 #[derive(Default)]
 struct State {
+    // 独立系统服务没有客户端开关，继续沿用原有的离线会话租约。
+    allowed: Option<bool>,
     enabled: bool,
     online: bool,
     deleted: bool,
     state: Option<&'static str>,
     worker: Option<Worker>,
+}
+
+impl State {
+    fn can_activate(&self) -> bool {
+        self.enabled && self.online && self.allowed != Some(false)
+    }
 }
 
 struct Worker {
@@ -44,29 +60,52 @@ fn absent() -> AgentStatus {
 }
 
 impl Hub {
+    pub fn companion() -> Self {
+        let hub = Self::default();
+        hub.0.lock().unwrap().allowed = Some(false);
+        hub
+    }
+
+    pub fn allow(&self, value: bool) {
+        let mut s = self.0.lock().unwrap();
+        let allow = value && matches!(s.state, None | Some("active" | "pending"));
+        s.allowed = Some(allow);
+        if !allow {
+            s.worker = None;
+        }
+    }
+
+    pub async fn signal_changed(&self) {
+        self.1.notified().await;
+    }
+
     pub fn enabled(&self) -> bool {
-        let s = self.0.lock().unwrap();
-        s.enabled && s.online
+        self.0.lock().unwrap().can_activate()
     }
     pub fn deleted_by_server(&self) -> bool {
         self.0.lock().unwrap().deleted
     }
-    pub fn summary(&self, initial: &str) -> String {
+    pub fn snapshot<'a>(&self, initial: &'a str) -> Snapshot<'a> {
         let s = self.0.lock().unwrap();
+        Snapshot {
+            state: s.state.unwrap_or(initial),
+            online: s.online,
+            allowed: s.allowed.unwrap_or(false),
+            worker: match &s.worker {
+                None => "offline",
+                Some(w) if w.status.desktop_available => "ready",
+                Some(w) => w.status.unavailable_reason().as_str_name(),
+            },
+        }
+    }
+    pub fn summary(&self, initial: &str) -> String {
+        let s = self.snapshot(initial);
         let signal = if s.online { "online" } else { "offline" };
-        let worker = match &s.worker {
-            None => "offline",
-            Some(w) if w.status.desktop_available => "ready",
-            Some(w) => w.status.unavailable_reason().as_str_name(),
-        };
-        format!(
-            "state={} signal={signal} worker={worker}",
-            s.state.unwrap_or(initial)
-        )
+        format!("state={} signal={signal} worker={}", s.state, s.worker)
     }
     fn attach(&self, session: u64) -> Result<mpsc::Receiver<Packet>> {
         let mut s = self.0.lock().unwrap();
-        ensure!(s.enabled && s.online && s.worker.is_none());
+        ensure!(s.can_activate() && s.worker.is_none());
         let (commands, rx) = mpsc::channel(128);
         s.worker = Some(Worker {
             desktop: Desktop {
@@ -132,7 +171,7 @@ impl Hub {
         }
         Ok(())
     }
-    fn detach(&self) {
+    pub fn detach(&self) {
         self.0.lock().unwrap().worker = None;
     }
 
@@ -216,35 +255,40 @@ impl Backend for Hub {
         if let Some(state) = state {
             s.enabled = state == DeviceState::Active;
             s.state = Some(if s.enabled { "active" } else { "pending" });
-            if !s.enabled {
-                s.worker = None;
-            }
         }
+        if !s.enabled || (s.allowed.is_some() && !s.online) {
+            s.worker = None;
+        }
+        self.1.notify_one();
     }
     fn rejected(&self, reason: desk_proto::v1::AuthRejectReason) {
         let mut s = self.0.lock().unwrap();
         s.enabled = false;
         s.online = false;
+        s.allowed = s.allowed.map(|_| false);
         s.state = Some(if reason == desk_proto::v1::AuthRejectReason::Disabled {
             "disabled"
         } else {
             "rejected"
         });
         s.worker = None;
+        self.1.notify_one();
     }
     fn deleted(&self) {
-        *self.0.lock().unwrap() = State {
+        let mut s = self.0.lock().unwrap();
+        *s = State {
+            state: Some("deleted"),
             deleted: true,
+            allowed: s.allowed.map(|_| false),
             ..Default::default()
         };
+        self.1.notify_one();
     }
     fn status(&self) -> AgentStatus {
-        self.0
-            .lock()
-            .unwrap()
-            .worker
-            .as_ref()
-            .map_or_else(absent, |w| w.status)
+        let s = self.0.lock().unwrap();
+        let mut status = s.worker.as_ref().map_or_else(absent, |w| w.status);
+        status.remote_control_allowed = s.allowed;
+        status
     }
     fn instance(&self) -> Option<(u64, u64)> {
         self.0
@@ -374,6 +418,7 @@ mod tests {
     #[test]
     fn worker_activation_follows_authenticated_state() -> Result<()> {
         let hub = Hub::default();
+        assert_eq!(hub.status().remote_control_allowed, None);
         assert!(hub.attach(1).is_err());
         hub.signal(Some(DeviceState::Pending));
         assert!(!hub.enabled());
@@ -386,6 +431,48 @@ mod tests {
         assert!(!rx.is_closed());
         hub.deleted();
         assert!(rx.is_closed());
+        assert!(!hub.enabled());
+        Ok(())
+    }
+
+    #[test]
+    fn companion_requires_both_authorizations_and_revokes_live_worker() -> Result<()> {
+        let hub = Hub::companion();
+        hub.signal(Some(DeviceState::Active));
+        assert_eq!(hub.status().remote_control_allowed, Some(false));
+        assert!(hub.attach(1).is_err());
+        hub.signal(Some(DeviceState::Pending));
+        hub.allow(true);
+        assert_eq!(hub.status().remote_control_allowed, Some(true));
+        assert!(!hub.status().desktop_available);
+        assert!(hub.attach(1).is_err());
+
+        hub.signal(Some(DeviceState::Active));
+        let rx = hub.attach(1)?;
+        hub.receive(ready())?;
+        let desktop = hub.desktop().unwrap();
+        hub.command(Command::Start { desktop, epoch: 1 })?;
+        let mut frames = hub.subscribe();
+        hub.allow(false);
+        assert!(rx.is_closed() && frames.is_closed());
+        assert!(frames.try_recv().is_err());
+        assert!(hub.desktop().is_err() && hub.instance().is_none());
+        assert!(hub.command(Command::Input(InputEvent::default())).is_err());
+        assert!(!hub.status().desktop_available);
+        assert_eq!(hub.status().remote_control_allowed, Some(false));
+        assert!(
+            hub.summary("pending")
+                .contains("state=active signal=online")
+        );
+
+        hub.allow(true);
+        let rx = hub.attach(1)?;
+        hub.receive(ready())?;
+        assert!(hub.command(Command::Start { desktop, epoch: 1 }).is_err());
+        hub.signal(None);
+        assert!(rx.is_closed() && !hub.enabled());
+        hub.allow(false);
+        hub.signal(Some(DeviceState::Active));
         assert!(!hub.enabled());
         Ok(())
     }

@@ -7,6 +7,7 @@ mod worker;
 #[cfg(windows)]
 use windows as platform;
 mod bridge;
+mod desktop;
 mod enroll;
 mod gate;
 mod ipc;
@@ -101,7 +102,7 @@ async fn service() -> Result<()> {
     }
 }
 
-const HELP: &str = "desk-agent enroll --server https://HOST [--token TOKEN] [--ca FILE.pem]\ndesk-agent status | unenroll | service | worker";
+const HELP: &str = "desk-agent enroll --server https://HOST [--token TOKEN] [--ca FILE.pem]\ndesk-agent status | unenroll | service | worker | desktop";
 
 fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_current_thread()
@@ -112,6 +113,7 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("desktop") if args.len() == 1 => desktop::run()?,
         Some("worker") if args.len() == 1 => runtime()?.block_on(platform::worker_main())?,
         Some("service") if args.len() == 1 => {
             #[cfg(unix)]

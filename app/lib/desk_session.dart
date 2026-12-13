@@ -1,12 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
+
+part 'local_device.dart';
 
 typedef Json = Map<String, dynamic>;
 
@@ -77,7 +80,7 @@ class Challenge {
 }
 
 class DeskSession extends ChangeNotifier {
-  DeskSession({http.Client? client, DateTime Function()? now})
+  DeskSession({http.Client? client, DateTime Function()? now, this.localDevice})
     : _now = now ?? DateTime.now,
       _client =
           client ??
@@ -85,6 +88,7 @@ class DeskSession extends ChangeNotifier {
             HttpClient()..connectionTimeout = const Duration(seconds: 10),
           );
   final http.Client _client;
+  final LocalDevice? localDevice;
   final DateTime Function() _now;
   late DateTime _renewAt;
   // The login keychain works with ad-hoc macOS builds without a Team ID.
@@ -127,6 +131,11 @@ class DeskSession extends ChangeNotifier {
         if (bytes.length > 1024 * 1024) throw _invalid;
       }
       final status = response.statusCode;
+      // Legacy Go servers return a plain-text 404. A 404 from token
+      // rotation must never authorize an anonymous enrollment.
+      if (status == 404 && path == 'client/register-device') {
+        throw _legacyServer;
+      }
       if (status >= 300 && status < 400) {
         throw const DeskError('服务器返回了重定向，请直接填写最终 HTTPS 地址');
       }
@@ -266,6 +275,7 @@ class DeskSession extends ChangeNotifier {
   }
 
   Future<void> _accept(Json data) async {
+    final entering = !signedIn;
     final access = _field(data, 'accessToken');
     _refresh = _field(data, 'refreshToken');
     _access = access;
@@ -274,6 +284,7 @@ class DeskSession extends ChangeNotifier {
     _renewAt = _now().add(const Duration(minutes: 14));
     warning = null;
     await _save();
+    if (entering && signedIn) localDevice?._start(this);
     if (!_leaving) notifyListeners();
   }
 
@@ -293,6 +304,7 @@ class DeskSession extends ChangeNotifier {
   }
 
   Future<void> _forget(String? message) async {
+    localDevice?.stop();
     _generation++;
     _access = _refresh = '';
     warning = message;
@@ -306,6 +318,7 @@ class DeskSession extends ChangeNotifier {
 
   Future<void> _logout(String? nextOrigin) async {
     final next = nextOrigin == null ? null : serverOrigin(nextOrigin);
+    localDevice?.stop();
     String? message;
     try {
       // A refresh revokes the previous token. Wait for the replacement
@@ -386,6 +399,7 @@ class DeskSession extends ChangeNotifier {
     final generation = _generation;
     try {
       if (!signedIn) throw _expired;
+      if (device.id == localDevice?.id) return {'error': 'NOT_AUTHORIZED'};
       if (_rotation != null || !_now().isBefore(_renewAt)) await _rotate();
       final data = await _authorized(
         'client/sessions',
@@ -406,6 +420,7 @@ class DeskSession extends ChangeNotifier {
 
   @override
   void dispose() {
+    localDevice?.dispose();
     _client.close();
     super.dispose();
   }

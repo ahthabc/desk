@@ -1,0 +1,373 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:desk_app/desk_app.dart';
+import 'package:desk_app/desk_session.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'fixtures.dart';
+import 'remote_test.dart' show FakeRemote;
+
+final _receipt = {
+  'deviceId': mac['id'],
+  'state': 'pending',
+  'keyId': '01' * 8,
+  'ticketPublicKey': '12' * 32,
+};
+
+class _Input implements IOSink {
+  _Input(this.onLine);
+  final void Function(Json) onLine;
+
+  @override
+  void writeln([Object? obj = '']) => onLine(jsonDecode(obj as String));
+
+  @override
+  Future<void> get done => Future.value();
+
+  @override
+  Future<void> close() => Future.value();
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _Agent implements Process {
+  final _output = StreamController<List<int>>();
+  final _exit = Completer<int>();
+  final commands = <Json>[];
+  String state = 'pending';
+  bool allowed = false;
+  bool acknowledge = true;
+
+  void _send(Json event) => _output.add(utf8.encode('${jsonEncode(event)}\n'));
+
+  void status({String worker = 'offline', bool? online}) => _send({
+    'event': 'status',
+    'state': state,
+    'online': online ?? state == 'active',
+    'allowed': allowed,
+    'worker': worker,
+  });
+
+  @override
+  late final stdin = _Input((data) {
+    commands.add(data);
+    switch (data['op']) {
+      case 'init':
+        _send({'event': 'key', 'publicKey': 'ab' * 32});
+      case 'start':
+        state = data['state'];
+        status();
+      case 'allow':
+        allowed = data['value'];
+        if (acknowledge) status();
+      case 'stop':
+        _output.close();
+        _exit.complete(0);
+    }
+  });
+
+  @override
+  Stream<List<int>> get stderr => const Stream.empty();
+  @override
+  Stream<List<int>> get stdout => _output.stream;
+  @override
+  Future<int> get exitCode => _exit.future;
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+void main() {
+  setUp(freshStorage);
+
+  late LocalDevice local;
+  late DeskSession account;
+  late List<_Agent> helpers;
+
+  void install(MockClientHandler handle) {
+    helpers = [];
+    local = LocalDevice(
+      launch: () async {
+        final agent = _Agent();
+        helpers.add(agent);
+        return agent;
+      },
+    );
+    account = DeskSession(localDevice: local, client: MockClient(handle));
+    addTearDown(account.dispose);
+  }
+
+  Future<void> login(WidgetTester tester, [String server = origin]) async {
+    await account.login(server, 'sam', 'pw');
+    await tester.pump();
+  }
+
+  testWidgets(
+    'login starts a private helper per server, refresh leaves it running, logout stops it immediately',
+    (tester) async {
+      final revoked = Completer<http.Response>();
+      var registrations = 0;
+      late http.Request registration;
+      install((r) async {
+        switch (r.url.path) {
+          case '/api/auth/login':
+            return reply(tokens);
+          case '/api/auth/logout':
+            return revoked.future;
+          case '/api/auth/refresh':
+            return reply(rotated);
+          case '/api/client/register-device':
+            registration = r;
+            registrations++;
+            return reply(_receipt);
+          case '/api/client/devices':
+            if (r.headers['Authorization'] == 'Bearer access-1') {
+              return reply(null, status: 401);
+            }
+            return reply({'items': [], 'total': 0});
+          default:
+            fail(r.url.path);
+        }
+      });
+      await login(tester);
+      final r = registration;
+      expect(r.method, 'POST');
+      expect(r.headers['Authorization'], 'Bearer access-1');
+      expect(r.followRedirects, isFalse);
+      final body = payload(r);
+      expect(
+        body.keys,
+        unorderedEquals([
+          'hostname',
+          'os',
+          'osVersion',
+          'clientVersion',
+          'publicKey',
+        ]),
+      );
+      expect(body['publicKey'], 'ab' * 32);
+      expect(body['hostname'], local.name);
+      expect(utf8.encode(body['osVersion']).length, lessThanOrEqualTo(64));
+      final helper = helpers.single;
+      final seed = helper.commands.first['seed'];
+      expect(seed, matches(RegExp(r'^[0-9a-f]{64}$')));
+      expect(helper.commands.first.keys, unorderedEquals(['op', 'seed']));
+      expect(helper.commands[1], {
+        'op': 'start',
+        'server': origin,
+        ..._receipt,
+      });
+      expect(local.allowed, isFalse);
+      expect(local.state, 'pending');
+      local.allow(true);
+      expect(local.allowed, isFalse);
+      await tester.pump();
+      expect(local.allowed, isTrue);
+      await account.devices();
+      expect(registrations, 1);
+      expect(local.allowed, isTrue);
+      expect(await account.issue(Device.fromJson(mac), 'abc', ''), {
+        'error': 'NOT_AUTHORIZED',
+      });
+      final exiting = account.logout();
+      expect(helper.commands.last, {'op': 'stop'});
+      expect(local.allowed, isFalse);
+      revoked.complete(reply(null));
+      await exiting;
+      await login(tester);
+      expect(helpers.last.commands.first['seed'] == seed, isTrue);
+      expect(local.allowed, isFalse);
+      await account.logout(nextOrigin: 'https://elsewhere.example');
+      await login(tester, account.origin);
+      expect(helpers.last.commands.first['seed'] == seed, isFalse);
+      await account.logout();
+    },
+  );
+
+  testWidgets(
+    'plain legacy 404 alone permits anonymous enrollment and secure receipt reuse on restore',
+    (tester) async {
+      final paths = <String>[];
+      late http.Request enrollment;
+      Future<http.Response> serve(http.Request r) async {
+        paths.add(r.url.path);
+        switch (r.url.path) {
+          case '/api/auth/login':
+            return reply(tokens);
+          case '/api/client/register-device':
+            return http.Response('404 page not found', 404);
+          case '/api/device/enroll':
+            enrollment = r;
+            return reply(_receipt);
+          case '/api/auth/refresh':
+            return reply(rotated);
+          default:
+            fail(r.url.path);
+        }
+      }
+
+      install(serve);
+      await login(tester);
+      expect(enrollment.headers.containsKey('Authorization'), isFalse);
+      expect(payload(enrollment).containsKey('token'), isFalse);
+      expect(local.id, mac['id']);
+      final first = helpers.single;
+      local.stop();
+      install(serve);
+      await account.restore();
+      await tester.pump();
+      expect(paths, [
+        '/api/auth/login',
+        '/api/client/register-device',
+        '/api/device/enroll',
+        '/api/auth/refresh',
+      ]);
+      expect(
+        helpers.single.commands[0]['seed'] == first.commands[0]['seed'],
+        isTrue,
+      );
+      expect(helpers.last.commands[1], first.commands[1]);
+      local.stop();
+    },
+  );
+
+  testWidgets(
+    'a forbidden registration can be retried without bypassing auth or rotating the identity',
+    (tester) async {
+      var count = 0;
+      install(
+        (r) async => switch (r.url.path) {
+          '/api/auth/login' => reply(tokens),
+          '/api/client/register-device' =>
+            ++count == 1
+                ? reply(null, status: 403)
+                : reply({..._receipt, 'state': 'disabled'}),
+          _ => fail(r.url.path),
+        },
+      );
+      await login(tester);
+      expect(local.error, '没有访问权限');
+      expect(helpers.single.commands.last['op'], 'stop');
+      local.retry(account);
+      await tester.pump();
+      expect(local.state, 'disabled');
+      expect(local.canToggle, isFalse);
+      expect(helpers.last.commands, helpers.first.commands);
+    },
+  );
+
+  testWidgets('an unreadable identity is never silently replaced', (
+    tester,
+  ) async {
+    final key =
+        'desk.desktop.device.v1.${base64Url.encode(utf8.encode(origin))}';
+    FlutterSecureStorage.setMockInitialValues({key: 'invalid'});
+    install(
+      (r) async =>
+          r.url.path == '/api/auth/login' ? reply(tokens) : fail(r.url.path),
+    );
+    await login(tester);
+    expect(account.signedIn, isTrue);
+    expect(helpers, isEmpty);
+    expect(local.error, contains('凭据存储'));
+    expect(await const FlutterSecureStorage().read(key: key), 'invalid');
+  });
+
+  testWidgets(
+    'logout during registration cannot start the helper or trigger legacy enrollment',
+    (tester) async {
+      final result = Completer<http.Response>();
+      install(
+        (r) async => switch (r.url.path) {
+          '/api/auth/login' => reply(tokens),
+          '/api/client/register-device' => result.future,
+          '/api/auth/logout' => reply(null),
+          _ => fail(r.url.path),
+        },
+      );
+      await login(tester);
+      await account.logout();
+      result.complete(reply(null, status: 404));
+      await tester.pump();
+      expect(helpers.single.commands.map((c) => c['op']), ['init', 'stop']);
+      expect(local.id, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'restore separates local device from remote access, shows approval, permissions and confirmed state',
+    (tester) async {
+      await session((_) async => reply(tokens)).login(origin, 'sam', 'pw');
+      tester.view.physicalSize = const Size(590, 520);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final devices = [mac, linux];
+      install(
+        (r) async => switch (r.url.path) {
+          '/api/auth/refresh' => reply(rotated),
+          '/api/client/register-device' => reply(_receipt),
+          '/api/client/devices' => reply({
+            'items': devices,
+            'total': devices.length,
+          }),
+          _ => fail(r.url.path),
+        },
+      );
+      await tester.pumpWidget(
+        DeskApp(account: account, createRemote: FakeRemote.new),
+      );
+      await tester.pumpAndSettle();
+      final toggle = find.byType(Switch);
+      expect(find.text('本机'), findsOneWidget);
+      expect(find.text('允许远程控制'), findsOneWidget);
+      expect(find.textContaining('尚未连上服务器'), findsOneWidget);
+      expect(find.text('Studio'), findsNothing);
+      expect(find.text('Server'), findsOneWidget);
+      expect(find.text('0 在线  /  共 1 台'), findsOneWidget);
+      helpers.single.status(online: true);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('等待管理员审批'), findsOneWidget);
+      expect(tester.widget<Switch>(toggle).value, isFalse);
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(tester.widget<Switch>(toggle).value, isTrue);
+      final helper = helpers.single;
+      helper.state = 'active';
+      helper.status(worker: 'REASON_PERMISSION_NOT_GRANTED');
+      await tester.pumpAndSettle();
+      expect(find.text('在线'), findsOneWidget);
+      expect(find.textContaining('系统设置'), findsOneWidget);
+      helper.status(worker: 'ready');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('本机确认'), findsOneWidget);
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(tester.widget<Switch>(toggle).value, isFalse);
+      expect(local.online, isTrue);
+      expect(helper.commands.last, {'op': 'allow', 'value': false});
+      helper.acknowledge = false;
+      await tester.tap(toggle);
+      await tester.pump(const Duration(seconds: 6));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('未响应'), findsOneWidget);
+      expect(helper.commands.last['op'], 'stop');
+      await tester.tap(find.text('重试'));
+      await tester.pumpAndSettle();
+      expect(helpers.length, 2);
+      expect(local.allowed, isFalse);
+      devices.remove(linux);
+      await tester.tap(find.byTooltip('刷新设备'));
+      await tester.pumpAndSettle();
+      expect(find.text('暂无可访问的其他设备'), findsOneWidget);
+      expect(find.textContaining('本机已单独列出'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      expect(helpers.last.commands.last['op'], 'stop');
+    },
+  );
+}
