@@ -58,6 +58,7 @@ async fn controls(mut rx: quinn::RecvStream, tx: mpsc::Sender<Body>) -> Result<(
 
 pub(crate) async fn serve<B: Backend>(
     link: Link,
+    username: String,
     backend: Arc<B>,
     mut gate: Gate,
     mut lease: watch::Receiver<Result<Instant, Reason>>,
@@ -89,10 +90,14 @@ pub(crate) async fn serve<B: Backend>(
                 .map_err(|_| Reason::LocalSessionChanged)
         };
         gate.check(Instant::now())?;
-        local(Command::Start {
-            epoch: 1,
-            desktop: gate.desktop,
-        })?;
+        let begin = |gate: &Gate| {
+            local(Command::Start {
+                epoch: gate.epoch,
+                desktop: gate.desktop,
+                username: username.clone(),
+            })
+        };
+        begin(&gate)?;
         let mut frames = backend.subscribe();
         loop {
             tokio::select! {
@@ -122,10 +127,7 @@ pub(crate) async fn serve<B: Backend>(
                             Change::Resume => {
                                 keys.request();
                                 next = now;
-                                local(Command::Start {
-                                    epoch: gate.epoch,
-                                    desktop: gate.desktop,
-                                })?;
+                                begin(&gate)?;
                             }
                             Change::None => unreachable!(),
                         }

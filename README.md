@@ -143,7 +143,7 @@ relays:
 | `desk-agent service` | Windows 由服务管理器调用，Unix 以 root 运行。持有设备身份，管理信令、授权和 QUIC |
 | `desk-agent worker` | 运行在活动用户的图形会话中。Windows 由服务创建，Unix 由用户会话启动。与服务使用同一可执行文件 |
 
-当前开发版要求被控端用户对每个新会话明确同意。拒绝或 30 秒内未确认时不提供画面和输入。macOS 14 及以上还需屏幕录制与辅助功能权限。Linux 仅接受 logind 管理的 GNOME 或 KDE Plasma 的 X11 会话，需有 XShm、XFixes、XRandR、XTest 和 `zenity` 或 `kdialog`。锁屏暂停期间继续确认授权，恢复时丢弃旧代次输入和画面。切换用户或更换 worker 会结束会话。
+远程协助和独立服务要求被控端用户逐次同意，拒绝或 30 秒内未确认时不提供画面和输入。桌面客户端可在本机明确选择[无人值守和登录启动](app/README.md#本机设备)，无人值守对后台现在及以后授权的账号免逐次确认。macOS 14 及以上还需屏幕录制与辅助功能权限。Linux 仅接受 logind 管理的 GNOME 或 KDE Plasma 的 X11 会话，需有 XShm、XFixes、XRandR、XTest 和 `zenity` 或 `kdialog`。锁屏暂停期间继续确认授权，恢复时丢弃旧代次输入和画面。切换用户或更换 worker 会结束会话。
 
 主控集成从 `desk_session::Controller::new` 开始，持续调用 `next` 获取最新 BGRA 画面和桌面状态，失焦时调用 `focus_lost`。只有收到 `ChannelLost` 后才可调用一次 `reconnect`，签票回调必须提交收到的原会话编号和新公钥。完整交互见[桌面联调示例](core/crates/session/examples/desktop.rs)。
 

@@ -10,12 +10,16 @@ use tokio::sync::{Notify, mpsc};
 #[derive(Default, Clone)]
 pub struct Hub(Arc<Mutex<State>>, Arc<Notify>);
 
-#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot<'a> {
     state: &'a str,
     online: bool,
     allowed: bool,
+    unattended: bool,
+    connected_username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_id: Option<u64>,
     worker: &'static str,
     macos_screen_recording: Option<bool>,
     macos_accessibility: Option<bool>,
@@ -33,6 +37,8 @@ fn permission(value: MacosPermissionStatus) -> Option<bool> {
 struct State {
     // 独立系统服务没有客户端开关，继续沿用原有的离线会话租约。
     allowed: Option<bool>,
+    unattended: bool,
+    request_id: Option<u64>,
     enabled: bool,
     online: bool,
     deleted: bool,
@@ -50,6 +56,7 @@ struct Worker {
     desktop: Desktop,
     status: AgentStatus,
     run: Option<u64>,
+    connected_username: Option<String>,
     epoch: Option<u32>,
     commands: mpsc::Sender<Packet>,
     capturing: bool,
@@ -77,13 +84,44 @@ impl Hub {
         hub
     }
 
-    pub fn allow(&self, value: bool) {
+    /// 返回 true 时，桌面进程必须在回执之前销毁旧的本地 worker。
+    pub fn configure(&self, value: bool, unattended: bool, request_id: Option<u64>) -> bool {
         let mut s = self.0.lock().unwrap();
-        let allow = value && matches!(s.state, None | Some("active" | "pending"));
-        s.allowed = Some(allow);
-        if !allow {
-            s.worker = None;
+        if s.allowed.is_none() {
+            // 系统服务没有本机用户配置通道。
+            return false;
         }
+        s.request_id = request_id;
+        // 无人值守只可在本机已在线获批、没有入站会话时显式开启。
+        // 拒绝在远控过程中通过注入输入扩大授权，失败时停止远控并确认当前状态。
+        let allow = value
+            && if unattended {
+                request_id.is_some()
+                    && s.enabled
+                    && s.online
+                    && s.worker.as_ref().is_none_or(|w| w.run.is_none())
+            } else {
+                matches!(s.state, None | Some("active" | "pending"))
+            };
+        let unattended = unattended && allow;
+        let changed = s.allowed != Some(allow) || s.unattended != unattended;
+        if changed {
+            s.worker = None;
+            s.allowed = Some(allow);
+            s.unattended = unattended;
+        }
+        changed
+    }
+
+    /// 只有进程内桌面伴侣持有 Hub。独立 worker 的 IPC 无法传递免确认标志。
+    pub fn preapproved(&self, run: u64) -> bool {
+        let s = self.0.lock().unwrap();
+        s.allowed == Some(true)
+            && s.can_activate()
+            && s.unattended
+            && s.worker
+                .as_ref()
+                .is_some_and(|w| w.run == Some(run) && w.epoch.is_some())
     }
 
     pub async fn signal_changed(&self) {
@@ -103,6 +141,9 @@ impl Hub {
             state: s.state.unwrap_or(initial),
             online: s.online,
             allowed: s.allowed.unwrap_or(false),
+            unattended: s.unattended,
+            connected_username: s.worker.as_ref().and_then(|w| w.connected_username.clone()),
+            request_id: s.request_id,
             macos_screen_recording: permission(status.macos_screen_recording()),
             macos_accessibility: permission(status.macos_accessibility()),
             worker: match &s.worker {
@@ -131,6 +172,7 @@ impl Hub {
             },
             status: absent(),
             run: None,
+            connected_username: None,
             epoch: None,
             commands,
             capturing: false,
@@ -268,6 +310,10 @@ impl Backend for Hub {
         s.online = state.is_some();
         if let Some(state) = state {
             s.enabled = state == DeviceState::Active;
+            if !s.enabled && s.unattended {
+                s.allowed = Some(false);
+                s.unattended = false;
+            }
             s.state = Some(if s.enabled { "active" } else { "pending" });
         }
         if !s.enabled || (s.allowed.is_some() && !s.online) {
@@ -280,6 +326,7 @@ impl Backend for Hub {
         s.enabled = false;
         s.online = false;
         s.allowed = s.allowed.map(|_| false);
+        s.unattended = false;
         s.state = Some(if reason == desk_proto::v1::AuthRejectReason::Disabled {
             "disabled"
         } else {
@@ -324,13 +371,18 @@ impl Backend for Hub {
         let mut s = self.0.lock().unwrap();
         let w = s.worker.as_mut().context("worker disconnected")?;
         let mut pkt = match cmd {
-            Command::Start { desktop, epoch } => {
+            Command::Start {
+                desktop,
+                epoch,
+                username,
+            } => {
                 ensure!(
                     desktop.session == w.desktop.session
                         && desktop.worker == w.desktop.worker
                         && w.status.desktop_available,
                     "desktop changed"
                 );
+                w.connected_username = Some(username);
                 w.run.get_or_insert_with(rand::random);
                 w.epoch = Some(epoch);
                 w.capturing = false;
@@ -387,6 +439,7 @@ impl Backend for Hub {
             }
             Command::Stop => {
                 w.run = None;
+                w.connected_username = None;
                 w.last_keyframe = None;
                 w.epoch = None;
                 w.frames = None;
@@ -449,12 +502,108 @@ mod tests {
         Ok(())
     }
 
+    fn start_as(desktop: Desktop, epoch: u32, username: &str) -> Command {
+        Command::Start {
+            desktop,
+            epoch,
+            username: username.into(),
+        }
+    }
+
+    #[test]
+    fn local_unattended_consent_is_bound_to_each_approved_session() -> Result<()> {
+        let hub = Hub::companion();
+        hub.signal(Some(DeviceState::Active));
+        hub.configure(true, true, Some(11));
+        let mut rx = hub.attach(1)?;
+        hub.receive(ready())?;
+        let desktop = hub.desktop().unwrap();
+        for name in ["alice", "newly-authorized"] {
+            hub.command(start_as(desktop, 1, name))?;
+            let run = rx.try_recv()?.session;
+            assert!(hub.preapproved(run));
+            assert!(!hub.preapproved(run.wrapping_add(1)));
+            let state = hub.snapshot("active");
+            assert_eq!(state.connected_username.as_deref(), Some(name));
+            assert!(state.unattended);
+            assert_eq!(state.request_id, Some(11));
+            hub.command(Command::Pause)?;
+            assert_eq!(rx.try_recv()?.kind(), Kind::Pause);
+            assert!(!hub.preapproved(run));
+            hub.command(start_as(desktop, 2, name))?;
+            assert_eq!(rx.try_recv()?.session, run);
+            assert!(hub.preapproved(run));
+            hub.command(Command::Stop)?;
+            assert_eq!(rx.try_recv()?.kind(), Kind::Stop);
+            assert!(!hub.preapproved(run));
+            assert!(hub.snapshot("active").connected_username.is_none());
+        }
+        hub.configure(true, false, None);
+        assert!(rx.is_closed());
+        assert!(hub.command(start_as(desktop, 1, "alice")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn unattended_requires_explicit_live_approval_and_drops_on_revocation() -> Result<()> {
+        let hub = Hub::companion();
+        for state in [None, Some(DeviceState::Pending)] {
+            hub.signal(state);
+            hub.configure(true, true, Some(1));
+            assert!(!hub.snapshot("pending").unattended);
+            assert!(!hub.snapshot("pending").allowed);
+        }
+        hub.signal(Some(DeviceState::Active));
+        hub.configure(true, true, None);
+        assert!(!hub.enabled());
+        hub.configure(true, true, Some(2));
+        let rx = hub.attach(1)?;
+        hub.receive(ready())?;
+        hub.command(start_as(hub.desktop().unwrap(), 1, "alice"))?;
+        hub.signal(None);
+        assert!(rx.is_closed());
+        let offline = hub.snapshot("active");
+        assert!(offline.unattended && offline.connected_username.is_none());
+        hub.signal(Some(DeviceState::Active));
+        assert!(hub.enabled() && hub.snapshot("active").unattended);
+        hub.rejected(desk_proto::v1::AuthRejectReason::Disabled);
+        assert!(!hub.snapshot("active").unattended);
+        hub.configure(true, true, Some(3));
+        assert!(!hub.enabled());
+        Ok(())
+    }
+
+    #[test]
+    fn assisted_and_system_worker_cannot_escalate_to_unattended_during_a_session() -> Result<()> {
+        for hub in [Hub::companion(), Hub::default()] {
+            let companion = hub.status().remote_control_allowed.is_some();
+            hub.signal(Some(DeviceState::Active));
+            hub.configure(true, false, None);
+            let mut rx = hub.attach(1)?;
+            hub.receive(ready())?;
+            let desktop = hub.desktop().unwrap();
+            hub.command(start_as(desktop, 1, "alice"))?;
+            let run = rx.try_recv()?.session;
+            assert!(!hub.preapproved(run));
+            hub.configure(true, true, Some(8));
+            assert!(!hub.preapproved(run));
+            let state = hub.snapshot("active");
+            assert!(!state.unattended);
+            assert_eq!(rx.is_closed(), companion);
+            if companion {
+                assert_eq!(state.request_id, Some(8));
+                assert!(!state.allowed);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn companion_reports_independent_permissions_only_for_attached_worker() -> Result<()> {
         use desk_proto::v1::MacosPermissionStatus::{Denied, Granted};
         let hub = Hub::companion();
         hub.signal(Some(DeviceState::Active));
-        hub.allow(true);
+        hub.configure(true, false, None);
         let _rx = hub.attach(1)?;
         let snapshot = || serde_json::to_value(hub.snapshot("active")).unwrap();
         for (screen, ax) in [(Granted, Denied), (Denied, Granted)] {
@@ -471,7 +620,7 @@ mod tests {
             assert_eq!(data["macosScreenRecording"], screen == Granted);
             assert_eq!(data["macosAccessibility"], ax == Granted);
         }
-        hub.allow(false);
+        hub.configure(false, false, None);
         assert!(snapshot()["macosScreenRecording"].is_null());
         assert!(snapshot()["macosAccessibility"].is_null());
         Ok(())
@@ -484,7 +633,7 @@ mod tests {
         assert_eq!(hub.status().remote_control_allowed, Some(false));
         assert!(hub.attach(1).is_err());
         hub.signal(Some(DeviceState::Pending));
-        hub.allow(true);
+        hub.configure(true, false, None);
         assert_eq!(hub.status().remote_control_allowed, Some(true));
         assert!(!hub.status().desktop_available);
         assert!(hub.attach(1).is_err());
@@ -493,9 +642,9 @@ mod tests {
         let rx = hub.attach(1)?;
         hub.receive(ready())?;
         let desktop = hub.desktop().unwrap();
-        hub.command(Command::Start { desktop, epoch: 1 })?;
+        hub.command(start_as(desktop, 1, "alice"))?;
         let mut frames = hub.subscribe();
-        hub.allow(false);
+        hub.configure(false, false, None);
         assert!(rx.is_closed() && frames.is_closed());
         assert!(frames.try_recv().is_err());
         assert!(hub.desktop().is_err() && hub.instance().is_none());
@@ -507,13 +656,13 @@ mod tests {
                 .contains("state=active signal=online")
         );
 
-        hub.allow(true);
+        hub.configure(true, false, None);
         let rx = hub.attach(1)?;
         hub.receive(ready())?;
-        assert!(hub.command(Command::Start { desktop, epoch: 1 }).is_err());
+        assert!(hub.command(start_as(desktop, 1, "alice")).is_err());
         hub.signal(None);
         assert!(rx.is_closed() && !hub.enabled());
-        hub.allow(false);
+        hub.configure(false, false, None);
         hub.signal(Some(DeviceState::Active));
         assert!(!hub.enabled());
         Ok(())
@@ -526,11 +675,11 @@ mod tests {
         let mut rx = hub.attach(7)?;
         hub.receive(ready())?;
         let desktop = hub.desktop().unwrap();
-        hub.command(Command::Start { desktop, epoch: 1 })?;
+        hub.command(start_as(desktop, 1, "alice"))?;
         let mut video = hub.subscribe();
         let first = rx.try_recv()?;
         hub.command(Command::Pause)?;
-        hub.command(Command::Start { desktop, epoch: 2 })?;
+        hub.command(start_as(desktop, 2, "alice"))?;
         assert_eq!(rx.try_recv()?.kind(), Kind::Pause);
         assert_eq!(rx.try_recv()?.kind(), Kind::Start);
         let event = InputEvent {
@@ -551,7 +700,7 @@ mod tests {
         hub.receive(frame.clone())?;
         assert_eq!(video.try_recv()?.1.data, vec![3]);
         hub.command(Command::Stop)?;
-        hub.command(Command::Start { desktop, epoch: 1 })?;
+        hub.command(start_as(desktop, 1, "alice"))?;
         let mut video = hub.subscribe();
         frame.epoch = 1;
         hub.receive(frame)?;
@@ -559,7 +708,7 @@ mod tests {
         hub.detach();
         let mut next = hub.attach(7)?;
         hub.receive(ready())?;
-        assert!(hub.command(Command::Start { desktop, epoch: 1 }).is_err());
+        assert!(hub.command(start_as(desktop, 1, "alice")).is_err());
         assert!(next.try_recv().is_err());
         Ok(())
     }
@@ -571,10 +720,7 @@ mod tests {
         hub.signal(Some(DeviceState::Active));
         let mut rx = hub.attach(7)?;
         hub.receive(ready())?;
-        hub.command(Command::Start {
-            desktop: hub.desktop().unwrap(),
-            epoch: 1,
-        })?;
+        hub.command(start_as(hub.desktop().unwrap(), 1, "alice"))?;
         assert_eq!(rx.try_recv()?.kind(), Kind::Start);
         let key = |usb_hid_usage, down| InputEvent {
             desktop_epoch: 1,
@@ -599,7 +745,7 @@ mod tests {
         let mut rx = hub.attach(7)?;
         hub.receive(ready())?;
         let desktop = hub.desktop().unwrap();
-        hub.command(Command::Start { desktop, epoch: 1 })?;
+        hub.command(start_as(desktop, 1, "alice"))?;
         let session = rx.try_recv()?.session;
         let mut video = hub.subscribe();
         for keyframe in [true, false, false] {
@@ -623,7 +769,7 @@ mod tests {
         hub.command(capture(1, true))?;
         assert!(rx.try_recv().is_err());
         hub.command(Command::Pause)?;
-        hub.command(Command::Start { desktop, epoch: 2 })?;
+        hub.command(start_as(desktop, 2, "alice"))?;
         assert_eq!(rx.try_recv()?.kind(), Kind::Pause);
         assert_eq!(rx.try_recv()?.kind(), Kind::Start);
         tokio::time::advance(Duration::from_millis(999)).await;
@@ -643,10 +789,7 @@ mod tests {
         hub.signal(Some(DeviceState::Active));
         let mut rx = hub.attach(7)?;
         hub.receive(ready())?;
-        hub.command(Command::Start {
-            desktop: hub.desktop().unwrap(),
-            epoch: 1,
-        })?;
+        hub.command(start_as(hub.desktop().unwrap(), 1, "alice"))?;
         let mut video = hub.subscribe();
         let session = rx.try_recv()?.session;
         for data in [1, 2, 3] {
@@ -680,10 +823,7 @@ mod tests {
             while hub.desktop().is_err() {
                 tokio::task::yield_now().await;
             }
-            hub.command(Command::Start {
-                desktop: hub.desktop().unwrap(),
-                epoch: 1,
-            })?;
+            hub.command(start_as(hub.desktop().unwrap(), 1, "alice"))?;
             assert_eq!(Packet::read(&mut peer, 4096).await?.kind(), Kind::Start);
             for _ in 0..32 {
                 hub.command(Command::Input(InputEvent {
@@ -709,10 +849,7 @@ mod tests {
         hub.signal(Some(DeviceState::Active));
         let mut rx = hub.attach(7)?;
         hub.receive(ready())?;
-        hub.command(Command::Start {
-            desktop: hub.desktop().unwrap(),
-            epoch: 1,
-        })?;
+        hub.command(start_as(hub.desktop().unwrap(), 1, "alice"))?;
         for _ in 0..200 {
             hub.command(Command::Capture {
                 force: false,

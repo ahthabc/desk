@@ -1,5 +1,5 @@
 //! worker 始终在用户主线程上操作原生桌面。只有服务激活后才检查系统权限，
-//! 每次会话另向本地用户申请同意。在用户作出选择前继续处理撤销和暂停。
+//! 本机未预先授权时向用户申请同意。在用户作出选择前继续处理撤销和暂停。
 use crate::{
     gate::Gate,
     ipc::{Kind, Packet},
@@ -108,7 +108,14 @@ impl Worker {
     }
 }
 
-pub async fn run(mut io: impl AsyncRead + AsyncWrite + Unpin) -> Result<()> {
+pub async fn run(io: impl AsyncRead + AsyncWrite + Unpin) -> Result<()> {
+    run_with_policy(io, None).await
+}
+
+pub async fn run_with_policy(
+    mut io: impl AsyncRead + AsyncWrite + Unpin,
+    local: Option<&crate::bridge::Hub>,
+) -> Result<()> {
     let activation = Packet::read(&mut io, 4096).await?;
     ensure!(activation.kind() == Kind::Activate);
     let sid = activation.session;
@@ -146,10 +153,15 @@ pub async fn run(mut io: impl AsyncRead + AsyncWrite + Unpin) -> Result<()> {
                 worker.size = (msg.width, msg.height);
                 worker.started = true;
                 if worker.gate.start(msg.session, msg.epoch) {
-                    approval = Some((
-                        msg.session,
-                        Box::pin(timeout(Duration::from_secs(30), platform::confirm())),
-                    ));
+                    if local.is_some_and(|hub| hub.preapproved(msg.session)) {
+                        approval = None;
+                        worker.gate.consent(msg.session);
+                    } else {
+                        approval = Some((
+                            msg.session,
+                            Box::pin(timeout(Duration::from_secs(30), platform::confirm())),
+                        ));
+                    }
                 }
             }
             Kind::Pause | Kind::Stop => {

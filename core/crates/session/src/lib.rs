@@ -12,6 +12,7 @@ pub enum Command {
     Start {
         epoch: u32,
         desktop: Desktop,
+        username: String,
     },
     Capture {
         force: bool,

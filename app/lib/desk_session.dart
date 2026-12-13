@@ -14,9 +14,16 @@ part 'local_device.dart';
 typedef Json = Map<String, dynamic>;
 
 class DeskError implements Exception {
-  const DeskError(this.message, {this.status = 0, this.reason = ''});
+  const DeskError(
+    this.message, {
+    this.status = 0,
+    this.reason = '',
+    this.network = false,
+  });
   final String message, reason;
   final int status;
+  final bool network;
+  bool get transient => network || status >= 500;
 }
 
 const _invalid = DeskError('服务器响应格式无效，请检查服务器地址');
@@ -99,6 +106,10 @@ class DeskSession extends ChangeNotifier {
     ),
   );
   static const _key = 'desk.desktop.account.v1';
+  Json? _unattended;
+  Timer? _retryLogin;
+  bool _disposed = false;
+  Future<void> _storageQueue = Future.value();
   String _origin = '', _username = '', _access = '', _refresh = '';
   String get origin => _origin;
   String get username => _username;
@@ -167,32 +178,39 @@ class DeskSession extends ChangeNotifier {
     } on TlsException {
       throw const DeskError('无法验证服务器证书，请检查地址和系统信任设置');
     } on http.RequestAbortedException {
-      throw const DeskError('连接超时，请检查网络后重试');
+      throw const DeskError('连接超时，请检查网络后重试', network: true);
     } on IOException {
-      throw const DeskError('网络连接中断，请重试');
+      throw const DeskError('网络连接中断，请重试', network: true);
     } on http.ClientException {
-      throw const DeskError('无法连接服务器，请检查网络和服务器地址');
+      throw const DeskError('无法连接服务器，请检查网络和服务器地址', network: true);
     } finally {
       timeout.cancel();
     }
   }
 
-  Future<void> _save() async {
+  // Serialize policy edits with token rotation. A late refresh write must
+  // never restore the previous unattended setting or overwrite a logout.
+  Future<bool> _save({bool revoke = false}) {
     final clearing = _refresh.isEmpty;
+    final record = jsonEncode({
+      'origin': _origin,
+      'username': _username,
+      if (!clearing) 'refresh': _refresh,
+      if (!clearing) 'unattended': ?_unattended,
+    });
+    final result = _storageQueue.then((_) => _write(record, clearing, revoke));
+    _storageQueue = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
+  Future<bool> _write(String record, bool clearing, bool revoke) async {
     try {
-      // One write binds the credential and the origin across a restart.
-      await _storage.write(
-        key: _key,
-        value: jsonEncode({
-          'origin': _origin,
-          'username': _username,
-          if (_refresh.isNotEmpty) 'refresh': _refresh,
-        }),
-      );
+      await _storage.write(key: _key, value: record);
+      return true;
     } on Exception {
-      if (!clearing) {
+      if (!clearing && !revoke) {
         warning = '系统凭据存储不可用，登录状态只保留到本次退出';
-        return;
+        return false;
       }
       // Dropping the whole record is preferable to restoring a stale login.
       try {
@@ -200,6 +218,7 @@ class DeskSession extends ChangeNotifier {
       } on Exception {
         warning = [?warning, '无法清除本机登录凭据，重新启动后可能自动登录'].join('。');
       }
+      return false;
     }
   }
 
@@ -214,11 +233,41 @@ class DeskSession extends ChangeNotifier {
       if (data['refresh'] == null) return;
       _username = _field(data, 'username');
       _refresh = _field(data, 'refresh');
+      final policy = data['unattended'];
+      _unattended = policy is Json ? policy : null;
     } on Exception {
       warning = '无法读取系统凭据，请重新登录';
       return;
     }
-    await _rotate();
+    await _resume();
+  }
+
+  // The OS can open Desk at login before the network is ready. Only retry
+  // a saved unattended refresh, never a password, TOTP or rejected login.
+  Future<void> _resume() async {
+    try {
+      await _rotate();
+    } on DeskError catch (e) {
+      if (_disposed ||
+          _leaving ||
+          _unattended?['useServerPolicy'] != true ||
+          _refresh.isEmpty ||
+          !e.transient) {
+        rethrow;
+      }
+      _retryLogin?.cancel();
+      _retryLogin = Timer(const Duration(seconds: 15), () async {
+        try {
+          await _resume();
+        } on DeskError catch (e) {
+          if (!_disposed) {
+            warning = e.message;
+            notifyListeners();
+          }
+        }
+      });
+      throw const DeskError('网络暂不可用，无人值守将在 15 秒后重试登录');
+    }
   }
 
   Future<void> login(String server, String name, String password) async {
@@ -226,9 +275,11 @@ class DeskSession extends ChangeNotifier {
       throw const DeskError('请先退出当前账号');
     }
     final next = serverOrigin(server);
+    _retryLogin?.cancel();
     // A previous restore may have failed before the old token was rotated.
     // Never carry that credential into a new login attempt.
     _refresh = '';
+    _unattended = null;
     _origin = next;
     _username = name.trim().toLowerCase();
     if (_username.isEmpty || password.isEmpty) {
@@ -275,6 +326,7 @@ class DeskSession extends ChangeNotifier {
   }
 
   Future<void> _accept(Json data) async {
+    if (_disposed) return;
     final entering = !signedIn;
     final access = _field(data, 'accessToken');
     _refresh = _field(data, 'refreshToken');
@@ -284,6 +336,7 @@ class DeskSession extends ChangeNotifier {
     _renewAt = _now().add(const Duration(minutes: 14));
     warning = null;
     await _save();
+    if (_disposed) return;
     if (entering && signedIn) localDevice?._start(this);
     if (!_leaving) notifyListeners();
   }
@@ -297,7 +350,7 @@ class DeskSession extends ChangeNotifier {
     try {
       await _accept(await _request('auth/refresh', body: _exchange));
     } on DeskError catch (e) {
-      if (e.status != 401) rethrow;
+      if (e.status != 401 || _disposed) rethrow;
       await _forget(_expired.message);
       throw _expired;
     }
@@ -307,9 +360,10 @@ class DeskSession extends ChangeNotifier {
     localDevice?.stop();
     _generation++;
     _access = _refresh = '';
+    _unattended = null;
     warning = message;
     await _save();
-    if (!_leaving) notifyListeners();
+    if (!_leaving && !_disposed) notifyListeners();
   }
 
   Future<void> logout({String? nextOrigin}) =>
@@ -317,6 +371,7 @@ class DeskSession extends ChangeNotifier {
           .whenComplete(() => _logoutTask = null);
 
   Future<void> _logout(String? nextOrigin) async {
+    _retryLogin?.cancel();
     final next = nextOrigin == null ? null : serverOrigin(nextOrigin);
     localDevice?.stop();
     String? message;
@@ -420,6 +475,8 @@ class DeskSession extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
+    _retryLogin?.cancel();
     localDevice?.dispose();
     _client.close();
     super.dispose();

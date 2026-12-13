@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'design.dart';
 import 'desk_session.dart';
+import 'remote_mode_dialog.dart';
 
 class LocalDeviceCard extends StatelessWidget {
   const LocalDeviceCard({
@@ -15,11 +16,13 @@ class LocalDeviceCard extends StatelessWidget {
 
   String get _description {
     if (device.error != null) return device.error!;
-    if (device.changing) return device.allowed ? '正在关闭远程控制…' : '正在开启远程控制…';
+    if (device.modeError != null) return device.modeError!;
+    if (device.changing) return '正在更新远控模式…';
     switch (device.state) {
       case '':
         return '正在登记本机…';
       case 'pending':
+        if (device.unattended) return '等待管理员审批。通过审批前无法连接本机。';
         if (!device.online) return '尚未连上服务器，请检查网络。管理员审批通过后，每次连接仍需本机确认。';
         return '等待管理员审批。审批通过后，每次连接仍需在本机确认。';
       case 'disabled':
@@ -30,11 +33,13 @@ class LocalDeviceCard extends StatelessWidget {
         if (!device.online) return '正在重新连接服务器，暂时无法接收远程连接。';
         if (!device.allowed) return '开启后，仅已获授权的用户可请求连接，每次连接都需在本机确认。';
         return switch (device.worker) {
+          'ready' when device.unattended =>
+            '后台授权的账号无需本机确认即可连接。重启后自动恢复，关闭开关可停用。',
           'ready' => '每次连接都需在本机确认。关闭开关会断开当前远程连接。',
           'REASON_PERMISSION_NOT_GRANTED' =>
             '请在「系统设置 → 隐私与安全性」中补齐权限。如已开启，请重启客户端。',
           'REASON_UNSUPPORTED_ENVIRONMENT' => '当前桌面环境不支持远程控制。',
-          _ => '桌面暂不可用，请检查系统权限。每次连接都需在本机确认。',
+          _ => '桌面暂不可用，请检查锁屏状态和系统权限。',
         };
       default:
         return '本机暂时无法接受远程连接，请检查服务器状态。';
@@ -148,17 +153,35 @@ class LocalDeviceCard extends StatelessWidget {
                   control,
                 ],
               ),
-            if (device.showMacPermissions) ...[
-              const SizedBox(height: 6),
-              Wrap(
-                spacing: 8,
-                runSpacing: 4,
-                children: [
+            Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Tooltip(
+                  message: '设置远控模式',
+                  child: TextButton.icon(
+                    onPressed:
+                        device.canToggle && device.connectedUsername == null
+                        ? () => showDialog<void>(
+                            context: context,
+                            builder: (_) => RemoteModeDialog(device: device),
+                          )
+                        : null,
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    icon: const Icon(Icons.tune_rounded, size: 17),
+                    label: Text('模式 · ${RemoteMode.of(device).label}'),
+                  ),
+                ),
+                if (device.showMacPermissions) ...[
                   _permission('屏幕录制', device.macosScreenRecording),
                   _permission('辅助功能', device.macosAccessibility),
                 ],
-              ),
-            ],
+              ],
+            ),
             const SizedBox(height: 6),
             Row(
               children: [
@@ -167,7 +190,7 @@ class LocalDeviceCard extends StatelessWidget {
                     _description,
                     style: TextStyle(
                       fontSize: 13,
-                      color: device.error == null
+                      color: device.error == null && device.modeError == null
                           ? muted
                           : const Color(0xff894018),
                     ),

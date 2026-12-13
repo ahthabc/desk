@@ -4,6 +4,7 @@
 
 #include "desk_texture.h"
 #include "flutter/generated_plugin_registrant.h"
+#include "login_startup.h"
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -27,6 +28,7 @@ bool FlutterWindow::OnCreate() {
   }
   RegisterPlugins(flutter_controller_->engine());
   RegisterDeskTextures(flutter_controller_->engine());
+  RegisterLoginStartup(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {

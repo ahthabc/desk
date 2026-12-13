@@ -34,6 +34,10 @@ enum Request {
     },
     Allow {
         value: bool,
+        #[serde(default)]
+        unattended: bool,
+        #[serde(rename = "requestId")]
+        request_id: Option<u64>,
     },
     Stop,
 }
@@ -111,12 +115,12 @@ pub fn run() -> Result<()> {
 
 type Commands = mpsc::Receiver<Result<Request>>;
 
-fn report(tx: &SyncSender<String>, snapshot: Snapshot<'_>) -> Result<()> {
+fn report(tx: &SyncSender<String>, snapshot: &Snapshot<'_>) -> Result<()> {
     #[derive(serde::Serialize)]
     struct Status<'a> {
         event: &'static str,
         #[serde(flatten)]
-        data: Snapshot<'a>,
+        data: &'a Snapshot<'a>,
     }
     tx.try_send(serde_json::to_string(&Status {
         event: "status",
@@ -136,7 +140,7 @@ async fn connect(id: Identity, commands: Commands, tx: SyncSender<String>) -> Re
     tokio::select! {
         result = desk_session::run_device(device, signal, name.clone(), hub.clone()) => {
             result?;
-            report(&tx, hub.snapshot(initial))
+            report(&tx, &hub.snapshot(initial))
         }
         result = supervise(&hub, initial, commands, &tx, || local_worker(&hub)) => result,
     }
@@ -147,7 +151,7 @@ async fn local_worker(hub: &Hub) {
         let (server, client) = tokio::io::duplex(64 << 10);
         tokio::select! {
             _ = hub.bridge(server, desk_capture::session_id) => {}
-            _ = worker::run(client) => hub.detach(),
+            _ = worker::run_with_policy(client, Some(hub)) => hub.detach(),
         }
         sleep(Duration::from_secs(2)).await;
     }
@@ -172,16 +176,18 @@ async fn supervise<F: Future<Output = ()>>(
             task = None;
         }
         let snapshot = hub.snapshot(initial);
-        if previous != Some(snapshot) || Instant::now() >= next {
-            report(tx, snapshot)?;
+        if previous.as_ref() != Some(&snapshot) || Instant::now() >= next {
+            report(tx, &snapshot)?;
             previous = Some(snapshot);
             next = Instant::now() + Duration::from_secs(1);
         }
         tokio::select! {
             biased;
             request = commands.recv() => match request.transpose()? {
-                Some(Request::Allow { value }) => {
-                    hub.allow(value);
+                Some(Request::Allow { value, unattended, request_id }) => {
+                    if hub.configure(value, unattended, request_id) {
+                        task = None;
+                    }
                     previous = None;
                 }
                 Some(Request::Stop) | None => return Ok(()),
@@ -260,14 +266,14 @@ mod tests {
         assert_eq!(
             initial,
             json!({"event":"status", "state":"active", "online":false,
-            "allowed":false, "worker":"offline",
+            "allowed":false, "worker":"offline", "unattended":false, "connectedUsername":null,
             "macosScreenRecording":null, "macosAccessibility":null})
         );
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(poll().is_pending());
         assert_eq!(next(), initial);
 
-        send.try_send(Ok(Request::Allow { value: true }))?;
+        send.try_send(read(&mut b"{\"op\":\"allow\",\"value\":true}\n".as_slice()))?;
         assert!(poll().is_pending() && !running.get());
         assert_eq!(next()["allowed"], true);
         hub.signal(Some(DeviceState::Pending));
@@ -277,10 +283,26 @@ mod tests {
         assert!(poll().is_pending() && running.get());
         assert_eq!(next()["online"], true);
 
-        send.try_send(Ok(Request::Allow { value: false }))?;
+        // 开关值不变，切换模式也必须销毁旧 worker 并回报请求编号。
+        let line = json!({"op":"allow","value":true,"unattended":true,"requestId":9});
+        send.try_send(read(&mut format!("{line}\n").as_bytes()))?;
+        assert!(poll().is_pending() && running.get());
+        let ack = next();
+        assert_eq!(ack["unattended"], true);
+        assert_eq!(ack["requestId"], 9);
+        send.try_send(read(
+            &mut b"{\"op\":\"allow\",\"value\":false}\n".as_slice(),
+        ))?;
         assert!(poll().is_pending() && !running.get());
-        assert_eq!(next()["allowed"], false);
-        send.try_send(Ok(Request::Allow { value: true }))?;
+        let off = next();
+        assert_eq!(off["allowed"], false);
+        assert_eq!(off["unattended"], false);
+        assert!(off.get("requestId").is_none());
+        send.try_send(Ok(Request::Allow {
+            value: true,
+            unattended: false,
+            request_id: None,
+        }))?;
         assert!(poll().is_pending() && running.get());
         hub.signal(None);
         assert!(poll().is_pending() && !running.get());
@@ -297,12 +319,12 @@ mod tests {
         let hub = Hub::companion();
         let (tx, events) = sync_channel(2);
         hub.signal(Some(DeviceState::Active));
-        hub.allow(true);
+        hub.configure(true, false, None);
         hub.rejected(AuthRejectReason::Disabled);
-        hub.allow(true); // 认证被拒时，即使此前的命令延迟到达，也不能再次开启。
-        report(&tx, hub.snapshot("pending"))?;
+        hub.configure(true, false, None); // 认证被拒时，即使此前的命令延迟到达，也不能再次开启。
+        report(&tx, &hub.snapshot("pending"))?;
         hub.deleted();
-        report(&tx, hub.snapshot("pending"))?;
+        report(&tx, &hub.snapshot("pending"))?;
         for state in ["disabled", "deleted"] {
             let msg: Value = serde_json::from_str(&events.try_recv()?)?;
             assert_eq!(msg["state"], state);

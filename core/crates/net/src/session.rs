@@ -202,9 +202,11 @@ impl Device {
     ) -> Result<Link> {
         self.accept_notified(wire, req, desktop, advertise, None, |_| None)
             .await
+            .map(|(link, _)| link)
     }
 
     /// 与已建立会话共享报告时钟、审计 FIFO。回调返回下一个待发送的事件。
+    /// 仅在握手成功后返回已验签票据上的主控账号，供被控端本地显示。
     pub async fn accept_notified(
         &mut self,
         wire: &mut Wire,
@@ -213,7 +215,7 @@ impl Device {
         advertise: impl Fn(&str) -> bool,
         reports: Option<&mut Interval>,
         mut notify: impl FnMut(HandshakeNotice) -> Option<SessionEvent>,
-    ) -> Result<Link> {
+    ) -> Result<(Link, String)> {
         let (base, at) = self.clock.context("device has not authenticated")?;
         let now = base.saturating_add(at.elapsed().as_millis() as i64);
         // 上层尚未取走断线通知时，新请求也不能卡在旧名额上。
@@ -235,6 +237,12 @@ impl Device {
                 return Err(Rejected(reason).into());
             }
         };
+        let username =
+            if ticket.username.trim().is_empty() || ticket.username.chars().any(char::is_control) {
+                ticket.user_id.clone()
+            } else {
+                ticket.username.clone()
+            };
         let mut pending = Pending {
             device: self,
             reports,
@@ -265,7 +273,7 @@ impl Device {
         };
         pending.device.active = Some(link.channel.connection.clone());
         pending.committed = true;
-        Ok(link)
+        Ok((link, username))
     }
 }
 

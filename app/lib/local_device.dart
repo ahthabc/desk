@@ -2,6 +2,7 @@ part of 'desk_session.dart';
 
 const _legacyServer = DeskError('服务器不支持客户端登记', status: 404);
 final _hexKey = RegExp(r'^[0-9a-f]{64}$');
+final _accountId = RegExp(r'^[0-9a-f]{32}$');
 
 String _deviceText(String raw, int limit) {
   final text = raw.trim();
@@ -35,8 +36,16 @@ class LocalDevice extends ChangeNotifier {
   Process? _process;
   StreamIterator<String>? _events;
   int _run = 0;
-  bool? _requested;
-  Timer? _ack;
+  DeskSession? _session;
+  String _signer = '';
+  bool _busy = false, _supportsModes = false;
+  int _requestId = 0;
+  Completer<bool>? _pending;
+  bool _target = false;
+  bool _targetUnattended = false;
+  Timer? _ack, _retry;
+  bool unattended = false;
+  String? modeError, connectedUsername;
   String name = '', id = '', state = '', worker = '';
   String? error;
   bool online = false, allowed = false;
@@ -44,7 +53,7 @@ class LocalDevice extends ChangeNotifier {
 
   bool get showMacPermissions => defaultTargetPlatform == TargetPlatform.macOS;
 
-  bool get changing => _requested != null;
+  bool get changing => _busy;
   bool get canToggle => !changing && (state == 'active' || state == 'pending');
   bool get registering => state.isEmpty && error == null;
 
@@ -158,7 +167,9 @@ class LocalDevice extends ChangeNotifier {
   Future<void> _start(DeskSession session) async {
     _shutdown();
     final run = _run;
+    _session = session;
     state = '';
+    modeError = null;
     error = null;
     final origin = session.origin;
     final key =
@@ -195,7 +206,9 @@ class LocalDevice extends ChangeNotifier {
       );
       if (run != _run || !session.signedIn) return;
       id = receipt['deviceId'];
+      _signer = receipt['ticketPublicKey'];
       if (receipt['state'] == 'disabled') {
+        _forgetPolicy(session);
         state = 'disabled';
         _shutdown();
         notifyListeners();
@@ -204,6 +217,7 @@ class LocalDevice extends ChangeNotifier {
       process.stdin.writeln(
         jsonEncode({'op': 'start', 'server': origin, ...receipt}),
       );
+      var restore = session._unattended != null;
       while (run == _run) {
         final status = await _next(events);
         if (run != _run) return;
@@ -215,11 +229,26 @@ class LocalDevice extends ChangeNotifier {
         // Older helpers and workers that have not checked yet report no value.
         final screen = status['macosScreenRecording'] as bool?;
         final accessibility = status['macosAccessibility'] as bool?;
-        if (_requested == nextAllowed) {
-          _requested = null;
+        _supportsModes = status['unattended'] is bool;
+        final nextUnattended = nextAllowed && status['unattended'] == true;
+        final connected = status['connectedUsername'] as String?;
+        final pending = _pending;
+        final matching =
+            pending != null &&
+            (!_targetUnattended
+                ? nextAllowed == _target && !nextUnattended
+                : status['requestId'] == _requestId);
+        if (matching) {
           _ack?.cancel();
+          _pending = null;
+          final ok =
+              nextAllowed == _target && nextUnattended == _targetUnattended;
+          pending.complete(ok);
         }
-        if (state == nextState &&
+        if (!matching &&
+            state == nextState &&
+            connectedUsername == connected &&
+            unattended == nextUnattended &&
             worker == nextWorker &&
             macosScreenRecording == screen &&
             macosAccessibility == accessibility &&
@@ -233,26 +262,158 @@ class LocalDevice extends ChangeNotifier {
         macosAccessibility = accessibility;
         online = nextOnline;
         allowed = nextAllowed;
-        if (state == 'deleted' || state == 'disabled') _shutdown();
+        unattended = nextUnattended;
+        connectedUsername = connected;
+        if (state == 'deleted' || state == 'disabled' || state == 'rejected') {
+          _forgetPolicy(session);
+          _shutdown();
+        } else if (restore && online && state == 'active') {
+          restore = false;
+          final policy = session._unattended;
+          if (policy != null && !changing && !allowed) {
+            unawaited(_change(true, automatic: true, restore: policy));
+          }
+        }
         notifyListeners();
       }
     } on DeskError catch (e) {
-      if (run == _run) _fail(e.status == 409 ? '本机登记已失效，请联系管理员' : e.message);
+      if (run != _run) return;
+      if (session._unattended != null && e.transient) {
+        _fail('本机连接暂不可用，15 秒后重试');
+        _retry = Timer(const Duration(seconds: 15), () => retry(session));
+      } else {
+        _fail(e.status == 409 ? '本机登记已失效，请联系管理员' : e.message);
+      }
     } catch (_) {
       if (run == _run) _fail('无法启动或连接本机服务，请检查客户端安装');
     }
   }
 
+  Future<String> _currentUserId() async {
+    final session = _session;
+    final run = _run;
+    if (session == null || !session.signedIn) throw _expired;
+    final data = await session._authorized('user/info', session._generation);
+    if (run != _run) throw _expired;
+    final uid = _field(data, 'id');
+    if (!_accountId.hasMatch(uid) || data['username'] != session.username) {
+      throw const DeskError('当前账号信息不一致，请重新登录');
+    }
+    return uid;
+  }
+
+  void _forgetPolicy(DeskSession session) {
+    if (session._unattended == null) return;
+    session._unattended = null;
+    unawaited(session._save(revoke: true));
+  }
+
   void allow(bool value) {
-    if (!canToggle || value == allowed || _process == null) return;
-    _requested = value;
+    if (value == allowed && !unattended && _session?._unattended == null) {
+      return;
+    }
+    unawaited(_change(value));
+  }
+
+  Future<void> setUnattended() => _change(true, automatic: true);
+
+  Future<void> _change(
+    bool value, {
+    bool automatic = false,
+    Json? restore,
+  }) async {
+    final session = _session;
+    final run = _run;
+    if (session == null || !canToggle || _process == null) return;
+    if (automatic && unattended) return;
+    _busy = true;
+    modeError = null;
+    notifyListeners();
+    var sent = false;
     try {
-      _process!.stdin.writeln(jsonEncode({'op': 'allow', 'value': value}));
+      String? owner;
+      if (automatic) {
+        if (!_supportsModes) throw const DeskError('请更新本机设备进程后再使用无人值守');
+        void checkLocal() {
+          if (state != 'active' || !online || connectedUsername != null) {
+            throw const DeskError('请在设备已审批、在线且无人连接时设置无人值守');
+          }
+        }
+
+        checkLocal();
+        owner = await _currentUserId();
+        if (run != _run) return;
+        checkLocal();
+        if (restore != null &&
+            (restore['useServerPolicy'] != true ||
+                restore['owner'] != owner ||
+                restore['device'] != id ||
+                restore['signer'] != _signer ||
+                restore['origin'] != session.origin)) {
+          throw const DeskError('账号、设备或服务器身份已变化，需重新设置无人值守');
+        }
+      }
+      // Stop immediately on revocation, without waiting for the keychain.
+      final changed = _command(value, automatic);
+      sent = true;
+      var cleared = true;
+      if (restore == null && session._unattended != null) {
+        session._unattended = null;
+        cleared = await session._save(revoke: true);
+      }
+      final accepted = await changed;
+      if (run != _run) return;
+      if (!cleared) throw const DeskError('无法更新本机凭据，请退出登录并核对系统凭据库');
+      if (!accepted) throw const DeskError('本机拒绝了模式变更，请确认会话已结束');
+      if (automatic && restore == null) {
+        session._unattended = {
+          'owner': owner,
+          'origin': session.origin,
+          'device': id,
+          'signer': _signer,
+          'useServerPolicy': true,
+        };
+        if (!await session._save()) throw const DeskError('无法保存无人值守设置，已停止远控');
+      }
+    } on DeskError catch (e) {
+      if (run != _run) return;
+      modeError = e.message;
+      if (restore != null && !sent && (e.transient || !online)) {
+        modeError = '无法核对账号，无人值守将在 15 秒后重试';
+        _retry = Timer(const Duration(seconds: 15), () {
+          if (run == _run && !allowed && session._unattended == restore) {
+            unawaited(_change(true, automatic: true, restore: restore));
+          }
+        });
+      } else if (restore != null || sent) {
+        _forgetPolicy(session);
+        if (allowed) await _command(false, false);
+      }
+    } finally {
+      if (run == _run) {
+        _busy = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<bool> _command(bool value, bool automatic) {
+    final result = _pending = Completer<bool>();
+    _target = value;
+    _targetUnattended = automatic;
+    try {
+      _process!.stdin.writeln(
+        jsonEncode({
+          'op': 'allow',
+          'value': value,
+          if (automatic) ...{'unattended': true, 'requestId': ++_requestId},
+        }),
+      );
       _ack = Timer(const Duration(seconds: 5), () => _fail('本机服务未响应，已停止远程控制'));
-      notifyListeners();
     } catch (_) {
       _fail('本机服务已停止');
     }
+    return result.future;
   }
 
   void _fail(String message) {
@@ -264,8 +425,14 @@ class LocalDevice extends ChangeNotifier {
 
   void _shutdown() {
     _run++;
+    _retry?.cancel();
     _ack?.cancel();
-    _requested = null;
+    _session = null;
+    _busy = _supportsModes = unattended = false;
+    _pending?.complete(false);
+    _pending = null;
+    _targetUnattended = false;
+    connectedUsername = null;
     online = allowed = false;
     worker = '';
     macosScreenRecording = macosAccessibility = null;

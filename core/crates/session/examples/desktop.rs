@@ -164,7 +164,7 @@ impl Backend for Fake {
             s.last_action = Some(Instant::now());
         }
         match cmd {
-            Command::Start { epoch, desktop } => {
+            Command::Start { epoch, desktop, .. } => {
                 ensure!(desktop.session == 1 && desktop.worker == 1);
                 s.epoch = epoch;
                 s.started = true;

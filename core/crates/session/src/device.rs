@@ -173,7 +173,7 @@ impl<B: Backend + 'static> Runtime<B> {
                 },
             )
             .await;
-        let link = match result {
+        let (link, username) = match result {
             Ok(link) => link,
             Err(e) => {
                 let reason = e
@@ -210,7 +210,8 @@ impl<B: Backend + 'static> Runtime<B> {
             link.channel.ack.permission(),
             confirmed,
         );
-        self.media.spawn(stream::serve(link, backend, gate, rx));
+        self.media
+            .spawn(stream::serve(link, username, backend, gate, rx));
         self.active = Some(live);
         Ok(())
     }

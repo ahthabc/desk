@@ -45,6 +45,9 @@ class _Agent implements Process {
   String state = 'pending';
   bool allowed = false;
   bool acknowledge = true;
+  bool unattended = false;
+  int? requestId;
+  String? connected;
 
   void _send(Json event) => _output.add(utf8.encode('${jsonEncode(event)}\n'));
 
@@ -58,6 +61,9 @@ class _Agent implements Process {
     'state': state,
     'online': online ?? state == 'active',
     'allowed': allowed,
+    'unattended': unattended,
+    'requestId': ?requestId,
+    'connectedUsername': ?connected,
     'worker': worker,
     'macosScreenRecording': ?screen,
     'macosAccessibility': ?ax,
@@ -74,6 +80,8 @@ class _Agent implements Process {
         status();
       case 'allow':
         allowed = data['value'];
+        unattended = data['unattended'] == true;
+        requestId = data['requestId'];
         if (acknowledge) status();
       case 'stop':
         _output.close();
@@ -115,6 +123,113 @@ void main() {
     await account.login(server, 'sam', 'pw');
     await tester.pump();
   }
+
+  testWidgets(
+    'unattended is opt-in, survives refresh, requires a live matching identity and can be revoked',
+    (tester) async {
+      final owner = 'a' * 32, guest = 'b' * 32;
+      var ownerId = owner;
+      Future<http.Response> serve(http.Request r) async => switch (r.url.path) {
+        '/api/auth/login' => reply(tokens),
+        '/api/auth/refresh' => reply(rotated),
+        '/api/client/register-device' => reply({
+          ..._receipt,
+          'state': 'active',
+        }),
+        '/api/user/info' => reply({'username': 'sam', 'id': ownerId}),
+        '/api/auth/logout' => reply({}),
+        _ => fail(r.url.path),
+      };
+      Future<void> restart() async {
+        local.stop();
+        install(serve);
+        await account.restore();
+        await tester.pump();
+      }
+
+      install(serve);
+      await login(tester);
+      expect(local.allowed, isFalse);
+      helpers.single.status(online: false);
+      await tester.pump();
+      await local.setUnattended();
+      expect(local.modeError, isNotNull);
+      expect(local.allowed, isFalse);
+      helpers.single.status();
+      await tester.pump();
+      await local.setUnattended();
+      await tester.pump();
+      expect(local.unattended, isTrue);
+      await restart();
+      expect(local.unattended, isTrue);
+      expect(helpers.single.commands.last['unattended'], isTrue);
+      helpers.single.connected = 'sam';
+      helpers.single.status();
+      await tester.pump();
+      expect(local.connectedUsername, 'sam');
+      final count = helpers.single.commands.length;
+      await local.setUnattended();
+      expect(helpers.single.commands.length, count);
+      local.allow(false);
+      await tester.pump();
+      expect(local.allowed, isFalse);
+      await restart();
+      expect(local.unattended, isFalse);
+      await local.setUnattended();
+      await tester.pump();
+      ownerId = guest;
+      await restart();
+      expect(local.allowed, isFalse);
+      expect(local.modeError, isNotNull);
+      await account.logout();
+      await login(tester);
+      expect(local.allowed, isFalse);
+      local.stop();
+    },
+  );
+
+  testWidgets(
+    'unattended login waits for the network and rechecks the owner after boot',
+    (tester) async {
+      var offline = false;
+      var refreshes = 0;
+      Future<http.Response> serve(http.Request r) async {
+        if (r.url.path == '/api/auth/refresh') {
+          refreshes++;
+          if (offline) throw const SocketException('offline');
+          return reply(rotated);
+        }
+        return switch (r.url.path) {
+          '/api/auth/login' => reply(tokens),
+          '/api/client/register-device' => reply({
+            ..._receipt,
+            'state': 'active',
+          }),
+          '/api/user/info' => reply({'username': 'sam', 'id': 'a' * 32}),
+          '/api/auth/logout' => reply({}),
+          _ => fail(r.url.path),
+        };
+      }
+
+      install(serve);
+      await login(tester);
+      await local.setUnattended();
+      expect(local.unattended, isTrue);
+      local.stop();
+      install(serve);
+      offline = true;
+      await expectLater(account.restore(), throwsA(isA<DeskError>()));
+      expect(helpers, isEmpty);
+      offline = false;
+      await tester.pump(const Duration(seconds: 16));
+      expect(refreshes, 2);
+      expect(local.unattended, isTrue);
+      await account.logout();
+      await login(tester);
+      expect(local.allowed, isFalse);
+      local.stop();
+    },
+  );
 
   testWidgets(
     'login starts a private helper per server, refresh leaves it running, logout stops it immediately',

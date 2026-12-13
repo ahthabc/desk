@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'design.dart';
 import 'desk_session.dart';
 import 'local_device_card.dart';
+import 'login_startup.dart';
 import 'remote.dart';
 import 'remote_view.dart';
 
@@ -188,7 +189,8 @@ class _WorkspaceState extends State<Workspace> {
           // Leave room for the empty/error view even on short windows.
           final height =
               (bounds.maxWidth < 470 ? 496.0 : 430.0) +
-              (local.showMacPermissions
+              48 +
+              (local.showMacPermissions && bounds.maxWidth < 460
                   ? (bounds.maxWidth < 300 ? 68 : 36)
                   : 0) +
               (widget.account.warning == null ? 0 : 80);
@@ -358,6 +360,59 @@ class _WorkspaceState extends State<Workspace> {
 
   @override
   Widget build(BuildContext context) {
+    final local = widget.account.localDevice;
+    final body = _body(context);
+    if (local == null) return body;
+    // Keep the incoming session indicator reachable on Settings and while
+    // this computer is also controlling a second device.
+    return ListenableBuilder(
+      listenable: local,
+      child: body,
+      builder: (context, child) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (local.connectedUsername case final user?)
+            Material(
+              color: const Color(0xfffff3e4),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 4,
+                ),
+                child: Row(
+                  children: [
+                    const Icon(
+                      Icons.screen_share_outlined,
+                      color: Color(0xff894018),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '正在远程访问本机 · $user',
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: Color(0xff783812),
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: local.canToggle
+                          ? () => local.allow(false)
+                          : null,
+                      child: const Text('断开并关闭远控'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          Expanded(child: child!),
+        ],
+      ),
+    );
+  }
+
+  Widget _body(BuildContext context) {
     if (_remote != null) {
       final device = _selected!;
       return RemoteView(
@@ -540,7 +595,6 @@ class _SettingsState extends State<_Settings> {
   late final _server = TextEditingController(text: widget.account.origin);
   bool _busy = false;
   String? _error;
-
   @override
   void dispose() {
     _server.dispose();
@@ -607,7 +661,7 @@ class _SettingsState extends State<_Settings> {
               if (widget.account.localDevice != null) ...[
                 const SizedBox(height: 8),
                 const Text(
-                  '远控开关仅管理本次登录登记的设备。管理员另行入网的系统服务由管理员管理。',
+                  '本机远控模式仅管理客户端登记的设备。管理员另行入网的系统服务由管理员管理。',
                   style: TextStyle(fontSize: 13, color: muted),
                 ),
               ],
@@ -630,6 +684,15 @@ class _SettingsState extends State<_Settings> {
                   ),
                 ],
               ),
+              if (widget.account.localDevice case final local?) ...[
+                const Divider(height: 32),
+                ListenableBuilder(
+                  listenable: local,
+                  builder: (context, _) => LoginStartupSetting(
+                    enabled: !_busy && local.connectedUsername == null,
+                  ),
+                ),
+              ],
             ],
           ),
         ),
