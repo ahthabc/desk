@@ -14,7 +14,9 @@ from xml.etree import ElementTree
 import build_linux
 import build_macos
 import build_windows
-from package import HERE, copy_bundle, output, parse_args, run
+from package import HERE, copy_bundle, copy_file, output, parse_args, run, verify_vpx_notice
+
+NOTICE = HERE.parent / "app/licenses/libvpx.txt"
 
 
 class PackageTest(unittest.TestCase):
@@ -29,6 +31,13 @@ class PackageTest(unittest.TestCase):
         self.out = self.root / "build dir"
         self.args = ["--app", str(self.app), "--agent", str(self.agent),
                      "--out", str(self.out), "--version", "0.1.0"]
+
+    def test_libvpx_notice(self):
+        verify_vpx_notice(NOTICE)
+        old = self.app / "libvpx.txt"
+        old.write_bytes(NOTICE.read_bytes().split(b"Additional IP Rights Grant")[0])
+        with self.assertRaisesRegex(ValueError, "libvpx"):
+            verify_vpx_notice(old)
 
     def test_explicit_mode(self):
         for flags in ([], ["--rel"], ["--release", "--development"],
@@ -94,6 +103,7 @@ class PackageTest(unittest.TestCase):
         shutil.copy(self.app / "desk-app.exe", self.agent)
         (self.app / "data").mkdir()
         (self.app / "data/sample").write_bytes(b"test")
+        copy_file(NOTICE, self.app / "libvpx.txt")
         run(sys.executable, HERE / "package.py", "windows", *self.args, "--development")
         self.assertEqual(len(list(self.out.glob("*.msi"))), 1)
 
@@ -117,6 +127,7 @@ class PackageTest(unittest.TestCase):
         shutil.copy(self.agent, self.app / "desk-app")
         (self.app / "data").mkdir()
         shutil.copy(HERE.parent / "app/assets/desk.png", self.app / "data/desk.png")
+        copy_file(NOTICE, self.app / "data/libvpx.txt")
         self.compile(self.app / "lib/libdesk_ffi.so", "-shared", "-fPIC")
         run("desktop-file-validate", HERE / "linux/desk-app.desktop")
         run(sys.executable, HERE / "package.py", "linux", *self.args, "--development")
@@ -134,6 +145,7 @@ class PackageTest(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "darwin", "macOS only")
     def test_pkg(self):
         contents = self.app / "Contents"
+        copy_file(NOTICE, contents / "Resources/libvpx.txt")
         self.compile(contents / "MacOS/desk-app")
         props = dict(CFBundleIdentifier="com.desk.app", CFBundleName="Desk",
                      CFBundlePackageType="APPL", CFBundleExecutable="desk-app",

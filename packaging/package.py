@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build and inspect installers without installing or enrolling anything."""
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -24,6 +25,14 @@ def output(*args, **kwargs):
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def verify_vpx_notice(path):
+    # Upstream libvpx v1.12.0 and v1.17.0: LICENSE followed by PATENTS.
+    digest = "8c07db8c6f041dabebdf98f4daa11d919f511bff9d7c526a4bccb371239d296d"
+    require(path.is_file() and
+            hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest() == digest,
+            f"Missing or unexpected libvpx LICENSE and PATENTS in {path}. Rebuild the app bundle.")
 
 
 def setting(name):

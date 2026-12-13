@@ -3,7 +3,7 @@ from collections import Counter
 import hashlib
 import re
 
-from package import HERE, copy_bundle, copy_file, require, run, setting
+from package import HERE, copy_bundle, copy_file, require, run, setting, verify_vpx_notice
 
 
 def architecture(path):
@@ -40,6 +40,7 @@ def build(args, work, name):
     bundle = payload / "bundle"
     agent = payload / "desk-agent.exe"
     copy_bundle(args.app, bundle)
+    verify_vpx_notice(bundle / "libvpx.txt")
     copy_file(args.agent, agent)
     require(not (bundle / agent.name).exists() and (bundle / "desk_ffi.dll").is_file(),
             "Expected a bundle with desk_ffi.dll and a separate agent")

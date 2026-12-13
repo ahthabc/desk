@@ -1,7 +1,7 @@
 """Prepare a fixed-location app and its launchd jobs in one macOS product."""
 import plistlib
 import re
-from package import HERE, copy_bundle, copy_file, output, require, run, setting
+from package import HERE, copy_bundle, copy_file, output, require, run, setting, verify_vpx_notice
 
 APP = "Applications/desk-app.app"
 AGENT = APP + "/Contents/Helpers/desk-agent"
@@ -100,6 +100,7 @@ def build(args, work, name):
     expanded = work / "expanded"
     run("pkgutil", "--expand-full", pkg, expanded)
     payload = expanded / "client.pkg/Payload"
+    verify_vpx_notice(payload / APP / "Contents/Resources/libvpx.txt")
     require(vpx_link(payload / AGENT) == link, "Agent dependency mismatch")
     run("codesign", "--verify", "--deep", "--strict", payload / APP)
     for job in ("LaunchDaemons/com.desk.agent", "LaunchAgents/com.desk.worker"):

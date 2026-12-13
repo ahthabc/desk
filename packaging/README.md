@@ -2,6 +2,8 @@
 
 在目标系统、目标架构上使用 Python 3.9+。从仓库根目录运行，先按 [app 的构建说明](../app/README.md) 准备完整的 Flutter Release 目录和单独的 Rust `desk-agent`。两者应使用同一份源码、架构和 libvpx。版本使用三个数字段，升级时递增版本。
 
+[libvpx.txt](../app/licenses/libvpx.txt) 由上游 [LICENSE](https://github.com/webmproject/libvpx/blob/v1.17.0/LICENSE) 和 [PATENTS](https://github.com/webmproject/libvpx/blob/v1.17.0/PATENTS) 按顺序直接拼接。已核对 v1.12.0 与 v1.17.0 的两份原文一致。更新 libvpx 时，请按实际版本复核原文，若有变动，同步更新许可文件和 `package.py` 中的 SHA-256。打包时会核对 PKG、DEB 和 RPM 的解包内容，Windows 会检查应用目录中的许可文件并核对 MSI 解包后的文件哈希。旧构建若缺少专利授权文本，请重新构建应用。
+
 ## 本地开发包
 
 通常运行 `make package-client` 即可编译并打包到 `app/build/installers/`。以下命令用于直接打包已经准备好的构建产物。

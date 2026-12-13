@@ -3,7 +3,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
-from package import HERE, copy_bundle, copy_file, output, require, run
+from package import HERE, copy_bundle, copy_file, output, require, run, verify_vpx_notice
 
 LINUX = HERE / "linux"
 ICON = "usr/share/icons/hicolor/512x512/apps/desk.png"
@@ -90,6 +90,7 @@ def build(args, work, name):
         packages.append(make_deb(root, args.version, name))
     for package in packages:
         extracted = work / package.suffix[1:]
+        verify_vpx_notice(extracted / "usr/lib/desk/data/libvpx.txt")
         for path in (AGENT, APP, FFI, *ENTRIES, ICON):
             require((extracted / path).read_bytes() == (root / path).read_bytes(),
                     f"Unexpected content in {package.name}: {path}")
