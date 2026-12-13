@@ -85,3 +85,33 @@ test-client:
 	python3 -B app/tool/test_build.py
 	python3 -B packaging/test_package.py
 	sh server/scripts/test-client.sh
+
+.PHONY: test-desktop-timeout test-client-motion test-client-widget test-deb test-phase1
+
+test-desktop-timeout:
+	sh server/scripts/test-desktop.sh --offline-timeout
+
+test-client-motion:
+	sh server/scripts/test-client.sh --motion
+
+test-client-widget:
+	python3 -B app/tool/test_widget_session.py
+
+test-deb:
+	sh server/scripts/test-deb.sh "$(DEB)"
+
+# Run the automated acceptance suite sequentially, including the real 120 s lease.
+test-phase1:
+	$(MAKE) test
+	cd server && sh scripts/test-db.sh postgres && sh scripts/test-db.sh mysql
+	$(MAKE) test-control
+	$(MAKE) test-web
+	$(MAKE) test-web-e2e
+	$(MAKE) test-net
+	$(MAKE) test-nat
+	$(MAKE) test-desktop
+	$(MAKE) test-desktop-linux
+	$(MAKE) test-desktop-timeout
+	$(MAKE) test-client
+	$(MAKE) test-client-widget
+	$(MAKE) test-client-motion

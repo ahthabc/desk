@@ -122,6 +122,8 @@ class PackageTest(unittest.TestCase):
         run(sys.executable, HERE / "package.py", "linux", *self.args, "--development")
         deb, = self.out.glob("*.deb")
         rpm, = self.out.glob("*.rpm")
+        self.assertIn("fonts-wqy-microhei", output("dpkg-deb", "-f", deb, "Depends"))
+        self.assertIn("font(:lang=zh-cn)", output("rpm", "-qpR", rpm))
         self.assertIn("libvpx", output("dpkg-deb", "-f", deb, "Depends"))
         self.assertIn("libvpx.so", output("rpm", "-qpR", rpm))
         run("dpkg-deb", "--control", deb, self.root / "control")

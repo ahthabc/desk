@@ -40,13 +40,15 @@ python packaging/package.py windows --development --version 0.1.0 `
 
 ### Linux
 
-- 在对应发行版构建，默认同时产出 deb、rpm。可以指定 `--format deb` 或 `--format rpm`。需要 binutils，deb 需要 dpkg-dev，rpm 需要 rpmbuild、rpm2cpio 和 cpio。构建目录包含 `lib/libdesk_ffi.so` 和 `data/desk.png`。用系统动态库链接 libvpx，构建工具从 ELF 生成相关依赖。跨发行版发布前核对 GTK、libvpx、libsecret、glibc 等运行库的 ABI。Linux 的 `--release` 使用正式文件名，仓库签名由发行渠道处理。
+- 在对应发行版构建，默认同时产出 deb、rpm。可以指定 `--format deb` 或 `--format rpm`。需要 binutils，deb 需要 dpkg-dev，rpm 需要 rpmbuild、rpm2cpio 和 cpio。构建目录包含 `lib/libdesk_ffi.so` 和 `data/desk.png`。用系统动态库链接 libvpx，构建工具从 ELF 生成相关依赖。跨发行版发布前核对 GTK、libvpx、libsecret、glibc 等运行库的 ABI。DEB 依赖文泉驿微米黑、Noto CJK 或文泉驿正黑中的一种，RPM 依赖 Fontconfig 提供的 `font(:lang=zh-cn)`。Linux 的 `--release` 使用正式文件名，仓库签名由发行渠道处理。
 - 包安装 `/usr/bin/desk-agent`、`/usr/lib/desk`、系统和用户单元、应用菜单入口及 hicolor 图标。安装后启动系统服务，用户单元在下次 X11 图形会话启动时生效。升级后重新登录以加载新版 worker。仅支持 logind 管理的 GNOME/KDE X11 会话。确认对话框需要 zenity 或 kdialog。
 - 移除包会停用服务和用户单元。已经运行的用户任务随当前图形会话结束。需要清除设备身份时先以管理员权限执行 `desk-agent unenroll`。
 
 ## 验证
 
 运行 `python3 -B packaging/test_package.py`，脚本检查模式选择、缺少签名配置时的行为和各平台服务定义。在 macOS 和 Linux 上用临时编译的最小程序构建、解包测试安装包。Linux 测试另需 C 编译器、libvpx 开发包和 desktop-file-utils。Windows 测试需要在 Visual Studio 64 位开发者终端运行，并预装 WiX 和 Util。脚本使用 WiX 解包并按内容哈希核对完整输入。构建和自检均不会执行安装脚本。
+
+对本地可信 DEB 执行 `make test-deb DEB=/path/to/desk.deb` 可在一次性容器内验证安装和卸载、两种入网流程、虚拟桌面登录及重启后的令牌恢复。测试仅在容器里安装临时 CA，见[验收说明](../docs/desktop-acceptance.md)。
 
 在获准的测试机上另外验收以下行为。
 

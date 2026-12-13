@@ -31,7 +31,7 @@ def make_deb(root, version, name):
 Version: {version}-1
 Architecture: {arch}
 Maintainer: Desk <desk@localhost>
-Depends: systemd, systemd-sysv, libsecret-1-0, zenity | kdialog, {deps.split('=', 1)[1]}
+Depends: systemd, systemd-sysv, libsecret-1-0, zenity | kdialog, fonts-wqy-microhei | fonts-noto-cjk | fonts-wqy-zenhei, {deps.split('=', 1)[1]}
 Description: Desk remote desktop client and agent
 """)
     scripts = {

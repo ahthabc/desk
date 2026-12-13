@@ -3,7 +3,7 @@ Version: %{desk_version}
 Release: 1
 Summary: Desk remote desktop client and agent
 License: LicenseRef-Desk
-Requires: systemd, libsecret, zenity
+Requires: systemd, libsecret, zenity, font(:lang=zh-cn)
 Requires(post): systemd
 Requires(preun): systemd
 Requires(postun): systemd

@@ -1,0 +1,12 @@
+FROM debian:bookworm-slim
+# The install and enrollment test itself runs without external networking.
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    systemd-sysv zenity libsecret-1-0 libvpx7 libepoxy0 openssl python3 ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+# Isolated X11 login, no host display, session bus or credential service.
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    xvfb xauth xdotool gnome-keyring dbus-x11 at-spi2-core \
+ && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    fonts-wqy-microhei \
+ && rm -rf /var/lib/apt/lists/*
