@@ -4,9 +4,29 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
+use ed25519_dalek::pkcs8::{self, EncodePrivateKey, PublicKeyBytes};
 use ed25519_dalek::{Signer, SigningKey};
 use rand_core::OsRng;
+use rustls_pki_types::{
+    CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, SubjectPublicKeyInfoDer,
+};
 use tempfile::NamedTempFile;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum TlsIdentityError {
+    #[error("encode private key: {0}")]
+    PrivateKey(#[from] pkcs8::Error),
+    #[error("create self-signed certificate: {0}")]
+    Certificate(#[from] rcgen::Error),
+}
+
+/// 只接受 Ed25519 的算法标识和 32 字节公钥。
+pub fn ed25519_public_key(spki: &SubjectPublicKeyInfoDer<'_>) -> Option<[u8; 32]> {
+    PublicKeyBytes::try_from(spki.as_ref())
+        .ok()
+        .map(|key| key.to_bytes())
+}
 
 /// 设备向信令服务器证明身份时，签名内容是这个前缀加上服务端给的随机数。
 pub const SIGNAL_AUTH_CONTEXT: &[u8] = b"desk-signal-v1";
@@ -33,6 +53,17 @@ impl DeviceKey {
     /// 公钥。入网时上报给服务端，作为设备身份。
     pub fn public_key_bytes(&self) -> [u8; 32] {
         self.signing.verifying_key().to_bytes()
+    }
+
+    /// 设备身份和每次会话的主控端临时身份都使用自己的密钥自签（设计 4.6 节）。
+    pub fn tls_identity(
+        &self,
+    ) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>), TlsIdentityError> {
+        let key = PrivatePkcs8KeyDer::from(self.signing.to_pkcs8_der()?.as_bytes().to_vec());
+        let signer = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&key, &rcgen::PKCS_ED25519)?;
+        let certificate =
+            rcgen::CertificateParams::new(vec!["desk".into()])?.self_signed(&signer)?;
+        Ok((certificate.into(), key.into()))
     }
 
     /// 对信令认证挑战签名：Ed25519("desk-signal-v1" || nonce)。
