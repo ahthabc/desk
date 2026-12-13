@@ -1,10 +1,12 @@
 # Desk
 
-Desk 是面向企业内网的跨平台远程桌面项目。子项目 1 包括 [1a 协议与票据](docs/superpowers/plans/2026-12-13-sp1a-protocol-and-ticket.md)、[1b 账号与设备管理](docs/superpowers/plans/2026-12-13-sp1b-control-plane.md) 和 [1c 会话与信令](docs/superpowers/plans/2026-12-13-sp1c-session-signal.md)。[子项目 2](docs/superpowers/plans/2026-12-13-sp2-web-admin.md) 的 [Web 管理后台](web/README.md) 已嵌入服务端，可在浏览器中完成账号、设备、授权、会话和审计管理。[子项目 3](docs/superpowers/plans/2026-12-13-sp3-network.md) 提供经过双向认证的 QUIC 通道、UDP 回显和中继。桌面采集、输入、系统服务和客户端界面按[设计文档](docs/superpowers/specs/2026-12-13-remote-desktop-design.md)后续交付。
+Desk 是面向企业内网的跨平台远程桌面项目。子项目 1 包括 [1a 协议与票据](docs/superpowers/plans/2026-12-13-sp1a-protocol-and-ticket.md)、[1b 账号与设备管理](docs/superpowers/plans/2026-12-13-sp1b-control-plane.md) 和 [1c 会话与信令](docs/superpowers/plans/2026-12-13-sp1c-session-signal.md)。[子项目 2](docs/superpowers/plans/2026-12-13-sp2-web-admin.md) 的 [Web 管理后台](web/README.md) 已嵌入服务端，可在浏览器中完成账号、设备、授权、会话和审计管理。[子项目 3](docs/superpowers/plans/2026-12-13-sp3-network.md) 提供经过双向认证的 QUIC 通道、UDP 回显和中继。[子项目 4](docs/superpowers/plans/2026-12-13-sp4-desktop.md) 实现桌面采集、VP9、键鼠输入、会话管理和设备端服务。三平台实机验证进度见[桌面验收](docs/desktop-acceptance.md)。客户端界面和安装包由子项目 5 交付。
 
 ## 开发环境
 
 需要 Go 1.24 及以上、Rust 1.85 及以上、buf 1.40 及以上，以及 Make 和兼容 POSIX 的 shell。Rust 构建使用 `protoc-bin-vendored`，无需在系统中安装 `protoc`。首次构建需要下载依赖或准备好缓存。
+
+编译 Rust 工作区还需要 C 编译器、pkg-config 与 libvpx 开发文件。macOS 使用 Xcode 命令行工具，安装 libvpx 和 pkg-config。Debian 系可安装 `build-essential pkg-config libvpx-dev libsystemd0`。使用单独的目标平台 SDK 时，设置 `VPX_DIR` 指向包含 `include/vpx` 与 `lib` 的目录，库名默认为 `vpx`，可用 `VPX_LIB_NAME` 指定。Windows 使用与 Rust 目标架构和工具链匹配的 C 编译器及 libvpx 库。单独编译控制面或 `desk-net` 不需要 libvpx。
 
 从仓库根目录运行 `make test`，依次检查协议并运行 Go 和 Rust 的测试。
 
@@ -17,6 +19,8 @@ Desk 是面向企业内网的跨平台远程桌面项目。子项目 1 包括 [1
 | `make test-control` | 使用临时证书和 SQLite 运行本地 HTTPS、WSS 及 Rust 验票联调 |
 | `make test-net` | 本机启动控制面、两个 Rust 进程，验证直连、无回显局域网和中继 |
 | `make test-nat` | 在 Docker 内搭建双 NAT，验证打洞直连、阻断后回落和两端防火墙命中 |
+| `make test-desktop` | 临时账号、合成桌面、真实 VP9 与 QUIC，覆盖八个端到端场景 |
+| `make test-desktop-linux` | Docker 内运行 Linux 工作区与隔离的 Xvfb 采集和输入测试 |
 | `make build-server` | 构建 Web 管理后台并嵌入服务端二进制 |
 | `make test-web` | 检查前端类型及行为测试 |
 | `make test-web-e2e` | 用浏览器和真实 HTTPS 服务验证三种后台角色与普通用户限制 |
@@ -106,7 +110,23 @@ relays:
 
 `make test-nat` 需要可运行 Linux 容器的 Docker，首次构建需要获取镜像和依赖。测试使用临时目录和断网容器。实验容器使用 `NET_ADMIN` 和 `SYS_ADMIN` 创建网络命名空间，挂载的测试程序和脚本为只读。两个私网分别经过 SNAT 网关，共用一个模拟公网。先用正常候选地址打洞，再阻断网关间 UDP，保留控制面和中继。两轮分别应打印 `desk-smoke OK: network direct` 和 `desk-smoke OK: network relay`，且阻断规则都应收到数据包。该拓扑覆盖端口保持型 NAT，未覆盖所有商用路由器。
 
-[desk-net](core/crates/net/src/lib.rs) 以 `Network::bind` 创建长驻的设备端口或一次性的主控端口。双栈平台可绑定 `[::]:0`。主控用本次签票的临时密钥和返回的 `Offer` 调用 `Network::connect`。设备保留同一 `Device` 实例，在每次信令认证后通过 `Wire::recv` 读取消息，收到连接请求时调用 `Device::accept`。桌面回调在预留和收到 Hello 时各调用一次。连接建立后，上层保留控制流、处理后续信令并在终止时调用 `Device::end`，传入真实原因。系统服务的持续授权确认、断线重连调度和审计事件重发在子项目 4 接入。
+[desk-net](core/crates/net/src/lib.rs) 以 `Network::bind` 创建长驻的设备端口或一次性的主控端口。双栈平台可绑定 `[::]:0`。主控用本次签票的临时密钥和返回的 `Offer` 调用 `Network::connect`。设备保留同一 `Device` 实例，在每次信令认证后通过 `Wire::recv` 读取消息，收到连接请求时调用 `Device::accept`。桌面回调在预留和收到 Hello 时各调用一次。连接建立后，上层保留控制流、处理后续信令并在终止时调用 `Device::end`，传入真实原因。设备服务通过 `desk_session::run_device` 接入持续授权确认、断线重连调度和审计事件重发。
+
+## 构建设备端
+
+在 `core/` 运行 `cargo build --locked -p desk-agent`。用 `target/debug/desk-agent --help` 查看命令。构建不会注册系统服务或触发桌面权限提示。
+
+| 命令 | 运行身份与效果 |
+|---|---|
+| `desk-agent enroll --server https://HOST [--ca FILE.pem] [--token TOKEN]` | 管理员入网。无令牌时按服务端设置等待审批。私有 CA 使用 PEM 格式。命令行参数可能留在 shell 历史中，避免在共享环境传入令牌 |
+| `desk-agent status` | 管理员读取本机身份、信令和 worker 状态 |
+| `desk-agent unenroll` | 管理员删除本机入网记录，保留服务端历史审计 |
+| `desk-agent service` | Windows 由服务管理器调用，Unix 以 root 运行。持有设备身份，管理信令、授权和 QUIC |
+| `desk-agent worker` | 运行在活动用户的图形会话中。Windows 由服务创建，Unix 由用户会话启动。与服务使用同一可执行文件 |
+
+当前开发版要求被控端用户对每个新会话明确同意。拒绝或 30 秒内未确认时不提供画面和输入。macOS 14 及以上还需屏幕录制与辅助功能权限。Linux 仅接受 logind 管理的 GNOME 或 KDE Plasma 的 X11 会话，需有 XShm、XFixes、XRandR、XTest 和 `zenity` 或 `kdialog`。锁屏暂停期间继续确认授权，恢复时丢弃旧代次输入和画面。切换用户或更换 worker 会结束会话。
+
+主控集成从 `desk_session::Controller::new` 开始，持续调用 `next` 获取最新 BGRA 画面和桌面状态，失焦时调用 `focus_lost`。只有收到 `ChannelLost` 后才可调用一次 `reconnect`，签票回调必须提交收到的原会话编号和新公钥。完整交互见[桌面联调示例](core/crates/session/examples/desktop.rs)。
 
 ## 修改协议
 
