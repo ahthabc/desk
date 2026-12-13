@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' show AppExitResponse, ViewFocusEvent, ViewFocusState;
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -50,6 +51,7 @@ class RemoteView extends StatefulWidget {
     required this.issue,
     required this.onExit,
     this.onReselect,
+    this.onWindowsLogin,
   });
   final Device device;
   final WindowsDesktop? desktop;
@@ -59,11 +61,14 @@ class RemoteView extends StatefulWidget {
   final IssueTicket issue;
   final VoidCallback onExit;
   final VoidCallback? onReselect;
+  final VoidCallback? onWindowsLogin;
   @override
   State<RemoteView> createState() => _RemoteViewState();
 }
 
 class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
+  static const _keyboardChannel = OptionalMethodChannel('desk/remote_keyboard');
+  bool _keyboardActive = false;
   final _focus = FocusNode();
   final _horizontal = ScrollController();
   final _vertical = ScrollController();
@@ -74,6 +79,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
   final _keys = <int>{};
   Offset _wheelRemainder = Offset.zero;
   Future<void>? _closing;
+  bool _leaving = false;
 
   bool get _visible =>
       _info.phase == RemotePhase.active &&
@@ -90,6 +96,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    _focus.addListener(_syncKeyboard);
     WidgetsBinding.instance.addObserver(this);
     _info = widget.remote.value;
     widget.remote.addListener(_changed);
@@ -115,6 +122,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     final wasEnabled = _enabled;
     final previousGeneration = _info.generation;
     setState(() => _info = widget.remote.value);
+    _syncKeyboard();
     // Polling can observe two active frames on either side of a pause.
     if (wasEnabled && (!_enabled || previousGeneration != _info.generation)) {
       _release();
@@ -130,9 +138,20 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     if (widget.device.control && _closing == null) widget.remote.focusLost();
   }
 
+  // Only the focused video surface owns physical keys. Text fields and
+  // toolbar controls must retain the normal local input method.
+  void _syncKeyboard({bool closing = false}) {
+    if (defaultTargetPlatform != TargetPlatform.windows) return;
+    final active = !closing && _enabled && _focus.hasPrimaryFocus;
+    if (active == _keyboardActive) return;
+    _keyboardActive = active;
+    unawaited(_keyboardChannel.invokeMethod<void>('setActive', active));
+  }
+
   void _setForeground(bool active) {
     if (_foreground && !active) _release();
     _foreground = active;
+    _syncKeyboard();
   }
 
   @override
@@ -153,19 +172,25 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
 
   Future<void> _close() {
     if (_closing != null) return _closing!;
+    _syncKeyboard(closing: true);
     widget.remote.removeListener(_changed);
     if (_enabled) _release();
     return _closing = Future.microtask(widget.remote.close);
   }
 
-  Future<void> _exit() async {
+  Future<void> _leave(VoidCallback next) async {
+    if (_leaving) return;
+    _leaving = true;
     await _close();
-    if (mounted) widget.onExit();
+    if (mounted) next();
   }
+
+  Future<void> _exit() => _leave(widget.onExit);
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _focus.removeListener(_syncKeyboard);
     unawaited(_close());
     _horizontal.dispose();
     _vertical.dispose();
@@ -251,9 +276,18 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         }
       },
       onPointerPanZoomUpdate: (e) => _wheel(-e.panDelta),
-      child: Texture(
-        textureId: _info.textureId,
-        filterQuality: _fit ? FilterQuality.low : FilterQuality.none,
+      child: MouseRegion(
+        // ScreenCaptureKit already composites the pointer into Mac frames.
+        cursor:
+            widget.device.os == 'macOS' &&
+                widget.device.control &&
+                _info.canControl
+            ? SystemMouseCursors.none
+            : MouseCursor.defer,
+        child: Texture(
+          textureId: _info.textureId,
+          filterQuality: _fit ? FilterQuality.low : FilterQuality.none,
+        ),
       ),
     ),
   );
@@ -334,6 +368,10 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
   }
 
   Widget _status() {
+    final paused = _info.phase == RemotePhase.paused;
+    final rdpEnded =
+        widget.rdpHost != null &&
+        const {'CHANNEL_LOST', 'BYE'}.contains(_info.reason);
     final recovery =
         widget.device.os == 'Windows' &&
         widget.onReselect != null &&
@@ -343,6 +381,13 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
           'NO_ACTIVE_SESSION',
           'DESKTOP_UNAVAILABLE',
         }.contains(_info.reason);
+    final login = widget.onWindowsLogin;
+    final offerLogin =
+        login != null &&
+        widget.rdpHost == null &&
+        widget.device.os == 'Windows' &&
+        widget.device.control &&
+        (recovery || (paused && _info.reason == 'DESKTOP_UNAVAILABLE'));
     final (title, description) = switch (_info.phase) {
       RemotePhase.connecting when widget.rdpHost != null => (
         '正在连接 Windows',
@@ -358,12 +403,16 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
       RemotePhase.paused
           when widget.device.os == 'Windows' &&
               _info.reason == 'DESKTOP_UNAVAILABLE' =>
-        ('等待 Windows 桌面恢复', '锁屏或 UAC 提示请在被控电脑上处理。若正在更换显示器，画面就绪后会自动恢复。'),
+        ('等待 Windows 桌面恢复', '锁屏、UAC 提示或显示器切换会暂停画面。原桌面恢复后可继续操作。'),
       RemotePhase.paused => (
         '画面已暂停',
         _explain(_info.reason.isEmpty ? 'DESKTOP_UNAVAILABLE' : _info.reason),
       ),
       RemotePhase.reconnecting => ('正在重新连接', '网络中断，正在尝试恢复会话'),
+      RemotePhase.ended when rdpEnded => (
+        'RDP 连接已断开',
+        '可使用原 Windows 账号重新登录。是否恢复原会话取决于被控电脑的设置。',
+      ),
       RemotePhase.ended => ('会话已结束', _explain(_info.reason)),
     };
     return Center(
@@ -403,7 +452,18 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
               textAlign: TextAlign.center,
               style: const TextStyle(color: Colors.white70),
             ),
-            if (_info.phase == RemotePhase.ended)
+            if (offerLogin)
+              Padding(
+                padding: const EdgeInsets.only(top: 12),
+                child: Text(
+                  paused
+                      ? '需要解锁时，可断开当前会话，通过内网或 VPN 登录 Windows。'
+                      : '若 RDP 已断开，可通过内网或 VPN 重新登录 Windows。',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: Colors.white70),
+                ),
+              ),
+            if (_info.phase == RemotePhase.ended || offerLogin)
               Padding(
                 padding: const EdgeInsets.only(top: 24),
                 child: Wrap(
@@ -413,20 +473,29 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
                   children: [
                     if (recovery)
                       FilledButton(
-                        onPressed: () async {
-                          await _close();
-                          if (mounted) widget.onReselect!();
-                        },
+                        onPressed: () => _leave(widget.onReselect!),
                         child: Text(
                           widget.device.desktops.isEmpty ? '刷新并重新连接' : '重新选择桌面',
                         ),
                       ),
-                    if (!recovery)
+                    if (offerLogin)
+                      FilledButton.icon(
+                        onPressed: () => _leave(login),
+                        icon: const Icon(Icons.login, size: 18),
+                        label: Text(paused ? '断开并使用 RDP 登录' : '使用独立 RDP 登录'),
+                      ),
+                    if (!recovery && !paused)
                       FilledButton(
                         onPressed: _exit,
-                        child: Text(widget.rdpHost == null ? '返回设备列表' : '返回登录'),
+                        child: Text(
+                          rdpEnded
+                              ? '重新登录 Windows'
+                              : widget.rdpHost == null
+                              ? '返回设备列表'
+                              : '返回登录',
+                        ),
                       )
-                    else
+                    else if (!paused)
                       TextButton(
                         style: TextButton.styleFrom(
                           foregroundColor: Colors.white,

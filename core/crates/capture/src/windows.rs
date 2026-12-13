@@ -15,6 +15,18 @@ use windows::{
 #[path = "windows_gdi.rs"]
 mod gdi;
 
+// Optimus chooses the GPU before DXGI enumerates outputs. On hybrid laptops
+// the discrete adapter can advertise the primary display but fail duplication.
+#[cfg(target_env = "msvc")]
+#[unsafe(no_mangle)]
+pub static NvOptimusEnablement: u32 = 0;
+
+#[cfg(target_env = "msvc")]
+#[used]
+#[unsafe(link_section = ".drectve")]
+static EXPORT_GPU_PREFERENCE: [u8; b" /EXPORT:NvOptimusEnablement,DATA ".len()] =
+    *b" /EXPORT:NvOptimusEnablement,DATA ";
+
 // Both service and worker query WTS independently. A workstation name alone
 // cannot distinguish an enhanced VM connection from the physical console.
 struct WtsBuffer(*mut std::ffi::c_void);
@@ -326,7 +338,9 @@ impl DxgiSource {
             )?;
             let device = device.context("missing D3D device")?;
             let context = context.context("missing D3D context")?;
-            let desktop = output.DuplicateOutput(&device)?;
+            let desktop = output
+                .DuplicateOutput(&device)
+                .context("DXGI DuplicateOutput failed on the primary display")?;
             let mut staging = None;
             device.CreateTexture2D(
                 &D3D11_TEXTURE2D_DESC {
@@ -497,5 +511,22 @@ mod tests {
             ));
         }
         assert!(!can_use_gdi(&anyhow::anyhow!("unknown error")));
+    }
+
+    #[test]
+    #[ignore = "reads the primary display of the active Windows console"]
+    fn dxgi_primary_frame() -> Result<()> {
+        let (width, height) = dimensions()?;
+        let mut source = Capture::new()?;
+        ensure!(matches!(source.source, Source::Dxgi(_)), "fell back to GDI");
+        for _ in 0..20 {
+            if let Some(frame) = source.capture(true)? {
+                ensure!((frame.width, frame.height) == (width, height));
+                ensure!(frame.bgra.len() == pixel_bytes(width, height)?);
+                println!("DXGI primary display: {width}x{height}");
+                return Ok(());
+            }
+        }
+        anyhow::bail!("no frame from the primary display")
     }
 }

@@ -41,6 +41,21 @@ use windows_sys::Win32::{
 };
 use zeroize::Zeroize;
 
+#[cfg(all(test, target_env = "msvc"))]
+#[test]
+fn worker_exports_integrated_gpu_preference() {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+    // The driver reads the executable's export table, not the Rust symbol table.
+    unsafe {
+        let module = GetModuleHandleW(null());
+        assert!(!module.is_null());
+        let preference = GetProcAddress(module, c"NvOptimusEnablement".as_ptr().cast())
+            .expect("missing Optimus export");
+        assert_eq!(*(preference as *const u32), 0);
+    }
+}
+
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain([0]).collect()
 }

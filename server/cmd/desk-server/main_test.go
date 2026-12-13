@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -193,7 +194,11 @@ func TestRoleLifecycle(t *testing.T) {
 			if withHTTP && withUDP {
 				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 				defer cancel()
-				if err := runContext(ctx, args, nil); err == nil || !errors.Is(err, syscall.EADDRINUSE) {
+				addrInUse := syscall.EADDRINUSE
+				if runtime.GOOS == "windows" {
+					addrInUse = syscall.Errno(10048) // Winsock WSAEADDRINUSE
+				}
+				if err := runContext(ctx, args, nil); !errors.Is(err, addrInUse) {
 					t.Fatalf("expected HTTP bind failure, got %v", err)
 				}
 			}
@@ -263,10 +268,11 @@ func echoReady(addr string) bool {
 
 func httpReady(addr string) bool {
 	client := http.Client{Timeout: 500 * time.Millisecond}
-	r, err := client.Get("http://" + addr + "/")
+	// A clean checkout has no embedded web build. Probe the control API itself.
+	r, err := client.Get("http://" + addr + "/api/user/info")
 	if err != nil {
 		return false
 	}
 	defer r.Body.Close()
-	return r.StatusCode == http.StatusOK
+	return r.StatusCode == http.StatusUnauthorized
 }

@@ -1,6 +1,6 @@
 """Run the Flutter UI against disposable desk-server and synthetic desktops.
 
-python3 -B app/tool/test_widget_session.py (macOS/Linux, OpenSSL 1.1.1+).
+python -B app/tool/test_widget_session.py (Windows/macOS/Linux, OpenSSL 1.1.1+).
 No installed app, keychain, administrator privileges or real desktop required.
 """
 import base64
@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import socket
 import ssl
 import subprocess
@@ -20,6 +21,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 HOST = "127.0.0.1"
+FLUTTER = shutil.which("flutter") or "flutter"
+SERVER = "desk-server.exe" if os.name == "nt" else "desk-server"
 
 
 def totp(secret):
@@ -30,10 +33,12 @@ def totp(secret):
 
 
 def certificate(work):
+    # OpenSSL 1.1.1 requires a distinguished_name section even with -subj.
+    (work / "req.cnf").write_text("[req]\ndistinguished_name = dn\n[dn]\n", encoding="ascii")
     subprocess.run([
         "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
         "-nodes", "-keyout", "key.pem", "-out", "cert.pem", "-days", "1",
-        "-config", os.devnull, "-subj", "/CN=Desk test", "-addext", "subjectAltName=IP:" + HOST,
+        "-config", "req.cnf", "-subj", "/CN=Desk test", "-addext", "subjectAltName=IP:" + HOST,
         "-addext", "extendedKeyUsage=serverAuth",
     ], cwd=work, check=True, stderr=subprocess.DEVNULL)
     return ssl.PEM_cert_to_DER_cert((work / "cert.pem").read_text()).hex()
@@ -73,7 +78,7 @@ def exercise(work, target, stack):
             "tls": {"cert": str(work / "cert.pem"), "key": str(work / "key.pem")},
             "relays": [{"address": relay, "secret": secrets.token_hex(16)}],
         }))
-        server = work / "desk-server"
+        server = work / SERVER
         subprocess.run([server, "admin", "init", "-config", config],
                        input=(password + "\n").encode(), check=True, stdout=subprocess.DEVNULL)
     process = start(stack, [server, "serve", "-config", config])
@@ -123,7 +128,7 @@ def exercise(work, target, stack):
             post("admin/policies", {"name": mode, "subjectType": "user", "subjectId": user["id"],
                                     "targetType": "device", "targetId": device["deviceId"],
                                     "permission": "view" if mode == "view" else "control"}, admin)
-        agent = start(stack, [target / "examples/desktop", "agent"])
+        agent = start(stack, [target / "examples" / ("desktop.exe" if os.name == "nt" else "desktop"), "agent"])
         if mode != "hidden":
             agents[mode] = agent
         payload = {"origin": origin, "cert": cert, "mode": mode, "seed": seed,
@@ -136,9 +141,10 @@ def exercise(work, target, stack):
         if agent.stdout.readline() != b"READY\n":
             raise RuntimeError(f"{mode} agent failed to start")
 
-    library = "libdesk_ffi.dylib" if sys.platform == "darwin" else "libdesk_ffi.so"
+    library = {"darwin": "libdesk_ffi.dylib", "win32": "desk_ffi.dll"}.get(sys.platform, "libdesk_ffi.so")
     env = dict(os.environ, SSL_CERT_FILE=str(work / "cert.pem"), SSL_CERT_DIR="",
-               DESK_TEST_AGENT=str(target / "desk-agent"), DESK_TEST_SYNC=str(work),
+               DESK_TEST_AGENT=str(target / ("desk-agent.exe" if os.name == "nt" else "desk-agent")),
+               DESK_TEST_SYNC=str(work),
                DESK_TEST_LIB=str(target / library), DESK_TEST_ORIGIN=origin,
                DESK_TEST_HIDDEN=hidden, DESK_TEST_PASSWORD=user_password, DESK_TEST_PYTHON=sys.executable)
     def check_inventory(online, allowed, device_id=None):
@@ -165,7 +171,7 @@ def exercise(work, target, stack):
         raise RuntimeError(f"Desktop inventory did not reach online={online}, allowed={allowed}")
 
     test = stack.enter_context(subprocess.Popen(
-        ["flutter", "test", "--no-pub", "--reporter", "expanded", "test/widget_session.dart"],
+        [FLUTTER, "test", "--no-pub", "--reporter", "expanded", "test/widget_session.dart"],
         cwd=ROOT / "app", env=env))
     stack.callback(test.kill)
     local_id = None
@@ -187,8 +193,8 @@ def exercise(work, target, stack):
 def main():
     with tempfile.TemporaryDirectory(prefix="desk-widget-") as directory, ExitStack() as stack:
         work = Path(directory).resolve()
-        subprocess.run(["flutter", "pub", "get", "--enforce-lockfile"], cwd=ROOT / "app", check=True)
-        subprocess.run(["go", "build", "-o", work / "desk-server", "./cmd/desk-server"],
+        subprocess.run([FLUTTER, "pub", "get", "--enforce-lockfile"], cwd=ROOT / "app", check=True)
+        subprocess.run(["go", "build", "-o", work / SERVER, "./cmd/desk-server"],
                        cwd=ROOT / "server", env=dict(os.environ, CGO_ENABLED="0"), check=True)
         for args in [["-p", "desk-agent"], ["-p", "desk-ffi", "--lib"], ["-p", "desk-session", "--example", "desktop"]]:
             subprocess.run(["cargo", "build", "--locked", *args], cwd=ROOT / "core", check=True)

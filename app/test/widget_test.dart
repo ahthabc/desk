@@ -52,6 +52,7 @@ void main() {
     await open(tester, account);
     await tester.tap(find.text('连接'));
     await tester.pumpAndSettle();
+    expect(find.textContaining('RDP 已断开'), findsOneWidget);
     await tester.tap(find.text('使用独立 RDP 登录'));
     await tester.pumpAndSettle();
     expect(find.text('RDP 地址'), findsOneWidget);
@@ -60,6 +61,92 @@ void main() {
     await tester.tap(find.byTooltip('独立 RDP 登录'));
     await tester.pumpAndSettle();
     expect(find.text('Windows 登录画面'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  for (final reason in [
+    'DESKTOP_UNAVAILABLE',
+    'NO_ACTIVE_SESSION',
+    'LOCAL_SESSION_CHANGED',
+  ]) {
+    testWidgets(
+      'Windows recovery closes the old session before login: $reason',
+      (tester) async {
+        final paused = reason == 'DESKTOP_UNAVAILABLE';
+        final remote = FakeRemote();
+        var reads = 0;
+        final account = session((r) async {
+          if (r.url.path == '/api/auth/login') return reply(tokens);
+          expect(r.url.path, '/api/client/devices');
+          reads++;
+          return reply({
+            'items': [
+              {
+                ...mac,
+                'os': 'windows',
+                'windowsDesktopState': reads == 1 ? 'ready' : 'inactive',
+              },
+            ],
+            'total': 1,
+          });
+        });
+        await open(tester, account, create: () => remote);
+        await tester.tap(find.text('连接'));
+        await tester.pumpAndSettle();
+        remote.closing = Completer<void>();
+        remote.value = RemoteInfo(
+          phase: paused ? RemotePhase.paused : RemotePhase.ended,
+          reason: reason,
+        );
+        await tester.pumpAndSettle();
+        if (paused) expect(remote.closeCount, 0);
+        await tester.tap(find.text(paused ? '断开并使用 RDP 登录' : '使用独立 RDP 登录'));
+        await tester.pump();
+        expect(find.text('RDP 地址'), findsNothing);
+        expect(reads, 1);
+        remote.closing!.complete();
+        await tester.pumpAndSettle();
+        expect(remote.closed, isTrue);
+        expect(remote.closeCount, 1);
+        expect(reads, 2);
+        expect(find.text('RDP 地址'), findsOneWidget);
+        expect(find.text('账号登录 (NLA)'), findsOneWidget);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
+  }
+
+  testWidgets('Windows recovery rejects a downgrade before showing login', (
+    tester,
+  ) async {
+    var control = true;
+    final remote = FakeRemote();
+    final account = session((r) async {
+      if (r.url.path == '/api/auth/login') return reply(tokens);
+      expect(r.url.path, '/api/client/devices');
+      return reply({
+        'items': [
+          {...mac, 'os': 'windows', 'permission': control ? 'control' : 'view'},
+        ],
+        'total': 1,
+      });
+    });
+    await open(tester, account, create: () => remote);
+    await tester.tap(find.text('连接'));
+    await tester.pumpAndSettle();
+    remote.value = const RemoteInfo(
+      phase: RemotePhase.ended,
+      reason: 'NO_ACTIVE_SESSION',
+    );
+    await tester.pumpAndSettle();
+    control = false;
+    await tester.tap(find.text('使用独立 RDP 登录'));
+    await tester.pumpAndSettle();
+    expect(find.text('RDP 地址'), findsNothing);
+    expect(find.textContaining('需要完全控制权限'), findsOneWidget);
+    await tester.tap(find.text('连接'));
+    await tester.pumpAndSettle();
+    expect(find.text('使用独立 RDP 登录'), findsNothing);
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -329,6 +416,26 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  testWidgets('startup retry stops and shows an expired login', (tester) async {
+    await session((_) async => reply(tokens)).login(origin, 'sam', 'pw');
+    var attempts = 0;
+    final account = session(
+      (_) async => reply(null, status: ++attempts == 1 ? 503 : 401),
+    );
+    await tester.pumpWidget(
+      DeskApp(account: account, createRemote: FakeRemote.new),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('自动重试登录'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 16));
+    await tester.pumpAndSettle();
+    expect(find.text('登录已失效，请重新登录'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 16));
+    expect(attempts, 2);
+    await tester.pumpWidget(const SizedBox());
+    account.dispose();
+  });
 
   testWidgets('choose a Windows desktop and retain that target on reconnect', (
     tester,

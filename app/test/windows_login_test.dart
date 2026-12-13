@@ -114,4 +114,39 @@ void main() {
     expect(tester.widget<TextField>(fields.at(2)).controller!.text, isEmpty);
     await tester.pumpWidget(const SizedBox());
   });
+  testWidgets(
+    'RDP disconnect returns to the same endpoint without replaying a password',
+    (tester) async {
+      await open(tester);
+      final fields = find.byType(TextField);
+      await tester.enterText(fields.first, 'pc.test');
+      await tester.enterText(fields.at(1), 'sam');
+      await tester.enterText(fields.at(2), 'test-only');
+      await submit(tester);
+      remote.value = const RemoteInfo(
+        phase: RemotePhase.ended,
+        reason: 'CHANNEL_LOST',
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('使用独立 RDP 登录'), findsNothing);
+      await tester.tap(find.text('重新登录 Windows'));
+      await tester.pumpAndSettle();
+      expect(remote.closed, isTrue);
+      expect(
+        tester.widget<TextField>(fields.first).controller!.text,
+        'pc.test',
+      );
+      expect(tester.widget<TextField>(fields.at(1)).controller!.text, 'sam');
+      expect(tester.widget<TextField>(fields.at(2)).controller!.text, isEmpty);
+      await submit(tester);
+      expect(opened, hasLength(1));
+      remote = FakeRemote();
+      await tester.enterText(fields.at(2), 'second-test-only');
+      await submit(tester);
+      expect(opened, hasLength(2));
+      expect(opened.last['password'], 'second-test-only');
+      expect(find.byType(Texture), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 }

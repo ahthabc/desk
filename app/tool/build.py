@@ -11,7 +11,7 @@ import sys
 APP = Path(__file__).resolve().parents[1]
 ROOT = APP.parent
 CORE = ROOT / "core"
-VERSION = re.search(r"^version: (\d+\.\d+\.\d+)", (APP / "pubspec.yaml").read_text(), re.M)[1]
+VERSION = re.search(r"^version: (\d+\.\d+\.\d+)", (APP / "pubspec.yaml").read_text(encoding="utf-8"), re.M)[1]
 
 
 def run(*args, cwd=ROOT):

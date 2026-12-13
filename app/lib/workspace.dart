@@ -145,7 +145,7 @@ class _WorkspaceState extends State<Workspace> {
     if (!settings) _refresh();
   }
 
-  Future<void> _reselect() async {
+  Future<void> _reselect({bool login = false}) async {
     final previous = _selected;
     if (previous == null) return;
     _clearRemote();
@@ -166,7 +166,12 @@ class _WorkspaceState extends State<Workspace> {
       );
       return;
     }
-    await _connect(device, previous: previous);
+    if (login && !device.control) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('登录 Windows 需要完全控制权限')));
+      return;
+    }
+    await _connect(device, previous: previous, login: login);
   }
 
   Future<void> _connect(
@@ -570,6 +575,7 @@ class _WorkspaceState extends State<Workspace> {
             widget.account.issue(device, key, original, desktop: _desktop),
         onExit: _exit,
         onReselect: _reselect,
+        onWindowsLogin: () => _reselect(login: true),
       );
     }
     final size = MediaQuery.sizeOf(context);

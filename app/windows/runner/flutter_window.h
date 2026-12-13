@@ -7,6 +7,7 @@
 #include <memory>
 
 #include "win32_window.h"
+#include <imm.h>
 
 class TrayMenu;
 class FlutterWindow : public Win32Window {
@@ -14,6 +15,7 @@ class FlutterWindow : public Win32Window {
   // Creates a new FlutterWindow hosting a Flutter view running |project|.
   FlutterWindow(const flutter::DartProject& project, bool login_start);
   virtual ~FlutterWindow();
+  void PrepareRemoteKey(MSG& message) const;
 
  protected:
   // Win32Window:
@@ -23,6 +25,10 @@ class FlutterWindow : public Win32Window {
                          LPARAM const lparam) noexcept override;
 
  private:
+  void SetRemoteKeyboard(bool active);
+  bool remote_keyboard_ = false;
+  HIMC previous_ime_ = nullptr;
+
   // The project to run.
   flutter::DartProject project_;
 

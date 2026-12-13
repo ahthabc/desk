@@ -8,8 +8,8 @@ import build
 class BuildTests(unittest.TestCase):
     def test_product_locations(self):
         self.assertEqual(build.product_path("macos", "arm64").name, "desk-app.app")
-        self.assertTrue(str(build.product_path("linux", "x86_64")).endswith("linux/x64/release/bundle"))
-        self.assertTrue(str(build.product_path("windows", "AMD64")).endswith("windows/x64/runner/Release"))
+        self.assertEqual(build.product_path("linux", "x86_64"), build.APP / "build/linux/x64/release/bundle")
+        self.assertEqual(build.product_path("windows", "AMD64"), build.APP / "build/windows/x64/runner/Release")
         with self.assertRaises(ValueError):
             build.product_path("linux", "armv7l")
 

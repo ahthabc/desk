@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:convert';
 
 import 'package:desk_app/desk_session.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -28,6 +29,114 @@ class _FailingStorage extends MapView<String, String> {
 
 void main() {
   setUp(freshStorage);
+  group('portable test profile', () {
+    const key = 'desk.desktop.account.v1.tls-test';
+    const standard = 'desk.desktop.account.v1';
+    const legacy = ['4826bb6', '0e61b84', '1c5f42c'];
+    String saved(String? token) =>
+        jsonEncode({'origin': origin, 'username': 'sam', 'refresh': ?token});
+    DeskSession open(Future<http.Response> Function(http.Request) handler) =>
+        DeskSession(client: MockClient(handler), testProfile: true);
+
+    for (final version in legacy) {
+      test(
+        'upgrades $version, rotates and reopens without a password',
+        () async {
+          final storage = {
+            standard: saved('standard'),
+            '$key.$version': saved('refresh-1'),
+          };
+          FlutterSecureStorage.setMockInitialValues(storage);
+          for (var turn = 1; turn <= 2; turn++) {
+            final account = open((r) async {
+              expect(r.url.origin, origin);
+              expect(r.url.path, '/api/auth/refresh');
+              expect(payload(r)['refreshToken'], 'refresh-$turn');
+              return reply({
+                'accessToken': 'access-$turn',
+                'refreshToken': 'refresh-${turn + 1}',
+              });
+            });
+            await account.restore();
+            expect(account.signedIn, isTrue);
+            expect(storage[key], contains('refresh-${turn + 1}'));
+            expect(storage[standard], saved('standard'));
+            account.dispose();
+          }
+        },
+      );
+    }
+
+    test(
+      'never imports a standard login or exposes a test login to standard',
+      () async {
+        FlutterSecureStorage.setMockInitialValues({
+          standard: saved('standard'),
+        });
+        final testApp = open((_) async => fail('used standard token'));
+        await testApp.restore();
+        expect(testApp.signedIn, isFalse);
+        FlutterSecureStorage.setMockInitialValues({key: saved('test')});
+        final app = session((_) async => fail('used test token'));
+        await app.restore();
+        expect(app.signedIn, isFalse);
+      },
+    );
+
+    test('an explicit logout in the most recent version wins', () async {
+      FlutterSecureStorage.setMockInitialValues({
+        '$key.4826bb6': saved(null),
+        '$key.0e61b84': saved('older'),
+      });
+      final app = open((_) async => fail('revived an older login'));
+      await app.restore();
+      expect(app.username, 'sam');
+      expect(app.signedIn, isFalse);
+    });
+
+    for (final revoked in [false, true]) {
+      test(
+        'logout or rejection blocks all older logins (revoked=$revoked)',
+        () async {
+          FlutterSecureStorage.setMockInitialValues({
+            '$key.4826bb6': saved('latest'),
+            '$key.1c5f42c': saved('older'),
+          });
+          final account = open((r) async {
+            if (r.url.path == '/api/auth/logout') return reply(null);
+            expect(payload(r)['refreshToken'], 'latest');
+            return revoked ? reply(null, status: 401) : reply(rotated);
+          });
+          if (revoked) {
+            await expectLater(account.restore(), throwsA(isA<DeskError>()));
+          } else {
+            await account.restore();
+            await account.logout();
+          }
+          final reopened = open((_) async => fail('revived an older login'));
+          await reopened.restore();
+          expect(reopened.signedIn, isFalse);
+        },
+      );
+    }
+  });
+
+  testWidgets('normal login resumes after a temporary startup outage', (
+    tester,
+  ) async {
+    await session((_) async => reply(tokens)).login(origin, 'sam', 'pw');
+    final paths = <String>[];
+    final account = session((r) async {
+      paths.add(r.url.path);
+      return paths.length == 1 ? reply(null, status: 503) : reply(rotated);
+    });
+    await expectLater(account.restore(), throwsA(isA<DeskError>()));
+    await tester.pump(const Duration(seconds: 16));
+    expect(account.signedIn, isTrue);
+    expect(paths, ['/api/auth/refresh', '/api/auth/refresh']);
+    account.dispose();
+  });
+
   test(
     'accepts only an HTTPS origin without credentials, path, query or fragment',
     () {

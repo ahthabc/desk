@@ -139,6 +139,73 @@ void main() {
     await input(tester);
     expect(remote.events, isEmpty);
   });
+  testWidgets('Windows only routes keys while the remote surface is focused', (
+    tester,
+  ) async {
+    final changes = <bool>[];
+    const channel = MethodChannel('desk/remote_keyboard');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'setActive') changes.add(call.arguments as bool);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await open(tester, view: true);
+    await input(tester);
+    expect(changes, isEmpty);
+    await tester.pumpWidget(const SizedBox());
+    remote = FakeRemote();
+    await open(tester);
+    expect(changes, isEmpty);
+    await input(tester);
+    expect(changes, [true]);
+    await tester.sendKeyEvent(LogicalKeyboardKey.digit7);
+    await tester.sendKeyEvent(LogicalKeyboardKey.backspace);
+    expect(
+      remote.events,
+      containsAllInOrder([
+        ('key', 0x24, true),
+        ('key', 0x24, false),
+        ('key', 0x2a, true),
+        ('key', 0x2a, false),
+      ]),
+    );
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump();
+    expect(changes, [true, false]);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(changes.last, isTrue);
+    remote.value = const RemoteInfo(phase: RemotePhase.paused);
+    await tester.pump();
+    expect(changes.last, isFalse);
+    remote.value = active;
+    await tester.pump();
+    await input(tester);
+    expect(changes.last, isTrue);
+    await tester.pumpWidget(const SizedBox());
+    expect(changes.last, isFalse);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('only controllable Mac video hides the duplicate local pointer', (
+    tester,
+  ) async {
+    final hidden = find.byWidgetPredicate(
+      (w) => w is MouseRegion && w.cursor == SystemMouseCursors.none,
+    );
+    await open(tester, view: true);
+    expect(hidden, findsNothing);
+    await open(tester);
+    expect(
+      find.ancestor(of: find.byType(Texture), matching: hidden),
+      findsOneWidget,
+    );
+    expect(find.ancestor(of: find.text('断开'), matching: hidden), findsNothing);
+    remote.value = const RemoteInfo(phase: RemotePhase.paused);
+    await tester.pump();
+    expect(hidden, findsNothing);
+  });
   testWidgets(
     'secure desktop hides old texture and blocks input until active',
     (tester) async {

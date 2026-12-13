@@ -22,12 +22,6 @@ class _LoginState extends State<Login> {
   bool _busy = false, _hidden = true;
 
   @override
-  void initState() {
-    super.initState();
-    _error = widget.account.warning;
-  }
-
-  @override
   void dispose() {
     _server.dispose();
     _user.dispose();
@@ -41,6 +35,7 @@ class _LoginState extends State<Login> {
     setState(() {
       _busy = true;
       _error = null;
+      widget.account.warning = null;
     });
     try {
       if (widget.account.challenge == null) {
@@ -152,6 +147,7 @@ class _LoginState extends State<Login> {
   ];
 
   Widget _form(bool compact) {
+    final error = _error ?? widget.account.warning;
     final pending = widget.account.challenge;
     final setup = pending?.secret != null;
     return Center(
@@ -190,10 +186,7 @@ class _LoginState extends State<Login> {
               ),
               SizedBox(height: setup ? 12 : 25),
               if (pending == null) ..._credentials() else ..._verify(pending),
-              if (_error != null) ...[
-                const SizedBox(height: 12),
-                Notice(_error!),
-              ],
+              if (error != null) ...[const SizedBox(height: 12), Notice(error)],
               const SizedBox(height: 22),
               SizedBox(
                 height: 48,

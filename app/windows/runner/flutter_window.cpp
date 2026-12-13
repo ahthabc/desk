@@ -1,5 +1,7 @@
 #include "flutter_window.h"
 
+#include <flutter/method_channel.h>
+#include <flutter/standard_method_codec.h>
 #include <optional>
 
 #include "desk_texture.h"
@@ -30,6 +32,18 @@ bool FlutterWindow::OnCreate() {
   RegisterPlugins(flutter_controller_->engine());
   RegisterDeskTextures(flutter_controller_->engine());
   RegisterLoginStartup(flutter_controller_->engine());
+  flutter::MethodChannel<> keyboard(flutter_controller_->engine()->messenger(),
+                                    "desk/remote_keyboard",
+                                    &flutter::StandardMethodCodec::GetInstance());
+  keyboard.SetMethodCallHandler([this](const auto& call, auto result) {
+    const auto* active = std::get_if<bool>(call.arguments());
+    if (call.method_name() != "setActive" || !active) {
+      result->NotImplemented();
+      return;
+    }
+    SetRemoteKeyboard(*active);
+    result->Success();
+  });
   tray_ = std::make_unique<TrayMenu>(GetHandle(), flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
@@ -45,7 +59,37 @@ bool FlutterWindow::OnCreate() {
   return true;
 }
 
+void FlutterWindow::SetRemoteKeyboard(bool active) {
+  if (remote_keyboard_ == active) return;
+  const HWND view = flutter_controller_->view()->GetNativeWindow();
+  // The local IME can consume VK_PROCESSKEY before Flutter sees a key.
+  // Leave the user's input mode intact and restore this view's own context.
+  if (active) {
+    previous_ime_ = ImmAssociateContext(view, nullptr);
+  } else {
+    ImmAssociateContext(view, previous_ime_);
+    previous_ime_ = nullptr;
+  }
+  remote_keyboard_ = active;
+}
+
+void FlutterWindow::PrepareRemoteKey(MSG& msg) const {
+  if (!remote_keyboard_ || msg.hwnd != flutter_controller_->view()->GetNativeWindow() ||
+      msg.hwnd != GetFocus()) return;
+  if (msg.message != WM_KEYDOWN && msg.message != WM_KEYUP &&
+      msg.message != WM_SYSKEYDOWN && msg.message != WM_SYSKEYUP) return;
+  // Some virtual keyboards provide only a virtual key. Preserve real scan
+  // codes. Fill a missing one before TranslateMessage also copies it to WM_CHAR.
+  if ((msg.lParam & 0xff0000) || msg.wParam == VK_PACKET ||
+      msg.wParam == VK_PROCESSKEY) return;
+  const UINT scan = MapVirtualKeyW(static_cast<UINT>(msg.wParam), MAPVK_VK_TO_VSC_EX);
+  if (scan == 0 || (scan >> 8) == 0xe1) return;
+  msg.lParam |= static_cast<LPARAM>(scan & 0xff) << 16;
+  if ((scan >> 8) == 0xe0) msg.lParam |= 1 << 24;
+}
+
 void FlutterWindow::OnDestroy() {
+  SetRemoteKeyboard(false);
   tray_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;

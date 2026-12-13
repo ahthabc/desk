@@ -165,13 +165,18 @@ class Challenge {
 }
 
 class DeskSession extends ChangeNotifier {
-  DeskSession({http.Client? client, DateTime Function()? now, this.localDevice})
-    : _now = now ?? DateTime.now,
-      _client =
-          client ??
-          IOClient(
-            HttpClient()..connectionTimeout = const Duration(seconds: 10),
-          );
+  DeskSession({
+    http.Client? client,
+    DateTime Function()? now,
+    this.localDevice,
+    bool testProfile = false,
+  }) : _key = testProfile ? _testKey : 'desk.desktop.account.v1',
+       _now = now ?? DateTime.now,
+       _client =
+           client ??
+           IOClient(
+             HttpClient()..connectionTimeout = const Duration(seconds: 10),
+           );
   final http.Client _client;
   final LocalDevice? localDevice;
   final DateTime Function() _now;
@@ -183,7 +188,14 @@ class DeskSession extends ChangeNotifier {
       usesDataProtectionKeychain: false,
     ),
   );
-  static const _key = 'desk.desktop.account.v1';
+  // Keep test credentials separate from production and stable across releases.
+  static const _testKey = 'desk.desktop.account.v1.tls-test';
+  static const _legacyTestKeys = [
+    '$_testKey.4826bb6',
+    '$_testKey.0e61b84',
+    '$_testKey.1c5f42c',
+  ];
+  final String _key;
   Json? _unattended;
   Timer? _retryLogin;
   bool _disposed = false;
@@ -290,8 +302,13 @@ class DeskSession extends ChangeNotifier {
         warning = '系统凭据存储不可用，登录状态只保留到本次退出';
         return false;
       }
-      // Dropping the whole record is preferable to restoring a stale login.
+      // Remove fallback records first so a failed logout write cannot revive one.
       try {
+        if (_key == _testKey) {
+          for (final key in _legacyTestKeys) {
+            await _storage.delete(key: key);
+          }
+        }
         await _storage.delete(key: _key);
       } on Exception {
         warning = [?warning, '无法清除本机登录凭据，重新启动后可能自动登录'].join('。');
@@ -302,7 +319,15 @@ class DeskSession extends ChangeNotifier {
 
   Future<void> restore() async {
     try {
-      final saved = await _storage.read(key: _key);
+      var saved = await _storage.read(key: _key);
+      if (saved == null && _key == _testKey) {
+        // Newest first. A record without a refresh token means signed out.
+        // Successful rotation or revocation writes only to the stable key.
+        for (final key in _legacyTestKeys) {
+          saved = await _storage.read(key: key);
+          if (saved != null) break;
+        }
+      }
       if (saved == null) return;
       final data = jsonDecode(saved);
       if (data is! Json) throw _invalid;
@@ -320,17 +345,13 @@ class DeskSession extends ChangeNotifier {
     await _resume();
   }
 
-  // The OS can open Desk at login before the network is ready. Only retry
-  // a saved unattended refresh, never a password, TOTP or rejected login.
+  // The OS can open Desk before the network is ready. Only retry a saved
+  // refresh token, never a password, TOTP or rejected login.
   Future<void> _resume() async {
     try {
       await _rotate();
     } on DeskError catch (e) {
-      if (_disposed ||
-          _leaving ||
-          _unattended?['useServerPolicy'] != true ||
-          _refresh.isEmpty ||
-          !e.transient) {
+      if (_disposed || _leaving || _refresh.isEmpty || !e.transient) {
         rethrow;
       }
       _retryLogin?.cancel();
@@ -344,7 +365,7 @@ class DeskSession extends ChangeNotifier {
           }
         }
       });
-      throw const DeskError('网络暂不可用，无人值守将在 15 秒后重试登录');
+      throw const DeskError('连接暂不可用，15 秒后将自动重试登录');
     }
   }
 

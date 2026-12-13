@@ -102,9 +102,9 @@ class _WindowsDesktopDialogState extends State<WindowsDesktopDialog> {
                   unknown
                       ? '服务器未报告桌面状态。如 RDP 已断开，请先重新登录 Windows。'
                       : switch (_device.windowsDesktopState) {
-                          'locked' => '桌面已锁定，请在被控电脑上解锁 Windows。',
+                          'locked' => 'Windows 已锁定。解锁后可以重新选择桌面。',
                           'unavailable' => '桌面暂不可用，请检查锁屏或显示器状态。',
-                          _ => '设备在线，暂无活动桌面。请在被控电脑上登录 Windows。',
+                          _ => '设备在线，暂无活动桌面。若 RDP 已断开，请重新连接并保持会话，或在被控电脑上登录 Windows。',
                         },
                 ),
                 const SizedBox(height: 8),

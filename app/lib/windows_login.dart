@@ -190,7 +190,7 @@ class _WindowsLoginPageState extends State<WindowsLoginPage> {
                 ),
                 const SizedBox(height: 6),
                 const Text(
-                  '通过内网或 VPN 直连 RDP。请核对目标地址，Windows 账号和密码只用于登录该主机。',
+                  '通过内网或 VPN 直连 RDP。若要恢复已断开的会话，请登录原 Windows 账号。请核对目标地址，账号和密码只用于登录该主机。',
                   style: TextStyle(color: muted),
                 ),
                 const SizedBox(height: 18),

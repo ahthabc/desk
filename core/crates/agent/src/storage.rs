@@ -215,6 +215,22 @@ impl Store {
     }
 }
 
+#[cfg(all(test, windows))]
+#[test]
+fn identity_is_dpapi_protected_and_never_overwritten() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store(dir.path().to_owned());
+    store.create(b"test identity")?;
+    assert!(store.create(b"replacement").is_err());
+    let protected = fs::read(store.0.join("identity"))?;
+    assert_ne!(protected, b"test identity");
+    assert_eq!(crate::windows::dpapi(&protected, false)?, b"test identity");
+    assert_eq!(store.load()?, b"test identity");
+    store.clear()?;
+    assert!(!store.enrolled()?);
+    Ok(())
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
