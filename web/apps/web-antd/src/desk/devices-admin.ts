@@ -32,7 +32,7 @@ export interface Device {
   macosAccessibility: PermissionStatus;
   macosScreenRecording: PermissionStatus;
   secureDesktopAccess: boolean;
-  // 在线的独立服务 Windows 设备上报本机管理员开关；离线或旧版设备不返回。
+  // 在线的独立服务 Windows 设备上报本机管理员开关，旧版视为未开启；离线时不返回。
   supportsSecureDesktop?: boolean;
 }
 
@@ -47,7 +47,8 @@ export function secureDesktopLabel(
   if (!device.secureDesktopAccess) return '已关闭';
   if (device.supportsSecureDesktop === true) return '已生效';
   if (device.supportsSecureDesktop === false) return '后台已开启，设备端未开启';
-  return '后台已开启，设备离线或版本较旧';
+  // 旧版设备在线时上报 false，与未开启的新版相同，无法区分版本。
+  return '后台已开启，设备离线';
 }
 
 export function remoteControlLabel(allowed: Device['remoteControlAllowed']) {

@@ -186,7 +186,7 @@ export async function testDevices(page, { username, groupName, headers }, device
   const secure = detail.locator('tr').filter({ hasText: '安全桌面访问' });
   await secure.getByText('已关闭').waitFor();
   for (const [label, after] of [
-    ['开启', '后台已开启，设备离线或版本较旧'],
+    ['开启', '后台已开启，设备离线'],
     ['关闭', '已关闭'],
   ]) {
     await button(label, secure).click();

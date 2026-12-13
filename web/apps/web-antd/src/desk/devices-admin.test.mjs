@@ -125,5 +125,6 @@ test('安全桌面访问的状态区分后台开关和设备端开关', () => {
   assert.equal(label(false, undefined), '已关闭');
   assert.equal(label(true, true), '已生效');
   assert.equal(label(true, false), '后台已开启，设备端未开启');
-  assert.equal(label(true, undefined), '后台已开启，设备离线或版本较旧');
+  // 在线的旧版设备与未开启的新版无法区分，均显示设备端未开启。
+  assert.equal(label(true, undefined), '后台已开启，设备离线');
 });

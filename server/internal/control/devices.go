@@ -217,7 +217,7 @@ type inventoryDevice struct {
 	RemoteControlAllowed *bool  `json:"remoteControlAllowed"`
 	MacosScreenRecording string `json:"macosScreenRecording"`
 	MacosAccessibility   string `json:"macosAccessibility"`
-	// 在线时设备端上报的本机开关。离线或旧版设备不返回。
+	// 在线时设备端上报的本机开关，旧版设备视为未开启。离线时不返回。
 	SupportsSecureDesktop *bool `json:"supportsSecureDesktop,omitempty"`
 }
 
