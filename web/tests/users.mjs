@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { otp } from './fixture.mjs';
 
-export async function testUsers(page, password) {
+export async function withTestUser(page, password, run) {
   const button = (name, scope = page) => scope.getByRole('button', { name, exact: true });
   const row = (name, scope = page) =>
     scope.locator('tbody tr').filter({
@@ -23,16 +24,18 @@ export async function testUsers(page, password) {
   await submit('创建');
 
   await button('编辑', row('desk-member')).click();
-  await field('用户名').fill('desk-edited');
+  const username = 'desk-edited';
+  const newPassword = password + '2';
+  await field('用户名').fill(username);
   await submit('保存');
-  const user = row('desk-edited');
+  const user = row(username);
   await user.getByText('普通用户').waitFor();
   for (const [name, path] of [
     ['重置密码', 'reset-password'],
     ['重置 TOTP', 'reset-totp'],
   ]) {
     await button(name, user).click();
-    if (path === 'reset-password') await field('新密码').fill(password + '2');
+    if (path === 'reset-password') await field('新密码').fill(newPassword);
     const [response] = await Promise.all([
       page.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith('/' + path)),
       submit('确认重置'),
@@ -51,18 +54,42 @@ export async function testUsers(page, password) {
   await field('组名').fill('临时用户组');
   await submit('创建');
   await button('编辑', row('临时用户组')).click();
-  await field('组名').fill('运维用户组');
+  const groupName = '运维用户组';
+  await field('组名').fill(groupName);
   await submit('保存');
-  const group = row('运维用户组');
+  const group = row(groupName);
   await button('成员', group).click();
   const drawer = page.locator('.ant-drawer-content');
   const picker = drawer.getByRole('combobox', { name: '选择成员' });
   await picker.click();
-  await picker.fill('desk-edited');
-  await page.locator('.ant-select-item-option').filter({ hasText: 'desk-edited' }).click();
+  await picker.fill(username);
+  await page.locator('.ant-select-item-option').filter({ hasText: username }).click();
   await button('添加成员', drawer).click();
   await submit('确认添加');
-  const member = row('desk-edited', drawer);
+  const member = row(username, drawer);
+  await member.waitFor();
+
+  // 用刚创建的普通用户登录桌面接口，后台页面保持管理员身份。
+  async function authenticate(path, data) {
+    const response = await page.request.post('/api/auth/' + path, { data });
+    assert.equal(response.status(), 200);
+    return (await response.json()).data;
+  }
+  const login = await authenticate('login', {
+    client: 'desktop',
+    username,
+    password: newPassword,
+  });
+  assert.equal(login.step, 'setup');
+  const setup = await authenticate('totp/setup', { challengeToken: login.challengeToken });
+  const { accessToken } = await authenticate('totp/activate', {
+    challengeToken: setup.challengeToken,
+    code: otp(setup.secret),
+  });
+  const result = await run({ username, groupName, headers: { Authorization: 'Bearer ' + accessToken } });
+
+  await page.goto('/user-groups');
+  await button('成员', group).click();
   await button('移除', member).click();
   await submit('确认移除');
   await member.waitFor({ state: 'detached' });
@@ -76,4 +103,5 @@ export async function testUsers(page, password) {
   await submit('确认删除');
   await user.waitFor({ state: 'detached' });
   console.log('OK Users, password and TOTP resets, user groups and memberships');
+  return result;
 }

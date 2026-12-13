@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 
-export async function testDevices(page) {
+export async function testDevices(page, { username, groupName, headers }, deviceId, enroll) {
   const button = (name, scope = page) => scope.getByRole('button', { name, exact: true });
   const row = (text, scope = page) =>
     scope.locator('tbody tr').filter({
@@ -15,6 +16,33 @@ export async function testDevices(page) {
   async function select(field, value) {
     await field.fill(value);
     await page.locator('.ant-select-item-option:visible').filter({ hasText: value }).click();
+  }
+  async function savePolicy(method, label) {
+    const [response] = await Promise.all([
+      page.waitForResponse((r) =>
+        r.request().method() === method && r.url().includes('/api/admin/policies'),
+      ),
+      submit(label),
+    ]);
+    assert.equal(response.status(), 200);
+    return (await response.json()).data;
+  }
+  async function checkGrants(expected) {
+    const response = await page.request.get('/api/client/devices', { headers });
+    assert.equal(response.status(), 200);
+    const { items, total } = (await response.json()).data;
+    assert.equal(total, expected.length);
+    assert.deepEqual(items.map(({ id, permission }) => [id, permission]).sort(), expected.sort());
+  }
+  async function checkDenied(id, permission) {
+    const response = await page.request.post('/api/client/sessions', {
+      headers,
+      data: { deviceId: id, permission, controllerPubkey: randomBytes(32).toString('hex') },
+    });
+    assert.equal(response.status(), 403);
+    const body = await response.json();
+    assert.equal(body.message, 'NOT_AUTHORIZED');
+    assert.equal(body.data, null);
   }
 
   await page.goto('/devices?pending=1');
@@ -65,27 +93,40 @@ export async function testDevices(page) {
   const token = row('Lab Group');
   await token.getByText('0 / 2').waitFor();
   assert.ok(!(await page.locator('body').innerText()).includes(secret), '令牌明文应在关闭对话框后移除');
+  const enrolled = await enroll('Token-Mac', secret);
+  assert.equal(enrolled.state, 'active');
+  await page.reload();
+  await token.getByText('1 / 2').waitFor();
   await button('撤销', token).click();
   await submit('确认撤销');
   await token.getByText('已撤销').waitFor();
+  await checkGrants([]);
+  for (const permission of ['view', 'control']) await checkDenied(enrolled.deviceId, permission);
 
   await page.goto('/policies');
   await button('新建策略').click();
   await dialog.getByLabel('策略名称').fill('实验室访问');
-  await select(dialog.locator('#subject'), 'admin');
+  await dialog.getByText('用户组', { exact: true }).click();
+  await select(dialog.locator('#subject'), groupName);
   await dialog.getByText('设备组', { exact: true }).click();
   await select(dialog.locator('#target'), 'Lab Group');
-  await submit('创建');
+  const created = await savePolicy('POST', '创建');
   const policy = row('实验室访问');
   await policy.getByText('仅查看').waitFor();
+  await checkGrants([[deviceId, 'view'], [enrolled.deviceId, 'view']]);
+  await checkDenied(enrolled.deviceId, 'control');
   await button('编辑', policy).click();
+  await dialog.getByText('用户', { exact: true }).click();
+  await select(dialog.locator('#subject'), username);
   await dialog.getByText('设备', { exact: true }).click();
   await button('保存', dialog).click();
   await dialog.getByText('请选择授权主体和目标').waitFor();
   await select(dialog.locator('#target'), 'Lab-Desk');
   await dialog.getByText('完全控制', { exact: true }).click();
-  await submit('保存');
+  const updated = await savePolicy('PUT', '保存');
   await policy.getByText('完全控制').waitFor();
+  await checkGrants([[deviceId, 'control']]);
+  await checkDenied(enrolled.deviceId, 'view');
   await button('详情', policy).click();
   await dialog.getByText(/Lab-Desk/).waitFor();
   await dialog.locator('.ant-modal-close').click();
@@ -99,19 +140,27 @@ export async function testDevices(page) {
   await button('删除', policy).click();
   await submit('确认删除');
   await policy.waitFor({ state: 'detached' });
+  await checkGrants([]);
+  for (const permission of ['view', 'control']) await checkDenied(deviceId, permission);
+  console.log('OK Desktop grants and direct ticket denials before, during and after policy changes');
 
   await page.goto('/device-groups');
   await button('成员', group).click();
-  await button('移除', member).click();
-  await submit('确认移除');
-  await member.waitFor({ state: 'detached' });
+  for (const item of [member, row('Token-Mac', drawer)]) {
+    await button('移除', item).click();
+    await submit('确认移除');
+    await item.waitFor({ state: 'detached' });
+  }
   await drawer.locator('.ant-drawer-close').click();
   await button('删除', group).click();
   await submit('确认删除');
   await group.waitFor({ state: 'detached' });
   await page.goto('/devices');
-  await button('删除', device).click();
-  await submit('删除');
-  await device.waitFor({ state: 'detached' });
+  for (const item of [device, row('Token-Mac')]) {
+    await button('删除', item).click();
+    await submit('删除');
+    await item.waitFor({ state: 'detached' });
+  }
   console.log('OK Device lifecycle, group membership, enrollment token and policy changes');
+  return { created, updated };
 }

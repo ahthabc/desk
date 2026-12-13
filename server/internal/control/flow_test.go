@@ -1,12 +1,14 @@
 package control
 
 import (
+	"crypto/ed25519"
+	"encoding/hex"
 	"encoding/json"
 	"strings"
 	"testing"
 )
 
-// 除首次创建超级管理员，全部操作走 HTTP，保持默认的 TOTP 要求。
+// 除首次创建超级管理员，全部操作走 HTTP 和设备信令，保持默认的 TOTP 要求。
 func TestHTTPControlFlow(t *testing.T) {
 	s := testServer(t)
 	if err := InitAdmin(s.DB, "root", testPassword); err != nil {
@@ -52,14 +54,22 @@ func TestHTTPControlFlow(t *testing.T) {
 		"groupId": dg, "maxUses": 1, "expiresAtMs": s.Now().UnixMilli() + 60000,
 	})["token"].(string)
 	private = append(private, enroll)
-	d := request(t, s, "POST", "/api/device/enroll", "", deviceInput(testDevicePublicKey(t), enroll), 200)
+	pub, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := request(t, s, "POST", "/api/device/enroll", "", deviceInput(hex.EncodeToString(pub), enroll), 200)
 	if d["state"] != "active" {
 		t.Fatal("令牌入网应直接启用")
+	}
+	deviceID := d["deviceId"].(string)
+	if _, auth := signalAuth(t, s, deviceID, key); auth.GetAuthOk() == nil {
+		t.Fatal("入网设备未通过信令认证")
 	}
 	// control 唯一来源是设备自动入组。另加一条 view，验证取最高权限并去重。
 	for _, grant := range []struct{ kind, id, level string }{
 		{"device_group", dg, "control"},
-		{"device", d["deviceId"].(string), "view"},
+		{"device", deviceID, "view"},
 	} {
 		admin("POST", "policies", map[string]string{
 			"name": "lab-" + grant.level, "subjectType": "user_group", "subjectId": ug,
@@ -74,12 +84,24 @@ func TestHTTPControlFlow(t *testing.T) {
 		t.Fatal("设备列表未按授权去重")
 	}
 	item := items[0].(map[string]any)
-	if item["id"] != d["deviceId"] || item["permission"] != "control" {
+	if item["id"] != deviceID || item["permission"] != "control" || item["online"] != true {
 		t.Fatal("未匹配设备组的完全控制策略")
 	}
+	in := map[string]string{"deviceId": deviceID, "permission": "control", "controllerPubkey": testDevicePublicKey(t)}
+	request(t, s, "POST", "/api/client/sessions", desktop, in, 200)
 	admin("DELETE", member, nil)
 	if page = devices(); page["total"] != float64(0) || len(page["items"].([]any)) != 0 {
 		t.Fatal("移出组后仍能看到设备")
+	}
+	if !s.Online(deviceID) {
+		t.Fatal("移出用户后设备应仍在线")
+	}
+	for _, permission := range []string{"view", "control"} {
+		in["permission"] = permission
+		request(t, s, "POST", "/api/client/sessions", desktop, in, 403)
+	}
+	if sessions := admin("GET", "sessions?deviceId="+deviceID, nil); sessions["total"] != float64(1) {
+		t.Fatal("拒绝签票不应创建会话")
 	}
 
 	logs := admin("GET", "audit-logs?actorId="+actor, nil)

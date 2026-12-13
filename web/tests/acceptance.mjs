@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { withServer, otp } from './fixture.mjs';
 import { testTabs } from './tabs.mjs';
-import { testUsers } from './users.mjs';
+import { withTestUser } from './users.mjs';
 import { testDevices } from './devices.mjs';
 import { testRecords } from './records.mjs';
 import { testRoles } from './roles.mjs';
@@ -43,25 +43,29 @@ await withServer(async ({ page, password, context, dir }) => {
   await page.getByText('暂无操作日志').waitFor();
   console.log('OK Login, TOTP setup, cookie rotation, logout and TOTP sign-in');
 
-  const enroll = async () => {
+  const enroll = async (hostname = 'Lab-Mac', token) => {
     const res = await context.request.post('/api/device/enroll', {
       data: {
-        hostname: 'Lab-Mac',
+        hostname,
+        token,
         os: 'macOS',
         publicKey: randomBytes(32).toString('hex'),
       },
     });
     assert.equal(res.status(), 200);
+    return (await res.json()).data;
   };
-  await testUsers(page, password);
-  await enroll();
+  const pending = await enroll();
+  assert.equal(pending.state, 'pending');
   await page.goto('/overview');
   await page.locator('.metric.orange b').getByText('1', { exact: true }).waitFor();
   await page.getByRole('link', { name: /待审批设备/ }).click();
   await page.getByText('Lab-Mac', { exact: true }).waitFor();
   assert.equal(new URL(page.url()).searchParams.get('pending'), '1');
-  await testDevices(page);
-  await testRecords(page, dir);
+  const policies = await withTestUser(page, password, (member) =>
+    testDevices(page, member, pending.deviceId, enroll),
+  );
+  await testRecords(page, dir, policies);
   await enroll();
   await testRoles(page, password, login, dir);
   await testTabs(page, password);
