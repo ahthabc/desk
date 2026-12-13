@@ -1,0 +1,21 @@
+[package]
+name = "desk-session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+desk-auth = { path = "../auth" }
+anyhow = "1"
+desk-codec = { path = "../codec" }
+desk-proto = { path = "../proto" }
+desk-net = { path = "../net" }
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+tokio = { version = "1", features = ["sync", "time", "macros", "rt-multi-thread", "io-util"] }
+
+[dev-dependencies]
+hex = "0.4"
+serde_json = "1"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+tokio = { version = "1", features = ["test-util"] }

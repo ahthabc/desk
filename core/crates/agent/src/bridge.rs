@@ -1,0 +1,601 @@
+use crate::ipc::{Kind, Packet};
+use anyhow::{Context, Result, ensure};
+use desk_codec::Encoded;
+use desk_net::Desktop;
+use desk_proto::v1::{AgentStatus, DeviceState, Reason, VideoCodec};
+use desk_session::{Backend, Command};
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+
+#[derive(Default, Clone)]
+pub struct Hub(Arc<Mutex<State>>);
+
+#[derive(Default)]
+struct State {
+    enabled: bool,
+    online: bool,
+    deleted: bool,
+    state: Option<&'static str>,
+    worker: Option<Worker>,
+}
+
+struct Worker {
+    desktop: Desktop,
+    status: AgentStatus,
+    run: Option<u64>,
+    epoch: Option<u32>,
+    commands: mpsc::Sender<Packet>,
+    capturing: bool,
+    force: bool,
+    last_keyframe: Option<Instant>,
+    frames: Option<mpsc::Sender<(u32, Encoded)>>,
+}
+
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    time::{Duration, Instant, interval, timeout},
+};
+
+fn absent() -> AgentStatus {
+    AgentStatus {
+        unavailable_reason: Reason::NoActiveSession as _,
+        ..Default::default()
+    }
+}
+
+impl Hub {
+    pub fn enabled(&self) -> bool {
+        let s = self.0.lock().unwrap();
+        s.enabled && s.online
+    }
+    pub fn deleted_by_server(&self) -> bool {
+        self.0.lock().unwrap().deleted
+    }
+    pub fn summary(&self, initial: &str) -> String {
+        let s = self.0.lock().unwrap();
+        let signal = if s.online { "online" } else { "offline" };
+        let worker = match &s.worker {
+            None => "offline",
+            Some(w) if w.status.desktop_available => "ready",
+            Some(w) => w.status.unavailable_reason().as_str_name(),
+        };
+        format!(
+            "state={} signal={signal} worker={worker}",
+            s.state.unwrap_or(initial)
+        )
+    }
+    fn attach(&self, session: u64) -> Result<mpsc::Receiver<Packet>> {
+        let mut s = self.0.lock().unwrap();
+        ensure!(s.enabled && s.online && s.worker.is_none());
+        let (commands, rx) = mpsc::channel(128);
+        s.worker = Some(Worker {
+            desktop: Desktop {
+                session,
+                worker: rand::random(),
+                width: 0,
+                height: 0,
+                codec: VideoCodec::Vp9,
+            },
+            status: absent(),
+            run: None,
+            epoch: None,
+            commands,
+            capturing: false,
+            force: false,
+            last_keyframe: None,
+            frames: None,
+        });
+        Ok(rx)
+    }
+    fn receive(&self, msg: Packet) -> Result<()> {
+        let mut s = self.0.lock().unwrap();
+        let w = s.worker.as_mut().context("worker disconnected")?;
+        match msg.kind() {
+            Kind::Ready => {
+                let status = msg.status.context("missing status")?;
+                if status.desktop_available {
+                    ensure!(
+                        msg.width != 0
+                            && msg.height != 0
+                            && msg.width as u64 * msg.height as u64 <= 1920 * 1080
+                    );
+                    w.desktop.width = msg.width;
+                    w.desktop.height = msg.height;
+                }
+                w.status = status;
+            }
+            Kind::Frame => {
+                // 记录实际编码完成的关键帧。即使入队失败或暂停，也要遵守每秒一次的限制。
+                if w.run == Some(msg.session) && msg.keyframe {
+                    w.last_keyframe = Some(Instant::now());
+                }
+                if w.epoch == Some(msg.epoch)
+                    && w.run == Some(msg.session)
+                    && w.status.desktop_available
+                {
+                    // 若 IPC 后端丢失了参考帧，必须跳过所有后续差分帧，直到新关键帧入队。
+                    if !w.force || msg.keyframe {
+                        w.force = !w.frames.as_ref().is_some_and(|tx| {
+                            tx.try_send((
+                                msg.epoch,
+                                Encoded {
+                                    keyframe: msg.keyframe,
+                                    data: msg.video,
+                                },
+                            ))
+                            .is_ok()
+                        });
+                    }
+                }
+            }
+            _ => anyhow::bail!("invalid worker message"),
+        }
+        Ok(())
+    }
+    fn detach(&self) {
+        self.0.lock().unwrap().worker = None;
+    }
+
+    /// 每次只服务一个经 OS 认证的 worker。监视和读写分开，避免定时器取消半包读取。
+    pub async fn bridge(
+        &self,
+        io: impl AsyncRead + AsyncWrite + Unpin,
+        mut session: impl FnMut() -> Option<u64>,
+    ) -> Result<()> {
+        let sid = session().context("no local session")?;
+        let mut commands = self.attach(sid)?;
+        let (mut r, mut w) = tokio::io::split(io);
+        let ack = tokio::sync::Notify::new();
+        let reader = async {
+            loop {
+                let pkt = timeout(
+                    Duration::from_secs(5),
+                    Packet::read(&mut r, (8 << 20) + 1024),
+                )
+                .await??;
+                if pkt.kind() == Kind::Ack {
+                    ack.notify_one();
+                } else {
+                    self.receive(pkt)?;
+                }
+            }
+        };
+        let writer = async {
+            let mut poll = interval(Duration::from_millis(200));
+            Packet {
+                session: sid,
+                ..Packet::new(Kind::Activate)
+            }
+            .send(&mut w)
+            .await?;
+            loop {
+                tokio::select! {
+                    _ = poll.tick() => ensure!(session() == Some(sid), "local session changed"),
+                    cmd = commands.recv() => {
+                        let cmd = cmd.context("disconnected")?;
+                        ensure!(!commands.is_closed(), "worker disconnected");
+                        if matches!(cmd.kind(), Kind::Input | Kind::Capture) {
+                            let live = self.0.lock().unwrap().worker.as_ref().is_some_and(|w| {
+                                w.epoch == Some(cmd.epoch)
+                                    && w.run == Some(cmd.session)
+                                    && w.status.desktop_available
+                            });
+                            if !live {
+                                continue;
+                            }
+                            // 至多一条已发出但尚未执行的命令。暂停或撤销时，剩下的本地队列
+                            // 仍在服务里，依据 run/epoch 直接丢弃，不会积压在 OS 管道里。
+                            cmd.send(&mut w).await?;
+                            timeout(Duration::from_secs(2), ack.notified()).await?;
+                            if cmd.kind() == Kind::Capture {
+                                if let Some(worker) = self.0.lock().unwrap().worker.as_mut() {
+                                    if worker.run == Some(cmd.session)
+                                        && worker.epoch == Some(cmd.epoch)
+                                    {
+                                        worker.capturing = false;
+                                    }
+                                }
+                            }
+                        } else {
+                            cmd.send(&mut w).await?;
+                        }
+                    }
+                }
+            }
+        };
+        let result: Result<()> = tokio::select! { r=reader=>r, w=writer=>w };
+        self.detach();
+        result
+    }
+}
+
+impl Backend for Hub {
+    fn signal(&self, state: Option<DeviceState>) {
+        let mut s = self.0.lock().unwrap();
+        s.online = state.is_some();
+        if let Some(state) = state {
+            s.enabled = state == DeviceState::Active;
+            s.state = Some(if s.enabled { "active" } else { "pending" });
+            if !s.enabled {
+                s.worker = None;
+            }
+        }
+    }
+    fn rejected(&self, reason: desk_proto::v1::AuthRejectReason) {
+        let mut s = self.0.lock().unwrap();
+        s.enabled = false;
+        s.online = false;
+        s.state = Some(if reason == desk_proto::v1::AuthRejectReason::Disabled {
+            "disabled"
+        } else {
+            "rejected"
+        });
+        s.worker = None;
+    }
+    fn deleted(&self) {
+        *self.0.lock().unwrap() = State {
+            deleted: true,
+            ..Default::default()
+        };
+    }
+    fn status(&self) -> AgentStatus {
+        self.0
+            .lock()
+            .unwrap()
+            .worker
+            .as_ref()
+            .map_or_else(absent, |w| w.status)
+    }
+    fn instance(&self) -> Option<(u64, u64)> {
+        self.0
+            .lock()
+            .unwrap()
+            .worker
+            .as_ref()
+            .map(|w| (w.desktop.session, w.desktop.worker))
+    }
+    fn desktop(&self) -> Result<Desktop, Reason> {
+        let s = self.0.lock().unwrap();
+        let w = s.worker.as_ref().ok_or(Reason::NoActiveSession)?;
+        if !w.status.desktop_available {
+            return Err(w.status.unavailable_reason());
+        }
+        Ok(w.desktop)
+    }
+    fn command(&self, cmd: Command) -> Result<()> {
+        let mut s = self.0.lock().unwrap();
+        let w = s.worker.as_mut().context("worker disconnected")?;
+        let mut pkt = match cmd {
+            Command::Start { desktop, epoch } => {
+                ensure!(
+                    desktop.session == w.desktop.session
+                        && desktop.worker == w.desktop.worker
+                        && w.status.desktop_available,
+                    "desktop changed"
+                );
+                w.run.get_or_insert_with(rand::random);
+                w.epoch = Some(epoch);
+                w.capturing = false;
+                w.force = w.last_keyframe.is_some();
+                Packet {
+                    width: desktop.width,
+                    height: desktop.height,
+                    ..Packet::new(Kind::Start)
+                }
+            }
+            Command::Capture {
+                epoch,
+                force,
+                bitrate,
+                fps,
+            } => {
+                if w.epoch != Some(epoch) || !w.status.desktop_available {
+                    return Ok(());
+                }
+                // 未恢复参考帧前不能发送差分帧。队列满时保留请求，等下一次采集再试。
+                if w.capturing
+                    || w.frames.as_ref().is_some_and(|tx| tx.capacity() == 0)
+                    || ((force || w.force)
+                        && w.last_keyframe
+                            .is_some_and(|t| t.elapsed() < Duration::from_secs(1)))
+                {
+                    w.force |= force;
+                    return Ok(());
+                }
+                w.capturing = true;
+                Packet {
+                    keyframe: force || w.force,
+                    bitrate,
+                    fps,
+                    ..Packet::new(Kind::Capture)
+                }
+            }
+            Command::Input(event) => {
+                if w.epoch != Some(event.desktop_epoch) || !w.status.desktop_available {
+                    return Ok(());
+                }
+                if matches!(event.event, Some(desk_proto::v1::input_event::Event::Key(k)) if !desk_input::supports_key(k.usb_hid_usage))
+                {
+                    return Ok(());
+                }
+                Packet {
+                    input: Some(event),
+                    ..Packet::new(Kind::Input)
+                }
+            }
+            Command::Pause => {
+                w.epoch = None;
+                Packet::new(Kind::Pause)
+            }
+            Command::Stop => {
+                w.run = None;
+                w.last_keyframe = None;
+                w.epoch = None;
+                w.frames = None;
+                Packet::new(Kind::Stop)
+            }
+        };
+        pkt.session = w.run.unwrap_or_default();
+        pkt.epoch = w.epoch.unwrap_or_default();
+        // 始终保留 Pause/Stop 的位置。拥塞时让会话结束并清理原生资源。
+        if matches!(pkt.kind(), Kind::Input | Kind::Capture) && w.commands.capacity() <= 2 {
+            anyhow::bail!("worker queue saturated")
+        }
+        if w.commands.try_send(pkt).is_err() {
+            s.worker = None;
+            anyhow::bail!("worker blocked")
+        }
+        Ok(())
+    }
+    fn subscribe(&self) -> mpsc::Receiver<(u32, Encoded)> {
+        let (tx, rx) = mpsc::channel(2);
+        if let Some(w) = &mut self.0.lock().unwrap().worker {
+            w.frames = Some(tx)
+        }
+        rx
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use desk_proto::v1::InputEvent;
+    fn ready() -> Packet {
+        Packet {
+            width: 800,
+            height: 600,
+            status: Some(AgentStatus {
+                desktop_available: true,
+                ..Default::default()
+            }),
+            ..Packet::new(Kind::Ready)
+        }
+    }
+
+    #[test]
+    fn worker_activation_follows_authenticated_state() -> Result<()> {
+        let hub = Hub::default();
+        assert!(hub.attach(1).is_err());
+        hub.signal(Some(DeviceState::Pending));
+        assert!(!hub.enabled());
+        hub.signal(Some(DeviceState::Active));
+        assert!(hub.enabled());
+        let rx = hub.attach(1)?;
+        hub.receive(ready())?;
+        assert!(hub.desktop().is_ok());
+        hub.signal(None);
+        assert!(!rx.is_closed());
+        hub.deleted();
+        assert!(rx.is_closed());
+        assert!(!hub.enabled());
+        Ok(())
+    }
+
+    #[test]
+    fn old_worker_old_epoch_and_previous_run_are_isolated() -> Result<()> {
+        let hub = Hub::default();
+        hub.signal(Some(DeviceState::Active));
+        let mut rx = hub.attach(7)?;
+        hub.receive(ready())?;
+        let desktop = hub.desktop().unwrap();
+        hub.command(Command::Start { desktop, epoch: 1 })?;
+        let mut video = hub.subscribe();
+        let first = rx.try_recv()?;
+        hub.command(Command::Pause)?;
+        hub.command(Command::Start { desktop, epoch: 2 })?;
+        assert_eq!(rx.try_recv()?.kind(), Kind::Pause);
+        assert_eq!(rx.try_recv()?.kind(), Kind::Start);
+        let event = InputEvent {
+            desktop_epoch: 1,
+            ..Default::default()
+        };
+        hub.command(Command::Input(event))?;
+        assert!(rx.try_recv().is_err());
+        let mut frame = Packet {
+            session: first.session,
+            epoch: 1,
+            video: vec![3],
+            ..Packet::new(Kind::Frame)
+        };
+        hub.receive(frame.clone())?;
+        assert!(video.try_recv().is_err());
+        frame.epoch = 2;
+        hub.receive(frame.clone())?;
+        assert_eq!(video.try_recv()?.1.data, vec![3]);
+        hub.command(Command::Stop)?;
+        hub.command(Command::Start { desktop, epoch: 1 })?;
+        let mut video = hub.subscribe();
+        frame.epoch = 1;
+        hub.receive(frame)?;
+        assert!(video.try_recv().is_err());
+        hub.detach();
+        let mut next = hub.attach(7)?;
+        hub.receive(ready())?;
+        assert!(hub.command(Command::Start { desktop, epoch: 1 }).is_err());
+        assert!(next.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_keys_do_not_reach_the_worker_or_interrupt_later_input() -> Result<()> {
+        use desk_proto::v1::{KeyEvent, input_event::Event};
+        let hub = Hub::default();
+        hub.signal(Some(DeviceState::Active));
+        let mut rx = hub.attach(7)?;
+        hub.receive(ready())?;
+        hub.command(Command::Start {
+            desktop: hub.desktop().unwrap(),
+            epoch: 1,
+        })?;
+        assert_eq!(rx.try_recv()?.kind(), Kind::Start);
+        let key = |usb_hid_usage, down| InputEvent {
+            desktop_epoch: 1,
+            event: Some(Event::Key(KeyEvent {
+                usb_hid_usage,
+                down,
+            })),
+        };
+        for down in [true, false] {
+            hub.command(Command::Input(key(0x48, down)))?;
+            hub.command(Command::Input(key(0x04, down)))?;
+            assert_eq!(rx.try_recv()?.input, Some(key(0x04, down)));
+            assert!(rx.try_recv().is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_video_queue_coalesces_recovery_across_pause_and_resume() -> Result<()> {
+        let hub = Hub::default();
+        hub.signal(Some(DeviceState::Active));
+        let mut rx = hub.attach(7)?;
+        hub.receive(ready())?;
+        let desktop = hub.desktop().unwrap();
+        hub.command(Command::Start { desktop, epoch: 1 })?;
+        let session = rx.try_recv()?.session;
+        let mut video = hub.subscribe();
+        for keyframe in [true, false, false] {
+            hub.receive(Packet {
+                session,
+                epoch: 1,
+                keyframe,
+                video: vec![1],
+                ..Packet::new(Kind::Frame)
+            })?;
+        }
+        let capture = |epoch, force| Command::Capture {
+            epoch,
+            force,
+            bitrate: 2_000_000,
+            fps: 30,
+        };
+        hub.command(capture(1, false))?;
+        assert!(rx.try_recv().is_err());
+        assert!(video.try_recv()?.1.keyframe);
+        hub.command(capture(1, true))?;
+        assert!(rx.try_recv().is_err());
+        hub.command(Command::Pause)?;
+        hub.command(Command::Start { desktop, epoch: 2 })?;
+        assert_eq!(rx.try_recv()?.kind(), Kind::Pause);
+        assert_eq!(rx.try_recv()?.kind(), Kind::Start);
+        tokio::time::advance(Duration::from_millis(999)).await;
+        hub.command(capture(2, true))?;
+        assert!(rx.try_recv().is_err());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        hub.command(capture(2, false))?;
+        let retry = rx.try_recv()?;
+        assert!(retry.keyframe);
+        assert_eq!((retry.session, retry.epoch), (session, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn lost_local_frames_force_reference_recovery() -> Result<()> {
+        let hub = Hub::default();
+        hub.signal(Some(DeviceState::Active));
+        let mut rx = hub.attach(7)?;
+        hub.receive(ready())?;
+        hub.command(Command::Start {
+            desktop: hub.desktop().unwrap(),
+            epoch: 1,
+        })?;
+        let mut video = hub.subscribe();
+        let session = rx.try_recv()?.session;
+        for data in [1, 2, 3] {
+            hub.receive(Packet {
+                session,
+                epoch: 1,
+                video: vec![data],
+                ..Packet::new(Kind::Frame)
+            })?;
+        }
+        assert_eq!(video.try_recv()?.1.data, vec![1]);
+        hub.command(Command::Capture {
+            force: false,
+            bitrate: 1_000_000,
+            fps: 30,
+            epoch: 1,
+        })?;
+        assert!(rx.try_recv()?.keyframe);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn saturated_ipc_discards_pending_input_before_pause() -> Result<()> {
+        let hub = Hub::default();
+        hub.signal(Some(DeviceState::Active));
+        let (io, mut peer) = tokio::io::duplex(4096);
+        let bridge = hub.bridge(io, || Some(9));
+        let test = async {
+            assert_eq!(Packet::read(&mut peer, 4096).await?.kind(), Kind::Activate);
+            ready().send(&mut peer).await?;
+            while hub.desktop().is_err() {
+                tokio::task::yield_now().await;
+            }
+            hub.command(Command::Start {
+                desktop: hub.desktop().unwrap(),
+                epoch: 1,
+            })?;
+            assert_eq!(Packet::read(&mut peer, 4096).await?.kind(), Kind::Start);
+            for _ in 0..32 {
+                hub.command(Command::Input(InputEvent {
+                    desktop_epoch: 1,
+                    ..Default::default()
+                }))?;
+            }
+            assert_eq!(Packet::read(&mut peer, 4096).await?.kind(), Kind::Input);
+            hub.command(Command::Pause)?;
+            Packet::new(Kind::Ack).send(&mut peer).await?;
+            assert_eq!(Packet::read(&mut peer, 4096).await?.kind(), Kind::Pause);
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(2), async {
+            tokio::select! {result=bridge=>result,result=test=>result}
+        })
+        .await?
+    }
+
+    #[test]
+    fn capture_backlog_never_starves_pause() -> Result<()> {
+        let hub = Hub::default();
+        hub.signal(Some(DeviceState::Active));
+        let mut rx = hub.attach(7)?;
+        hub.receive(ready())?;
+        hub.command(Command::Start {
+            desktop: hub.desktop().unwrap(),
+            epoch: 1,
+        })?;
+        for _ in 0..200 {
+            hub.command(Command::Capture {
+                force: false,
+                bitrate: 1_000_000,
+                fps: 30,
+                epoch: 1,
+            })?;
+        }
+        hub.command(Command::Pause)?;
+        assert_eq!(rx.try_recv()?.kind(), Kind::Start);
+        assert_eq!(rx.try_recv()?.kind(), Kind::Capture);
+        assert_eq!(rx.try_recv()?.kind(), Kind::Pause);
+        Ok(())
+    }
+}

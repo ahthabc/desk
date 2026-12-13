@@ -9,12 +9,22 @@ use futures_util::{SinkExt, StreamExt};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio::{
     net::TcpStream,
-    time::{Instant, timeout},
+    time::{Instant, timeout, timeout_at},
 };
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
     tungstenite::{Message, http::Uri, protocol::WebSocketConfig},
 };
+
+#[derive(Debug)]
+pub struct DeviceRejected(pub AuthRejectReason);
+
+impl std::fmt::Display for DeviceRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "device rejected: {:?}", self.0)
+    }
+}
+impl std::error::Error for DeviceRejected {}
 
 #[derive(Clone)]
 pub struct Signal {
@@ -25,6 +35,8 @@ pub struct Signal {
 pub struct Wire {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     queue: VecDeque<Body>,
+    // recv 会被外层轮询取消，超时必须跨 future 保留。
+    last_received: Instant,
 }
 
 impl Signal {
@@ -60,6 +72,7 @@ impl Signal {
         Ok(Wire {
             ws,
             queue: VecDeque::new(),
+            last_received: Instant::now(),
         })
     }
 
@@ -96,7 +109,7 @@ impl Signal {
                 {
                     ok
                 }
-                Body::AuthRejected(r) => bail!("device rejected: {:?}", r.reason()),
+                Body::AuthRejected(r) => return Err(DeviceRejected(r.reason()).into()),
                 _ => bail!("invalid AuthOk"),
             };
             let instant = Instant::now();
@@ -134,20 +147,45 @@ impl Wire {
 
     pub(crate) async fn read(&mut self) -> Result<Body> {
         loop {
-            match timeout(Duration::from_secs(60), self.ws.next())
+            let msg = timeout_at(self.last_received + Duration::from_secs(60), self.ws.next())
                 .await?
-                .context("signal closed")??
-            {
+                .context("signal closed")??;
+            self.last_received = Instant::now();
+            match msg {
                 Message::Binary(bytes) => {
                     return SignalMessage::decode(bytes)?.body.context("empty signal");
                 }
-                Message::Ping(_) => self.ws.flush().await?,
+                Message::Ping(_) => timeout(Duration::from_secs(5), self.ws.flush()).await??,
                 Message::Pong(_) => continue,
                 _ => bail!("unexpected frame or closed signal"),
             }
         }
     }
 }
+#[cfg(test)]
+pub(crate) async fn wire_pair() -> Result<(Wire, Wire)> {
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let (client, (server, _)) = tokio::try_join!(
+        TcpStream::connect(listener.local_addr()?),
+        listener.accept()
+    )?;
+    let raw = async |socket: TcpStream, role| {
+        socket.set_nodelay(true)?;
+        let ws = WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(socket), role, None).await;
+        Ok::<_, anyhow::Error>(Wire {
+            ws,
+            queue: VecDeque::new(),
+            last_received: Instant::now(),
+        })
+    };
+    Ok((
+        raw(client, Role::Client).await?,
+        raw(server, Role::Server).await?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,5 +202,23 @@ mod tests {
             assert!(Signal::new(s, None).is_err());
         }
         assert!(Signal::new("https://[::1]:443", None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn periodic_poll_does_not_restart_silence_timeout() -> Result<()> {
+        let (mut client, _server) = wire_pair().await?;
+        tokio::time::pause();
+        for _ in 0..59 {
+            assert!(
+                timeout(Duration::from_secs(1), client.recv())
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(matches!(
+            timeout(Duration::from_secs(2), client.recv()).await,
+            Ok(Err(_))
+        ));
+        Ok(())
     }
 }

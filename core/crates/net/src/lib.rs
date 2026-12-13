@@ -8,5 +8,5 @@ pub mod signal;
 mod socket;
 
 pub use reservation::Desktop;
-pub use session::{Device, Link, Offer};
+pub use session::{Device, HandshakeNotice, Link, Offer};
 pub use socket::Network;

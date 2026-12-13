@@ -1,0 +1,268 @@
+use super::*;
+use windows::{
+    Win32::{
+        Foundation::{HANDLE, HMODULE},
+        Graphics::{
+            Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
+            Direct3D11::*,
+            Dxgi::{Common::*, *},
+        },
+        System::{RemoteDesktop::*, StationsAndDesktops::*, Threading::GetCurrentThreadId},
+    },
+    core::Interface,
+};
+
+pub fn session_id() -> Option<u64> {
+    unsafe {
+        let mut sid = 0;
+        ProcessIdToSessionId(std::process::id(), &mut sid).ok()?;
+        (sid != 0 && sid != u32::MAX && WTSGetActiveConsoleSessionId() == sid).then_some(sid.into())
+    }
+}
+fn is_default(desktop: HDESK) -> Option<bool> {
+    let mut name = [0u16; 128];
+    unsafe {
+        GetUserObjectInformationW(
+            HANDLE(desktop.0),
+            UOI_NAME,
+            Some(name.as_mut_ptr().cast()),
+            size_of_val(&name) as u32,
+            None,
+        )
+    }
+    .ok()?;
+    let end = name.iter().position(|&v| v == 0)?;
+    Some(
+        String::from_utf16(&name[..end])
+            .ok()?
+            .eq_ignore_ascii_case("Default"),
+    )
+}
+fn unlocked() -> Option<bool> {
+    unsafe {
+        let thread = GetThreadDesktop(GetCurrentThreadId()).ok()?;
+        if !is_default(thread)? {
+            return Some(false);
+        }
+        let input = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS).ok()?;
+        let result = is_default(input);
+        let _ = CloseDesktop(input);
+        result
+    }
+}
+pub(crate) fn check(_prompt: bool) -> (Option<u64>, AgentStatus) {
+    let sid = session_id();
+    (sid, guard::probe(sid, unlocked().map(|v| !v), None))
+}
+
+fn primary() -> Result<(IDXGIAdapter1, IDXGIOutput1, DXGI_OUTPUT_DESC)> {
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+        for i in 0.. {
+            let adapter = factory
+                .EnumAdapters1(i)
+                .context("no primary DXGI adapter")?;
+            for j in 0.. {
+                let output = match adapter.EnumOutputs(j) {
+                    Ok(value) => value,
+                    Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                    Err(e) => return Err(e.into()),
+                };
+                let desc = output.GetDesc()?;
+                let r = desc.DesktopCoordinates;
+                if desc.AttachedToDesktop.as_bool() && r.left == 0 && r.top == 0 {
+                    return Ok((adapter, output.cast()?, desc));
+                }
+            }
+        }
+    }
+    anyhow::bail!("no primary output")
+}
+
+pub fn dimensions() -> Result<(u32, u32)> {
+    let rect = primary()?.2.DesktopCoordinates;
+    Ok((rect.right.try_into()?, rect.bottom.try_into()?))
+}
+
+pub(crate) struct Source {
+    output: IDXGIOutput1,
+    desktop: IDXGIOutputDuplication,
+    context: ID3D11DeviceContext,
+    staging: ID3D11Texture2D,
+    desc: DXGI_OUTPUT_DESC,
+    position: DXGI_OUTDUPL_POINTER_POSITION,
+    shape: DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    cursor: Vec<u8>,
+}
+
+impl Source {
+    pub fn new() -> Result<Self> {
+        let (adapter, output, desc) = primary()?;
+        let r = desc.DesktopCoordinates;
+        let (mut w, mut h) = (u32::try_from(r.right)?, u32::try_from(r.bottom)?);
+        pixel_bytes(w, h)?;
+        if matches!(
+            desc.Rotation,
+            DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270
+        ) {
+            std::mem::swap(&mut w, &mut h);
+        }
+        unsafe {
+            let (mut device, mut context) = (None, None);
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )?;
+            let device = device.context("missing D3D device")?;
+            let context = context.context("missing D3D context")?;
+            let desktop = output.DuplicateOutput(&device)?;
+            let mut staging = None;
+            device.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut staging),
+            )?;
+            Ok(Self {
+                output,
+                desktop,
+                context,
+                staging: staging.context("staging texture")?,
+                desc,
+                position: Default::default(),
+                shape: Default::default(),
+                cursor: vec![],
+            })
+        }
+    }
+
+    fn copy(
+        &mut self,
+        resource: Option<IDXGIResource>,
+        info: DXGI_OUTDUPL_FRAME_INFO,
+    ) -> Result<Pixels> {
+        let texture: ID3D11Texture2D = resource.context("no desktop texture")?.cast()?;
+        let rect = self.desc.DesktopCoordinates;
+        let (width, height) = (rect.right as u32, rect.bottom as u32);
+        let mut frame = Pixels {
+            width,
+            height,
+            bgra: vec![0; pixel_bytes(width, height)?],
+        };
+        unsafe {
+            let mut src = D3D11_TEXTURE2D_DESC::default();
+            let mut dst = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut src);
+            self.staging.GetDesc(&mut dst);
+            ensure!(
+                (src.Width, src.Height, src.Format) == (dst.Width, dst.Height, dst.Format),
+                "DXGI format changed"
+            );
+            self.context.CopyResource(&self.staging, &texture);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            // Map pins this staging texture through Unmap. Copy only row data,
+            // skipping the device-dependent padding at the end of each row.
+            let valid = !mapped.pData.is_null() && mapped.RowPitch >= src.Width * 4;
+            if valid {
+                for y in 0..src.Height {
+                    let ptr = mapped
+                        .pData
+                        .cast::<u8>()
+                        .add(y as usize * mapped.RowPitch as usize);
+                    let row = std::slice::from_raw_parts(ptr, src.Width as usize * 4);
+                    if self.desc.Rotation == DXGI_MODE_ROTATION_IDENTITY {
+                        let start = (y * width * 4) as usize;
+                        frame.bgra[start..start + row.len()].copy_from_slice(row);
+                    } else {
+                        for x in 0..src.Width {
+                            let (dx, dy) = match self.desc.Rotation {
+                                DXGI_MODE_ROTATION_ROTATE90 => (width - 1 - y, x),
+                                DXGI_MODE_ROTATION_ROTATE180 => (width - 1 - x, height - 1 - y),
+                                DXGI_MODE_ROTATION_ROTATE270 => (y, height - 1 - x),
+                                _ => (x, y),
+                            };
+                            let dest = ((dy * width + dx) * 4) as usize;
+                            let at = x as usize * 4;
+                            frame.bgra[dest..dest + 4].copy_from_slice(&row[at..at + 4]);
+                        }
+                    }
+                }
+            }
+            self.context.Unmap(&self.staging, 0);
+            ensure!(valid, "invalid mapped texture");
+            if info.LastMouseUpdateTime != 0 {
+                self.position = info.PointerPosition;
+            }
+            if info.PointerShapeBufferSize != 0 {
+                ensure!(info.PointerShapeBufferSize <= 16 << 20, "oversized cursor");
+                self.cursor.resize(info.PointerShapeBufferSize as usize, 0);
+                let mut size = 0;
+                self.desktop.GetFramePointerShape(
+                    info.PointerShapeBufferSize,
+                    self.cursor.as_mut_ptr().cast(),
+                    &mut size,
+                    &mut self.shape,
+                )?;
+                self.cursor.truncate(size as usize);
+            }
+        }
+        if self.position.Visible.as_bool() && !self.cursor.is_empty() {
+            let shape = self.shape;
+            let pos = self.position.Position;
+            cursor::Pointer {
+                kind: shape.Type,
+                width: shape.Width as usize,
+                height: shape.Height as usize,
+                pitch: shape.Pitch as usize,
+                bytes: &self.cursor,
+            }
+            .draw(&mut frame, pos.x, pos.y)?;
+        }
+        Ok(frame)
+    }
+
+    pub fn read(&mut self, force: bool) -> Result<Option<Pixels>> {
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource = None;
+        unsafe {
+            ensure!(self.output.GetDesc()? == self.desc, "desktop changed");
+            match self.desktop.AcquireNextFrame(
+                if force { 50 } else { 0 },
+                &mut info,
+                &mut resource,
+            ) {
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    // DXGI emits only changed frames. On an unchanged output a
+                    // forced keyframe must reencode the last complete surface.
+                    return Ok(None);
+                }
+                result => result?,
+            }
+            let frame = self.copy(resource, info);
+            self.desktop.ReleaseFrame()?;
+            let frame = frame?;
+            Ok(Some(frame))
+        }
+    }
+}

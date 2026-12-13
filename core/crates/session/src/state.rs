@@ -1,0 +1,231 @@
+use desk_net::Desktop;
+use desk_proto::v1::{Permission, Reason, SessionEvent, SessionEventAck};
+use std::{collections::VecDeque, time::Duration};
+use tokio::time::Instant;
+
+const LIMIT: Duration = Duration::from_secs(120);
+
+#[derive(PartialEq, Debug)]
+pub(crate) enum Change {
+    None,
+    Pause,
+    Resume,
+}
+
+pub(crate) struct Gate {
+    pub desktop: Desktop,
+    pub epoch: u32,
+    permission: Permission,
+    confirmed: Instant,
+    paused: Option<Instant>,
+}
+
+impl Gate {
+    pub fn new(desktop: Desktop, permission: Permission, confirmed: Instant) -> Self {
+        Self {
+            desktop,
+            permission,
+            confirmed,
+            paused: None,
+            epoch: 1,
+        }
+    }
+    pub fn input(&self, epoch: u32) -> bool {
+        self.permission == Permission::Control && self.running() && epoch == self.epoch
+    }
+    pub fn running(&self) -> bool {
+        self.paused.is_none()
+    }
+    pub fn deadline(&self) -> Instant {
+        self.paused
+            .map_or(self.confirmed, |p| p.min(self.confirmed))
+            + LIMIT
+    }
+    pub fn check(&self, now: Instant) -> Result<(), Reason> {
+        if now >= self.confirmed + LIMIT {
+            return Err(Reason::AuthConfirmTimeout);
+        }
+        if self.paused.is_some_and(|p| now >= p + LIMIT) {
+            return Err(Reason::DesktopUnavailable);
+        }
+        Ok(())
+    }
+    pub fn confirm(&mut self, now: Instant) -> Result<(), Reason> {
+        self.check(now)?;
+        self.confirmed = now;
+        Ok(())
+    }
+    pub fn observe(
+        &mut self,
+        desktop: Result<Desktop, Reason>,
+        now: Instant,
+    ) -> Result<Change, Reason> {
+        self.check(now)?;
+        match desktop {
+            Err(Reason::DesktopUnavailable) if self.running() => {
+                self.paused = Some(now);
+                Ok(Change::Pause)
+            }
+            Err(Reason::DesktopUnavailable) => Ok(Change::None),
+            Err(Reason::NoActiveSession) => Err(Reason::LocalSessionChanged),
+            Err(reason) => Err(reason),
+            Ok(d) if d.session != self.desktop.session || d.worker != self.desktop.worker => {
+                Err(Reason::LocalSessionChanged)
+            }
+            Ok(_) if !self.running() => {
+                self.epoch = self
+                    .epoch
+                    .checked_add(1)
+                    .ok_or(Reason::DesktopUnavailable)?;
+                self.paused = None;
+                Ok(Change::Resume)
+            }
+            Ok(_) => Ok(Change::None),
+        }
+    }
+}
+
+// 同一时刻仅发送队头，ACK 依据会话与类型匹配。跨连接保留发生时刻。
+#[derive(Default)]
+pub(crate) struct Audit {
+    queue: VecDeque<SessionEvent>,
+    waiting: bool,
+}
+impl Audit {
+    pub fn push(&mut self, event: SessionEvent) {
+        self.queue.push_back(event);
+    }
+    pub fn disconnected(&mut self) {
+        self.waiting = false;
+    }
+    pub fn next(&mut self) -> Option<SessionEvent> {
+        if self.waiting {
+            return None;
+        }
+        let head = self.queue.front()?;
+        self.waiting = true;
+        Some(head.clone())
+    }
+    pub fn ack(&mut self, a: &SessionEventAck) -> Option<SessionEvent> {
+        if self.waiting
+            && self
+                .queue
+                .front()
+                .is_some_and(|e| e.session_id == a.session_id && e.r#type == a.r#type)
+        {
+            if a.reject_reason != 0 {
+                eprintln!(
+                    "desk-agent: session event rejected type={} reason={}",
+                    a.r#type, a.reject_reason
+                );
+            }
+            self.waiting = false;
+            return self.queue.pop_front();
+        }
+        None
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use desk_proto::v1::{SessionEventType, VideoCodec};
+
+    fn desktop() -> Desktop {
+        Desktop {
+            session: 1,
+            worker: 1,
+            codec: VideoCodec::Vp9,
+            width: 640,
+            height: 480,
+        }
+    }
+
+    #[test]
+    fn view_pause_resume_and_replacement() {
+        let now = Instant::now();
+        let mut g = Gate::new(desktop(), Permission::View, now);
+        assert!(!g.input(1));
+        let mut control = Gate::new(desktop(), Permission::Control, now);
+        assert!(control.input(1));
+        assert_eq!(
+            control.observe(Err(Reason::DesktopUnavailable), now),
+            Ok(Change::Pause)
+        );
+        assert!(!control.input(1));
+        assert_eq!(control.observe(Ok(desktop()), now), Ok(Change::Resume));
+        assert!(!control.input(1));
+        assert!(control.input(2));
+        for d in [
+            Desktop {
+                session: 2,
+                ..desktop()
+            },
+            Desktop {
+                worker: 2,
+                ..desktop()
+            },
+        ] {
+            assert_eq!(g.observe(Ok(d), now), Err(Reason::LocalSessionChanged));
+        }
+        assert_eq!(
+            g.observe(Err(Reason::PermissionNotGranted), now),
+            Err(Reason::PermissionNotGranted)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn independent_authorization_and_lock_deadlines() {
+        let start = Instant::now();
+        let mut a = Gate::new(desktop(), Permission::Control, start);
+        let mut b = Gate::new(desktop(), Permission::Control, start);
+        b.observe(Err(Reason::DesktopUnavailable), start).unwrap();
+        tokio::time::advance(Duration::from_secs(119)).await;
+        let now = Instant::now();
+        a.observe(Err(Reason::DesktopUnavailable), now).unwrap();
+        b.confirm(now).unwrap();
+        assert!(a.check(now).is_ok());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let now = Instant::now();
+        assert_eq!(a.confirm(now), Err(Reason::AuthConfirmTimeout));
+        assert_eq!(
+            b.observe(Ok(desktop()), now),
+            Err(Reason::DesktopUnavailable)
+        );
+    }
+
+    #[test]
+    fn unconfirmed_events_replayed_in_order_even_after_permanent_rejection() {
+        let mut q = Audit::default();
+        for ty in [
+            SessionEventType::Reserved,
+            SessionEventType::Established,
+            SessionEventType::Ended,
+        ] {
+            q.push(SessionEvent {
+                session_id: "s".into(),
+                r#type: ty as i32,
+                at_ms: 100,
+                ..Default::default()
+            });
+        }
+        let first = q.next().unwrap();
+        assert!(q.next().is_none());
+        let mut ack = SessionEventAck {
+            session_id: "other".into(),
+            r#type: first.r#type,
+            reject_reason: 0,
+        };
+        q.ack(&ack);
+        assert!(q.next().is_none());
+        q.disconnected();
+        assert_eq!(q.next(), Some(first));
+        ack.session_id = "s".into();
+        q.ack(&ack);
+        let second = q.next().unwrap();
+        assert_eq!(second.r#type(), SessionEventType::Established);
+        ack.r#type = second.r#type;
+        ack.reject_reason = 99;
+        q.ack(&ack);
+        assert_eq!(q.next().unwrap().r#type(), SessionEventType::Ended);
+    }
+}

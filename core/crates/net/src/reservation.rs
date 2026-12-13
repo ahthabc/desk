@@ -26,6 +26,13 @@ impl Desktop {
     }
 }
 
+fn after_reservation(reason: Reason) -> Reason {
+    match reason {
+        Reason::NoActiveSession => Reason::LocalSessionChanged,
+        other => other,
+    }
+}
+
 struct Slot {
     ticket: SessionTicket,
     desktop: Desktop,
@@ -76,8 +83,7 @@ impl Reservations {
                 if self.current.is_some() {
                     return Err(Reason::DeviceBusy);
                 }
-                let desktop = desktop?.validate()?;
-                if !t.reconnect_of.is_empty() {
+                let desktop = if !t.reconnect_of.is_empty() {
                     let old = self
                         .recent
                         .iter()
@@ -89,10 +95,14 @@ impl Reservations {
                     if old.reason != Reason::ChannelLost {
                         return Err(old.reason);
                     }
+                    let desktop = desktop.map_err(after_reservation)?.validate()?;
                     if !old.slot.desktop.same_instance(desktop) {
                         return Err(Reason::LocalSessionChanged);
                     }
-                }
+                    desktop
+                } else {
+                    desktop?.validate()?
+                };
                 self.current = Some(Slot {
                     ticket: t.clone(),
                     desktop,
@@ -110,7 +120,7 @@ impl Reservations {
     pub fn hello(&mut self, desktop: Result<Desktop, Reason>) -> Result<HelloAck, Reason> {
         let slot = self.current.as_mut().ok_or(Reason::ConnectFailed)?;
         let deadline = slot.deadline.ok_or(Reason::DeviceBusy)?;
-        let result = desktop.and_then(|d| {
+        let result = desktop.map_err(after_reservation).and_then(|d| {
             if Instant::now() >= deadline {
                 return Err(Reason::ConnectFailed);
             }
@@ -146,13 +156,13 @@ impl Reservations {
     }
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use desk_auth::{TICKET_SIGN_CONTEXT, TrustedKey};
     use desk_proto::prost::Message;
     use ed25519_dalek::{Signer, SigningKey};
 
-    fn ticket(id: u8, user: &str, previous: &str) -> SignedTicket {
+    pub(crate) fn ticket(id: u8, user: &str, previous: &str) -> SignedTicket {
         let ticket = SessionTicket {
             ticket_id: vec![id; 16],
             key_id: "k".into(),
@@ -173,7 +183,7 @@ mod tests {
             .to_vec();
         SignedTicket { ticket, signature }
     }
-    fn reservations() -> Reservations {
+    pub(crate) fn reservations() -> Reservations {
         let mut verifier = TicketVerifier::new(
             "d",
             vec![TrustedKey {
@@ -184,7 +194,7 @@ mod tests {
         verifier.set_boot_baseline_once(1);
         Reservations::new(verifier)
     }
-    fn desk(worker: u64) -> Desktop {
+    pub(crate) fn desk(worker: u64) -> Desktop {
         Desktop {
             session: 1,
             worker,
@@ -272,6 +282,24 @@ mod tests {
         );
         assert_eq!(
             r.reserve(&ticket(2, "u", "1"), 1, Ok(changed)).unwrap_err(),
+            Reason::LocalSessionChanged
+        );
+    }
+
+    #[tokio::test]
+    async fn logout_after_reservation_is_a_session_change() {
+        let mut slots = reservations();
+        slots
+            .reserve(&ticket(1, "user", ""), 1, Ok(desk(1)))
+            .unwrap();
+        assert_eq!(
+            slots.hello(Err(Reason::NoActiveSession)).unwrap_err(),
+            Reason::LocalSessionChanged
+        );
+        assert_eq!(
+            slots
+                .reserve(&ticket(2, "user", "1"), 2, Err(Reason::NoActiveSession))
+                .unwrap_err(),
             Reason::LocalSessionChanged
         );
     }

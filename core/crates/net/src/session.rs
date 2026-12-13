@@ -6,7 +6,7 @@ use desk_proto::{
     v1::{signal_message::Body, *},
 };
 use std::{net::SocketAddr, sync::Arc, time::Duration};
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, Interval, timeout, timeout_at};
 
 use crate::{
     Desktop, Network,
@@ -137,9 +137,17 @@ async fn reject(wire: &mut Wire, session_id: String, reason: Reason) -> Result<(
     .await
 }
 
+/// 握手占用信令连接时，仍由上层维护唯一的审计队列和授权确认时间。
+pub enum HandshakeNotice {
+    Event(SessionEvent),
+    Ack(SessionEventAck),
+    Confirmed(Instant),
+}
+
 /// 取消握手 future 也会撤下服务配置并释放未建立的名额。
 struct Pending<'a> {
     device: &'a mut Device,
+    reports: Option<&'a mut Interval>,
     committed: bool,
 }
 impl Drop for Pending<'_> {
@@ -192,6 +200,20 @@ impl Device {
         desktop: impl Fn() -> Result<Desktop, Reason>,
         advertise: impl Fn(&str) -> bool,
     ) -> Result<Link> {
+        self.accept_notified(wire, req, desktop, advertise, None, |_| None)
+            .await
+    }
+
+    /// 与已建立会话共享报告时钟、审计 FIFO。回调返回下一个待发送的事件。
+    pub async fn accept_notified(
+        &mut self,
+        wire: &mut Wire,
+        req: ConnectRequest,
+        desktop: impl Fn() -> Result<Desktop, Reason>,
+        advertise: impl Fn(&str) -> bool,
+        reports: Option<&mut Interval>,
+        mut notify: impl FnMut(HandshakeNotice) -> Option<SessionEvent>,
+    ) -> Result<Link> {
         let (base, at) = self.clock.context("device has not authenticated")?;
         let now = base.saturating_add(at.elapsed().as_millis() as i64);
         // 上层尚未取走断线通知时，新请求也不能卡在旧名额上。
@@ -215,11 +237,20 @@ impl Device {
         };
         let mut pending = Pending {
             device: self,
+            reports,
             committed: false,
         };
+        if let Some(event) = notify(HandshakeNotice::Event(SessionEvent {
+            session_id: ticket.session_id.clone(),
+            r#type: SessionEventType::Reserved as i32,
+            at_ms: now,
+            ..Default::default()
+        })) {
+            wire.send(Body::SessionEvent(event)).await?;
+        }
         let link = match timeout_at(
             deadline,
-            pending.establish(wire, req, ticket, desktop, advertise),
+            pending.establish(wire, req, ticket, desktop, advertise, notify),
         )
         .await
         {
@@ -238,6 +269,63 @@ impl Device {
     }
 }
 
+/// 握手尚未选出通道时也要及时处理授权和审计，不能把拒绝延迟到媒体启动之后。
+async fn reservation_signal(
+    wire: &mut Wire,
+    session_id: &str,
+    msg: Body,
+    (base, at): (i64, Instant),
+    process_acks: bool,
+    notify: &mut impl FnMut(HandshakeNotice) -> Option<SessionEvent>,
+) -> Result<()> {
+    let next = match msg {
+        Body::Revoke(r) if r.session_id == session_id => {
+            return Err(Rejected(Reason::Revoked).into());
+        }
+        Body::ConnectRequest(other) => {
+            let other = id(&other)?;
+            // 重复请求不可把预留中的原会话写成失败。先排队再写信令，写失败也可以补报。
+            let event = if other != session_id {
+                notify(HandshakeNotice::Event(SessionEvent {
+                    session_id: other.clone(),
+                    r#type: SessionEventType::Failed as _,
+                    reason: Reason::DeviceBusy as _,
+                    at_ms: base.saturating_add(at.elapsed().as_millis() as i64),
+                    ..Default::default()
+                }))
+            } else {
+                None
+            };
+            reject(wire, other, Reason::DeviceBusy).await?;
+            event
+        }
+        Body::SessionEventAck(ack) if process_acks => notify(HandshakeNotice::Ack(ack)),
+        Body::SessionVerdict(answer)
+            if answer.verdicts.iter().any(|v| v.session_id == session_id) =>
+        {
+            for v in answer
+                .verdicts
+                .iter()
+                .filter(|v| v.session_id == session_id)
+            {
+                if !v.proceed || v.reason != 0 {
+                    let reason = match v.reason() {
+                        Reason::Unspecified => Reason::NotAuthorized,
+                        r => r,
+                    };
+                    return Err(Rejected(reason).into());
+                }
+            }
+            notify(HandshakeNotice::Confirmed(Instant::now()))
+        }
+        msg => return wire.defer(msg),
+    };
+    if let Some(e) = next {
+        wire.send(Body::SessionEvent(e)).await?;
+    }
+    Ok(())
+}
+
 impl Pending<'_> {
     async fn establish(
         &mut self,
@@ -246,7 +334,9 @@ impl Pending<'_> {
         ticket: SessionTicket,
         desktop: impl Fn() -> Result<Desktop, Reason>,
         advertise: impl Fn(&str) -> bool,
+        mut notify: impl FnMut(HandshakeNotice) -> Option<SessionEvent>,
     ) -> Result<Link> {
+        let clock = self.device.clock.context("missing device clock")?;
         let net = &self.device.network;
         let slots = &mut self.device.slots;
         let session_id = ticket.session_id;
@@ -272,28 +362,61 @@ impl Pending<'_> {
         tokio::pin!(accept, probe);
         let mut probing = true;
         let mut bound = false;
+        let mut online = true;
         loop {
             tokio::select! {
                 biased;
-                msg = wire.read() => match msg? {
-                    Body::Revoke(r) if r.session_id == session_id => {
-                        return Err(Rejected(Reason::Revoked).into());
+                _ = async {self.reports.as_mut().unwrap().tick().await}, if online && self.reports.is_some() => {
+                    let report = SessionReport {
+                        sessions: vec![ReportedSession {
+                            session_id: session_id.clone(),
+                            state: ReportedState::Reserved as _,
+                        }],
+                    };
+                    online = wire.send(Body::SessionReport(report)).await.is_ok();
+                }
+                msg = wire.read(), if online => match msg {
+                    // 已经交换候选地址，信令丢失不应中止正在进行的直连。
+                    Err(_) => {
+                        online = false;
                     }
-                    Body::ConnectRequest(other) => reject(wire, id(&other)?, Reason::DeviceBusy).await?,
-                    Body::RelayInfo(info) if info.session_id == session_id && info.side == 1 && !bound => {
-                        net.bind_relay(relay.context("no relay address")?, &info).await?;
+                    Ok(Body::RelayInfo(info))
+                        if info.session_id == session_id && info.side == 1 && !bound =>
+                    {
+                        net.bind_relay(relay.context("no relay address")?, &info)
+                            .await?;
                         bound = true;
                     }
-                    msg => wire.defer(msg)?,
+                    Ok(msg) => {
+                        reservation_signal(
+                            wire,
+                            &session_id,
+                            msg,
+                            clock,
+                            self.reports.is_some(),
+                            &mut notify,
+                        )
+                        .await?
+                    }
                 },
                 channel = &mut accept => {
                     let channel = channel?;
                     let peer = channel.connection.remote_address();
-                    let relayed = bound && relay.is_some_and(|a| {
-                        a.port() == peer.port() && a.ip().to_canonical() == peer.ip().to_canonical()
+                    let relayed = bound
+                        && relay.is_some_and(|a| {
+                            a.port() == peer.port()
+                                && a.ip().to_canonical() == peer.ip().to_canonical()
+                        });
+                    let path = if relayed {
+                        ConnectionPath::Relay
+                    } else {
+                        ConnectionPath::Direct
+                    };
+                    return Ok(Link {
+                        channel,
+                        path,
+                        session_id,
                     });
-                    let path = if relayed { ConnectionPath::Relay } else { ConnectionPath::Direct };
-                    return Ok(Link { channel, path, session_id });
                 }
                 () = &mut probe, if probing => probing = false,
             }
@@ -388,24 +511,129 @@ mod tests {
         let mut packet = [0; 2048];
         let mut counts = [[0; 2]; 2];
         let mut app = None;
-        timeout(Duration::from_secs(5),async {
+        timeout(Duration::from_secs(5), async {
             loop {
                 tokio::select! {
-                    result=&mut exchange=>break result,
-                    read=proxy.recv_from(&mut packet)=>{
-                        let (n,source)=read?;
-                        assert!(n>0 && packet[0]&0x40!=0);
-                        let from_agent=source==agent.local_addr()?;
-                        counts[from_agent as usize][(packet[0]>>7) as usize]+=1;
-                        let dest=if from_agent {app.unwrap()}else{app=Some(source);agent.local_addr()?};
-                        proxy.send_to(&packet[..n],dest).await?;
+                    result = &mut exchange => break result,
+                    read = proxy.recv_from(&mut packet) => {
+                        let (n, source) = read?;
+                        assert!(n > 0 && packet[0] & 0x40 != 0);
+                        let from_agent = source == agent.local_addr()?;
+                        counts[from_agent as usize][(packet[0] >> 7) as usize] += 1;
+                        let dest = if from_agent {
+                            app.unwrap()
+                        } else {
+                            app = Some(source);
+                            agent.local_addr()?
+                        };
+                        proxy.send_to(&packet[..n], dest).await?;
                     }
                 }
             }
-        }).await??;
+        })
+        .await??;
         for [short, long] in counts {
             assert!(short >= 40 && long > 0, "short={short} long={long}");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn handshake_reports_reserved_audits_busy_and_stops_on_denial() -> Result<()> {
+        use crate::reservation::tests::{desk, reservations, ticket};
+        let (mut wire, mut server) = crate::signal::wire_pair().await?;
+        let mut device = Device {
+            network: Network::bind("127.0.0.1:0".parse()?)?,
+            key: DeviceKey::generate(),
+            slots: reservations(),
+            clock: Some((1, Instant::now())),
+            active: None,
+        };
+        let request = |n| ConnectRequest {
+            ticket: Some(ticket(n, "u", "")),
+            ..Default::default()
+        };
+        let mut events = vec![];
+        let mut acks = vec![];
+        let mut confirmations = vec![];
+        let mut reports = tokio::time::interval(Duration::from_secs(30));
+        let pending = device.accept_notified(
+            &mut wire,
+            request(1),
+            || Ok(desk(1)),
+            |_| true,
+            Some(&mut reports),
+            |notice| match notice {
+                HandshakeNotice::Event(e) => {
+                    events.push(e.clone());
+                    Some(e)
+                }
+                HandshakeNotice::Ack(a) => {
+                    acks.push(a);
+                    None
+                }
+                HandshakeNotice::Confirmed(when) => {
+                    confirmations.push(when);
+                    None
+                }
+            },
+        );
+        let control = async {
+            ensure!(
+                matches!(server.recv().await?,Body::SessionEvent(e) if e.r#type()==SessionEventType::Reserved)
+            );
+            ensure!(matches!(server.recv().await?,Body::ConnectResponse(r) if r.accepted));
+            ensure!(
+                matches!(server.recv().await?,Body::SessionReport(r) if r.sessions.len()==1&&r.sessions[0].state()==ReportedState::Reserved&&r.sessions[0].session_id=="1")
+            );
+            server
+                .send(Body::SessionEventAck(SessionEventAck {
+                    session_id: "1".into(),
+                    r#type: SessionEventType::Reserved as _,
+                    ..Default::default()
+                }))
+                .await?;
+            for session_id in ["other", "1"] {
+                server
+                    .send(Body::SessionVerdict(SessionVerdict {
+                        verdicts: vec![Verdict {
+                            session_id: session_id.into(),
+                            proceed: true,
+                            reason: 0,
+                        }],
+                    }))
+                    .await?;
+            }
+            server.send(Body::ConnectRequest(request(2))).await?;
+            ensure!(
+                matches!(server.recv().await?,Body::ConnectResponse(r) if r.session_id=="2"&&r.reason()==Reason::DeviceBusy)
+            );
+            ensure!(
+                matches!(server.recv().await?,Body::SessionEvent(e) if e.session_id=="2"&&e.reason()==Reason::DeviceBusy)
+            );
+            server
+                .send(Body::SessionVerdict(SessionVerdict {
+                    verdicts: vec![Verdict {
+                        session_id: "1".into(),
+                        reason: Reason::Revoked as _,
+                        proceed: false,
+                    }],
+                }))
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, c) = timeout(Duration::from_secs(2), async {
+            tokio::join!(pending, control)
+        })
+        .await?;
+        c?;
+        assert!(matches!(
+            result.err().unwrap().downcast_ref::<Rejected>(),
+            Some(Rejected(Reason::Revoked))
+        ));
+        assert_eq!(events.len(), 2);
+        assert_eq!(acks.len(), 1);
+        assert_eq!(confirmations.len(), 1);
         Ok(())
     }
 }

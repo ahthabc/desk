@@ -1,0 +1,134 @@
+#[cfg(unix)]
+#[path = "unix.rs"]
+mod platform;
+#[cfg(windows)]
+mod windows;
+mod worker;
+#[cfg(windows)]
+use windows as platform;
+mod bridge;
+mod enroll;
+mod gate;
+mod ipc;
+mod storage;
+use anyhow::{Result, bail};
+use bridge::Hub;
+use desk_auth::TicketVerifier;
+use desk_net::{Device, Network};
+use enroll::Identity;
+use std::{fs, io::Write, time::Duration};
+use storage::Store;
+use tokio::time::{interval, sleep};
+
+fn report(store: &Store, id: &Identity, hub: &Hub) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(&store.0)?;
+    write!(
+        file,
+        "device={} {}",
+        id.reply.device_id,
+        hub.summary(&id.reply.state)
+    )?;
+    file.persist(store.0.join("status"))?;
+    Ok(())
+}
+
+fn status(store: &Store) -> Result<String> {
+    if !store.enrolled()? {
+        return Ok("state=unenrolled signal=offline worker=offline".into());
+    }
+    let id = Identity::read(store)?;
+    let path = store.0.join("status");
+    if let Ok(m) = path.symlink_metadata() {
+        if m.is_file()
+            && m.modified()?
+                .elapsed()
+                .is_ok_and(|t| t < Duration::from_secs(4))
+        {
+            let summary = fs::read_to_string(path)?;
+            if summary.starts_with(&format!("device={} ", id.reply.device_id)) {
+                return Ok(summary);
+            }
+        }
+    }
+    Ok(format!(
+        "device={} state={} signal=offline worker=offline",
+        id.reply.device_id, id.reply.state
+    ))
+}
+
+async fn monitor(store: &Store, id: &Identity, hub: &Hub) -> Result<()> {
+    let mut tick = interval(Duration::from_millis(250));
+    let mut next = 0;
+    let original = fs::metadata(store.0.join("identity"))?.modified()?;
+    loop {
+        tick.tick().await;
+        if !store.enrolled()? || fs::metadata(store.0.join("identity"))?.modified()? != original {
+            return Ok(());
+        }
+        if next == 0 {
+            report(store, id, hub)?;
+        }
+        next = (next + 1) % 4;
+    }
+}
+
+async fn service() -> Result<()> {
+    let store = Store::system()?;
+    let _service = store.lock("service.lock")?;
+    loop {
+        if !store.enrolled()? {
+            sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+        let id = Identity::read(&store)?;
+        let name = &id.reply.device_id;
+        let hub = Hub::default();
+        let verifier = TicketVerifier::new(name, vec![id.signer()?]);
+        let net =
+            Network::bind("[::]:0".parse()?).or_else(|_| Network::bind("0.0.0.0:0".parse()?))?;
+        let device = Device::new(net, id.key(), verifier);
+        tokio::select! {
+            result = desk_session::run_device(device,id.signal()?,name.clone(),hub.clone()) => result?,
+            result = platform::serve(&store,&hub) => result?,
+            result = monitor(&store,&id,&hub) => result?,
+        }
+        if hub.deleted_by_server() {
+            let _lock = store.lock("enrollment.lock")?;
+            if store.enrolled()? && Identity::read(&store)?.reply.device_id == *name {
+                store.clear()?;
+            }
+        }
+    }
+}
+
+const HELP: &str = "desk-agent enroll --server https://HOST [--token TOKEN] [--ca FILE.pem]\ndesk-agent status | unenroll | service | worker";
+
+fn runtime() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?)
+}
+
+fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("worker") if args.len() == 1 => runtime()?.block_on(platform::worker_main())?,
+        Some("service") if args.len() == 1 => {
+            #[cfg(unix)]
+            runtime()?.block_on(service())?;
+            #[cfg(windows)]
+            windows::dispatch()?;
+        }
+        Some("enroll") => runtime()?.block_on(enroll::enroll(&Store::system()?, &args[1..]))?,
+        Some("status") if args.len() == 1 => println!("{}", status(&Store::system()?)?),
+        Some("unenroll") if args.len() == 1 => {
+            let store = Store::system()?;
+            let _lock = store.lock("enrollment.lock")?;
+            store.clear()?;
+            println!("state=unenrolled");
+        }
+        Some("--help" | "-h") => println!("{HELP}"),
+        _ => bail!(HELP),
+    }
+    Ok(())
+}
