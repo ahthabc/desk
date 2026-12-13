@@ -81,4 +81,4 @@ pub use platform::console_session;
 #[cfg(windows)]
 pub use platform::{current_login, login, logins, output_changed, session_state};
 #[cfg(windows)]
-pub use windows_session::{Console, ConsoleEvent, ConsoleState, Login, transition};
+pub use windows_session::{Console, ConsoleEvent, ConsoleState, Login, describe, transition};

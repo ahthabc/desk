@@ -385,6 +385,27 @@ pub async fn serve(store: &Store, hub: &Hub) -> Result<()> {
     anyhow::bail!("Windows desktop supervisor stopped")
 }
 
+/// Read-only diagnostic for acceptance: prints the console session, and with
+/// `watch` every login, lock, logout or replacement. No capture, no input.
+pub async fn console_diagnostic(watch: bool) -> Result<()> {
+    let mut last = desk_capture::console_session();
+    println!("{}", desk_capture::describe(last.as_ref()));
+    if !watch {
+        return Ok(());
+    }
+    loop {
+        sleep(Duration::from_millis(500)).await;
+        let next = desk_capture::console_session();
+        if let Some(event) = desk_capture::transition(last.as_ref(), next.as_ref()) {
+            let at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs();
+            println!("{at} {event:?} {}", desk_capture::describe(next.as_ref()));
+        }
+        last = next;
+    }
+}
+
 // Windows decides whether the configured local policy permits this request.
 // Do not change policy or route it to another user's RDP session.
 pub fn request_security_screen(target: crate::bridge::windows_targets::Target) {

@@ -113,6 +113,28 @@ pub fn console(
     })
 }
 
+/// One line for `desk-agent console`. Never includes the user name.
+pub fn describe(console: Option<&Console>) -> String {
+    let Some(c) = console else {
+        return "console=none".into();
+    };
+    let state = match c.state() {
+        ConsoleState::LogonScreen => "logon-screen",
+        ConsoleState::Locked => "locked",
+        ConsoleState::Unlocked => "unlocked",
+    };
+    let logon = c
+        .user
+        .map(|(l, _)| format!(" logon={}", l.logon))
+        .unwrap_or_default();
+    format!(
+        "console={} state={state}{logon} connected={} stamp={:016x}",
+        c.number,
+        c.connected,
+        c.stamp()
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConsoleEvent {
     Attached,
@@ -258,6 +280,24 @@ mod tests {
         assert_eq!(t(&open, &None), Some(Detached));
         assert_eq!(t(&None, &logon), Some(Attached));
         assert_eq!(t(&None, &None), None);
+    }
+
+    #[test]
+    fn diagnostic_line_shows_state_and_attachment_but_no_user_name() {
+        use WtsState::*;
+        assert_eq!(describe(None), "console=none");
+        let logon = console(1, 1, Connected, 20, None).unwrap();
+        assert_eq!(
+            describe(Some(&logon)),
+            format!(
+                "console=1 state=logon-screen connected=20 stamp={:016x}",
+                logon.stamp()
+            )
+        );
+        let locked = console(1, 1, Active, 20, Some((user(1, 10), true))).unwrap();
+        assert!(describe(Some(&locked)).contains("state=locked logon=10"));
+        let open = console(1, 1, Active, 20, Some((user(1, 10), false))).unwrap();
+        assert!(describe(Some(&open)).contains("state=unlocked logon=10"));
     }
 
     #[test]

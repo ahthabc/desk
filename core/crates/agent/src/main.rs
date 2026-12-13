@@ -104,7 +104,7 @@ async fn service() -> Result<()> {
     }
 }
 
-const HELP: &str = "desk-agent enroll --server https://HOST [--token TOKEN] [--ca FILE.pem]\ndesk-agent config secure-desktop on|off\ndesk-agent status | unenroll | service | worker | desktop";
+const HELP: &str = "desk-agent enroll --server https://HOST [--token TOKEN] [--ca FILE.pem]\ndesk-agent config secure-desktop on|off\ndesk-agent console [--watch]  (Windows, read-only)\ndesk-agent status | unenroll | service | worker | desktop";
 
 /// Local administrator switch for the Windows secure desktop, design 4.2.
 /// The running service rereads it within half a second.
@@ -135,6 +135,10 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        #[cfg(windows)]
+        Some("console") if args.len() == 1 || args.len() == 2 && args[1] == "--watch" => {
+            runtime()?.block_on(windows::console_diagnostic(args.len() == 2))?
+        }
         #[cfg(windows)]
         Some("display") if args.len() == 3 => println!("{}", windows::display::manage(&args[2])?),
         Some("desktop") if args.len() == 1 => desktop::run()?,
