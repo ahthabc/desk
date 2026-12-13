@@ -55,6 +55,6 @@ python packaging/package.py windows --development --version 0.1.0 `
 在获准的测试机上另外验收以下行为。
 
 1. 全新安装后以管理员身份运行 `desk-agent status`。macOS 使用 `/Applications/desk-app.app/Contents/Helpers/desk-agent`，Windows 使用 `%ProgramFiles%\Desk\desk-agent.exe`。应显示未入网、离线；服务不连接服务器，macOS 不弹出录屏或辅助功能授权。只做主控时无需入网。
-2. 需要被控时，再由管理员执行 `desk-agent enroll --server https://HOST` 并完成审批。检查新会话的本地同意弹窗、系统权限、断线和退出登录时的行为。
+2. 登录客户端，核对本机 ID 与后台一致、默认关闭远控且显示在线。审批并授权后开启远控，检查本地确认、系统权限和关闭开关后的会话终止。退出登录应下线。仅需要独立系统服务时另行执行 `desk-agent enroll --server https://HOST` 并完成审批。`desk-agent status` 查询该系统服务，不代表登录用户的设备状态。
 3. 验证服务崩溃重启、系统重启、版本升级与移除。macOS 额外用两版同一签名身份的已公证安装包验证升级后系统授权仍然有效。开发包无法证明权限保留。
 4. 对外分发前核对公司证书、产品许可、第三方许可文本和实际随包分发的 libvpx 等依赖。

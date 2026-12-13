@@ -126,12 +126,17 @@ relays:
 
 [desk-net](core/crates/net/src/lib.rs) 以 `Network::bind` 创建长驻的设备端口或一次性的主控端口。双栈平台可绑定 `[::]:0`。主控用本次签票的临时密钥和返回的 `Offer` 调用 `Network::connect`。设备保留同一 `Device` 实例，在每次信令认证后通过 `Wire::recv` 读取消息，收到连接请求时调用 `Device::accept`。桌面回调在预留和收到 Hello 时各调用一次。连接建立后，上层保留控制流、处理后续信令并在终止时调用 `Device::end`，传入真实原因。设备服务通过 `desk_session::run_device` 接入持续授权确认、断线重连调度和审计事件重发。
 
+## 客户端设备和系统服务
+
+桌面账号登录成功后，客户端自动登记本机，后台按设备签名认证后的信令连接显示在线状态。设备在线、审批通过和允许远控是三个独立状态。客户端开关默认关闭，使用方法见[本机设备](app/README.md#本机设备)。管理员另行部署的系统服务仍使用独立的入网命令与设备身份。
+
 ## 构建设备端
 
 在 `core/` 运行 `cargo build --locked -p desk-agent`。用 `target/debug/desk-agent --help` 查看命令。构建不会注册系统服务或触发桌面权限提示。
 
 | 命令 | 运行身份与效果 |
 |---|---|
+| `desk-agent desktop` | 客户端以普通用户启动，通过父子进程管道接收登记回执和开关指令，退出时停止。无需手工启动 |
 | `desk-agent enroll --server https://HOST [--ca FILE.pem] [--token TOKEN]` | 管理员入网。无令牌时按服务端设置等待审批。私有 CA 使用 PEM 格式。命令行参数可能留在 shell 历史中，避免在共享环境传入令牌 |
 | `desk-agent status` | 管理员读取本机身份、信令和 worker 状态 |
 | `desk-agent unenroll` | 管理员删除本机入网记录，保留服务端历史审计 |

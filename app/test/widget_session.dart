@@ -43,7 +43,10 @@ void main() {
       ..setTrustedCertificates(env['SSL_CERT_FILE']!);
     final client = HttpClient(context: context)..findProxy = (_) => 'DIRECT';
     FlutterSecureStorage.setMockInitialValues({});
-    final account = DeskSession(client: IOClient(client));
+    final local = LocalDevice(
+      launch: () => Process.start(env['DESK_TEST_AGENT']!, ['desktop']),
+    );
+    final account = DeskSession(client: IOClient(client), localDevice: local);
     addTearDown(account.dispose);
     final library = DynamicLibrary.open(env['DESK_TEST_LIB']!);
     late NativeRemote remote;
@@ -107,6 +110,24 @@ void main() {
     await tester.enterText(fields.last, code!);
     await tester.tap(find.text('绑定并登录'));
     await waitFor(find.text('4 在线  /  共 4 台'));
+    // The server never approves this local device, so the real helper cannot
+    // activate capture or request OS permissions. Synchronize with the admin
+    // inventory checks in the parent process before changing each state.
+    await waitUntil(() => local.online || local.error != null, 'local WSS');
+    expect(local.error, isNull);
+    expect(local.state, 'pending');
+    expect(local.allowed, isFalse);
+    for (final step in ['registered', 'enabled', 'disabled']) {
+      final allowed = step == 'enabled';
+      if (step != 'registered') {
+        await tester.tap(find.byType(Switch));
+        await waitUntil(() => local.allowed == allowed, step);
+      }
+      final ack = File('${env['DESK_TEST_SYNC']}/$step');
+      await waitUntil(ack.existsSync, 'admin confirmed $step');
+      expect(ack.readAsStringSync(), local.id);
+      expect(local.online, isTrue);
+    }
     expect(find.text('hidden'), findsNothing);
     expect(find.text('仅查看'), findsOneWidget);
     expect(find.text('完全控制'), findsNWidgets(3));
@@ -179,6 +200,7 @@ void main() {
     await tester.tap(find.text('退出登录'));
     await waitFor(find.text('登录'));
     expect(account.signedIn, isFalse);
+    expect(local.online, isFalse);
     await tester.pumpWidget(const SizedBox());
   });
 }

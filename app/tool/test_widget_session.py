@@ -135,10 +135,45 @@ def exercise(work, target, stack):
 
     library = "libdesk_ffi.dylib" if sys.platform == "darwin" else "libdesk_ffi.so"
     env = dict(os.environ, SSL_CERT_FILE=str(work / "cert.pem"), SSL_CERT_DIR="",
+               DESK_TEST_AGENT=str(target / "desk-agent"), DESK_TEST_SYNC=str(work),
                DESK_TEST_LIB=str(target / library), DESK_TEST_ORIGIN=origin,
                DESK_TEST_HIDDEN=hidden, DESK_TEST_PASSWORD=user_password, DESK_TEST_PYTHON=sys.executable)
-    subprocess.run(["flutter", "test", "--no-pub", "--reporter", "expanded", "test/widget_session.dart"],
-                   cwd=ROOT / "app", env=env, check=True, timeout=65)
+    def check_inventory(online, allowed, device_id=None):
+        deadline = time.monotonic() + 35
+        while time.monotonic() < deadline:
+            conn = http.client.HTTPSConnection(HOST, port, context=context, timeout=5)
+            try:
+                conn.request("GET", "/api/admin/devices", headers={"Authorization": "Bearer " + admin})
+                response = conn.getresponse()
+                if response.status != 200:
+                    raise RuntimeError(f"inventory: HTTP {response.status}")
+                rows = [d for d in json.load(response)["data"]["items"] if d["method"] == "desktop"]
+            finally:
+                conn.close()
+            if len(rows) > 1 or rows and rows[0]["state"] != "pending":
+                raise RuntimeError("Unexpected duplicate or approved desktop registration")
+            if rows and rows[0]["online"] == online and rows[0].get("remoteControlAllowed") == allowed:
+                if device_id and rows[0]["id"] != device_id:
+                    raise RuntimeError("Device identity changed")
+                return rows[0]["id"]
+            if online and test.poll() is not None:
+                break
+            time.sleep(0.1)
+        raise RuntimeError(f"Desktop inventory did not reach online={online}, allowed={allowed}")
+
+    test = stack.enter_context(subprocess.Popen(
+        ["flutter", "test", "--no-pub", "--reporter", "expanded", "test/widget_session.dart"],
+        cwd=ROOT / "app", env=env))
+    stack.callback(test.kill)
+    local_id = None
+    for step in ("registered", "enabled", "disabled"):
+        local_id = check_inventory(True, step == "enabled", local_id)
+        (work / "inventory.tmp").write_text(local_id)
+        (work / "inventory.tmp").replace(work / step)
+    if test.wait(timeout=65):
+        raise RuntimeError("Flutter desktop integration failed")
+    check_inventory(False, None, local_id)
+    print("Local device registration, signed presence, remote switch and logout OK")
     for mode, agent in agents.items():
         path = b"relay" if mode == "relay" else b"direct"
         if agent.wait(timeout=5) or agent.stdout.read().strip() != b"PATH " + path:
@@ -152,7 +187,7 @@ def main():
         subprocess.run(["flutter", "pub", "get", "--enforce-lockfile"], cwd=ROOT / "app", check=True)
         subprocess.run(["go", "build", "-o", work / "desk-server", "./cmd/desk-server"],
                        cwd=ROOT / "server", env=dict(os.environ, CGO_ENABLED="0"), check=True)
-        for args in [["-p", "desk-ffi", "--lib"], ["-p", "desk-session", "--example", "desktop"]]:
+        for args in [["-p", "desk-agent"], ["-p", "desk-ffi", "--lib"], ["-p", "desk-session", "--example", "desktop"]]:
             subprocess.run(["cargo", "build", "--locked", *args], cwd=ROOT / "core", check=True)
         target = ROOT / "core" / os.environ.get("CARGO_TARGET_DIR", "target") / "debug"
         exercise(work, target, stack)
