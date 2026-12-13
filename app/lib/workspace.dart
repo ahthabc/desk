@@ -1,0 +1,578 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+
+import 'design.dart';
+import 'desk_session.dart';
+import 'remote.dart';
+import 'remote_view.dart';
+
+class Workspace extends StatefulWidget {
+  const Workspace({
+    super.key,
+    required this.account,
+    required this.createRemote,
+  });
+  final DeskSession account;
+  final Remote Function() createRemote;
+  @override
+  State<Workspace> createState() => _WorkspaceState();
+}
+
+class _WorkspaceState extends State<Workspace> {
+  bool _settings = false;
+  final _query = TextEditingController();
+  bool _online = false;
+  bool _loading = false;
+  List<Device>? _devices;
+  String? _error;
+  late final Timer _poll;
+  Remote? _remote;
+  Device? _selected;
+
+  @override
+  void initState() {
+    super.initState();
+    _refresh();
+    _poll = Timer.periodic(const Duration(seconds: 10), (_) => _refresh());
+  }
+
+  @override
+  void dispose() {
+    _poll.cancel();
+    _query.dispose();
+    super.dispose();
+  }
+
+  Future<void> _refresh() async {
+    if (_loading || _remote != null || _settings) return;
+    setState(() => _loading = true);
+    try {
+      _devices = await widget.account.devices();
+      _error = null;
+    } on DeskError catch (e) {
+      _error = e.message;
+      _devices = null;
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  void _navigate(bool settings) {
+    setState(() => _settings = settings);
+    if (!settings) _refresh();
+  }
+
+  void _connect(Device device) {
+    if (!device.online || _remote != null) return;
+    setState(() {
+      _selected = device;
+      _remote = widget.createRemote();
+    });
+  }
+
+  void _exit() {
+    setState(() {
+      _selected = null;
+      _remote = null;
+    });
+    _refresh();
+  }
+
+  Widget _nav(bool settings, {bool compact = false}) {
+    final current = _settings == settings;
+    return TextButton.icon(
+      onPressed: () => _navigate(settings),
+      icon: Icon(
+        settings ? Icons.tune_rounded : Icons.devices_rounded,
+        size: 20,
+      ),
+      label: Text(settings ? '设置' : '设备'),
+      style: TextButton.styleFrom(
+        backgroundColor: current ? const Color(0xff204359) : Colors.transparent,
+        foregroundColor: current ? mint : const Color(0xffc7d6e3),
+        alignment: Alignment.centerLeft,
+        minimumSize: Size(compact ? 80 : 160, 44),
+        padding: EdgeInsets.symmetric(horizontal: compact ? 10 : 16),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
+      ),
+    );
+  }
+
+  Widget _sidebar() => Container(
+    color: ink,
+    width: 202,
+    padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 18),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Padding(
+          padding: EdgeInsets.only(left: 12, bottom: 38),
+          child: Brand(),
+        ),
+        _nav(false),
+        const SizedBox(height: 6),
+        _nav(true),
+        const Spacer(),
+        const Divider(color: Color(0xff334661)),
+        const SizedBox(height: 14),
+        Row(
+          children: [
+            CircleAvatar(
+              backgroundColor: const Color(0xff305268),
+              radius: 18,
+              child: Text(
+                widget.account.username.substring(0, 1).toUpperCase(),
+                style: const TextStyle(
+                  color: mint,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    widget.account.username,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    Uri.parse(widget.account.origin).authority,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: Color(0xffa7bbd0),
+                      fontSize: 12,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ],
+    ),
+  );
+
+  Widget _devicesView() {
+    final all = _devices ?? [];
+    final visible = all
+        .where((d) => (!_online || d.online) && d.matches(_query.text))
+        .toList();
+    final online = all.where((d) => d.online).length;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            const Expanded(
+              child: Text(
+                '我的设备',
+                style: TextStyle(fontSize: 25, fontWeight: FontWeight.w700),
+              ),
+            ),
+            if (_devices != null)
+              Text(
+                '$online 在线  /  共 ${all.length} 台',
+                style: const TextStyle(color: muted, fontSize: 13),
+              ),
+            const SizedBox(width: 8),
+            IconButton(
+              tooltip: '刷新设备',
+              onPressed: _loading ? null : _refresh,
+              icon: const Icon(Icons.refresh_rounded, size: 20),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        Row(
+          children: [
+            Expanded(
+              child: TextField(
+                controller: _query,
+                onChanged: (_) => setState(() {}),
+                decoration: InputDecoration(
+                  prefixIcon: const Icon(Icons.search_rounded, size: 21),
+                  hintText: '搜索设备名称、系统或 ID',
+                  isDense: true,
+                  suffixIcon: _query.text.isEmpty
+                      ? null
+                      : IconButton(
+                          tooltip: '清空搜索',
+                          onPressed: () => setState(_query.clear),
+                          icon: const Icon(Icons.close_rounded, size: 18),
+                        ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 12),
+            FilterChip(
+              label: const Text('仅在线'),
+              selected: _online,
+              onSelected: (value) => setState(() => _online = value),
+              avatar: const Icon(Icons.circle, size: 8, color: ocean),
+              selectedColor: const Color(0xffdff6ef),
+              side: const BorderSide(color: border),
+            ),
+          ],
+        ),
+        const SizedBox(height: 18),
+        if (widget.account.warning != null)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 14),
+            child: Notice(widget.account.warning!),
+          ),
+        Expanded(
+          child: Container(
+            clipBehavior: Clip.antiAlias,
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: border),
+            ),
+            child: _error != null
+                ? Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(_error!, style: const TextStyle(color: muted)),
+                        TextButton(
+                          onPressed: _refresh,
+                          child: const Text('重试'),
+                        ),
+                      ],
+                    ),
+                  )
+                : _devices == null
+                ? const Center(child: CircularProgressIndicator())
+                : visible.isEmpty
+                ? Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(
+                          Icons.desktop_windows_outlined,
+                          size: 36,
+                          color: muted,
+                        ),
+                        const SizedBox(height: 12),
+                        Text(
+                          all.isEmpty ? '暂无可访问的设备' : '没有匹配的设备',
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        const SizedBox(height: 8),
+                        if (all.isEmpty)
+                          const Text(
+                            '请联系管理员分配设备权限',
+                            style: TextStyle(color: muted),
+                          )
+                        else
+                          TextButton(
+                            onPressed: () => setState(() {
+                              _query.clear();
+                              _online = false;
+                            }),
+                            child: const Text('清除筛选'),
+                          ),
+                      ],
+                    ),
+                  )
+                : ListView.separated(
+                    itemCount: visible.length,
+                    separatorBuilder: (_, _) => const Divider(
+                      height: 1,
+                      color: border,
+                      indent: 18,
+                      endIndent: 18,
+                    ),
+                    itemBuilder: (context, i) => _DeviceRow(
+                      device: visible[i],
+                      connect: () => _connect(visible[i]),
+                    ),
+                  ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_remote != null) {
+      final device = _selected!;
+      return RemoteView(
+        device: device,
+        origin: widget.account.origin,
+        remote: _remote!,
+        issue: (key, original) => widget.account.issue(device, key, original),
+        onExit: _exit,
+      );
+    }
+    final size = MediaQuery.sizeOf(context);
+    final compact = size.width < 776 || size.height < 420;
+    final body = Padding(
+      padding: EdgeInsets.all(compact ? 20 : 32),
+      child: _settings ? _Settings(account: widget.account) : _devicesView(),
+    );
+    return Scaffold(
+      body: compact
+          ? Column(
+              children: [
+                Container(
+                  color: ink,
+                  padding: const EdgeInsets.symmetric(
+                    vertical: 8,
+                    horizontal: 20,
+                  ),
+                  child: Row(
+                    children: [
+                      const Brand(),
+                      const Spacer(),
+                      _nav(false, compact: true),
+                      _nav(true, compact: true),
+                    ],
+                  ),
+                ),
+                Expanded(child: body),
+              ],
+            )
+          : Row(
+              children: [
+                _sidebar(),
+                Expanded(child: body),
+              ],
+            ),
+    );
+  }
+}
+
+class _DeviceRow extends StatelessWidget {
+  const _DeviceRow({required this.device, required this.connect});
+  final Device device;
+  final VoidCallback connect;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, bounds) {
+      final small = bounds.maxWidth < 620;
+      final icon = switch (device.os) {
+        'macOS' => Icons.desktop_mac_rounded,
+        'Windows' => Icons.window_rounded,
+        _ => Icons.computer_rounded,
+      };
+      final status = Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            Icons.circle,
+            size: 8,
+            color: device.online
+                ? const Color(0xff149775)
+                : const Color(0xffa4afbd),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            device.online ? '在线' : '离线',
+            style: TextStyle(
+              fontSize: 13,
+              color: device.online ? ocean : muted,
+            ),
+          ),
+        ],
+      );
+      final os = Text(
+        device.os,
+        overflow: TextOverflow.ellipsis,
+        style: const TextStyle(fontSize: 13, color: muted),
+      );
+      final permission = Text(
+        device.permission,
+        style: const TextStyle(fontSize: 13, color: muted),
+      );
+      final dense = bounds.maxWidth < 460;
+      return Padding(
+        padding: EdgeInsets.symmetric(
+          horizontal: dense ? 10 : 18,
+          vertical: 14,
+        ),
+        child: Row(
+          children: [
+            if (!dense) ...[
+              Container(
+                width: 42,
+                height: 42,
+                decoration: BoxDecoration(
+                  color: device.online ? const Color(0xffe2f5f0) : paper,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Icon(
+                  icon,
+                  size: 23,
+                  color: device.online ? ocean : muted,
+                ),
+              ),
+              const SizedBox(width: 14),
+            ],
+            Expanded(
+              flex: 3,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Tooltip(
+                    message: 'ID  ${device.id}',
+                    child: Text(
+                      device.name,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w600,
+                        fontSize: 15,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  if (small)
+                    Row(
+                      children: [
+                        Flexible(child: os),
+                        const SizedBox(width: 10),
+                        permission,
+                      ],
+                    )
+                  else
+                    Text(
+                      device.id,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 11, color: muted),
+                    ),
+                ],
+              ),
+            ),
+            if (!small) Expanded(child: os),
+            SizedBox(width: dense ? 68 : 80, child: status),
+            if (!small) SizedBox(width: 92, child: permission),
+            if (device.online)
+              FilledButton(onPressed: connect, child: const Text('连接'))
+            else
+              const SizedBox(
+                width: 72,
+                child: Center(
+                  child: Text(
+                    '不可用',
+                    style: TextStyle(color: muted, fontSize: 13),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      );
+    },
+  );
+}
+
+class _Settings extends StatefulWidget {
+  const _Settings({required this.account});
+  final DeskSession account;
+  @override
+  State<_Settings> createState() => _SettingsState();
+}
+
+class _SettingsState extends State<_Settings> {
+  late final _server = TextEditingController(text: widget.account.origin);
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _server.dispose();
+    super.dispose();
+  }
+
+  Future<void> _logout({bool switchServer = false}) async {
+    setState(() => _busy = true);
+    try {
+      await widget.account.logout(
+        nextOrigin: switchServer ? _server.text : null,
+      );
+    } on DeskError catch (e) {
+      _error = e.message;
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => SingleChildScrollView(
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text(
+          '账号设置',
+          style: TextStyle(fontSize: 25, fontWeight: FontWeight.w700),
+        ),
+        const SizedBox(height: 22),
+        Container(
+          width: 600,
+          padding: const EdgeInsets.all(24),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            border: Border.all(color: border),
+            borderRadius: BorderRadius.circular(14),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const FieldLabel('当前账号'),
+              SelectableText(
+                widget.account.username,
+                style: const TextStyle(
+                  fontSize: 19,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 24),
+              const FieldLabel('服务器地址'),
+              TextField(
+                controller: _server,
+                enabled: !_busy,
+                onChanged: (_) => setState(() => _error = null),
+                decoration: const InputDecoration(
+                  prefixIcon: Icon(Icons.dns_outlined, size: 20),
+                ),
+              ),
+              const SizedBox(height: 10),
+              const Text(
+                '切换服务器会退出当前账号，需要重新登录。',
+                style: TextStyle(fontSize: 13, color: muted),
+              ),
+              if (_error != null) Notice(_error!),
+              const SizedBox(height: 20),
+              Wrap(
+                spacing: 12,
+                runSpacing: 8,
+                children: [
+                  FilledButton(
+                    onPressed:
+                        _busy || _server.text.trim() == widget.account.origin
+                        ? null
+                        : () => _logout(switchServer: true),
+                    child: const Text('保存并切换'),
+                  ),
+                  OutlinedButton(
+                    onPressed: _busy ? null : _logout,
+                    child: const Text('退出登录'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ],
+    ),
+  );
+}

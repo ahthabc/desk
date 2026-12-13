@@ -1,0 +1,412 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
+
+typedef Json = Map<String, dynamic>;
+
+class DeskError implements Exception {
+  const DeskError(this.message, {this.status = 0, this.reason = ''});
+  final String message, reason;
+  final int status;
+}
+
+const _invalid = DeskError('服务器响应格式无效，请检查服务器地址');
+const _expired = DeskError('登录已失效，请重新登录');
+
+/// Only an origin is accepted. The API and the native signal client must
+/// agree on the destination even if their URL parsers normalize differently.
+String serverOrigin(String raw) {
+  final text = raw.trim();
+  final uri = Uri.tryParse(text);
+  if (uri == null ||
+      !RegExp(
+        r'^https://[a-zA-Z0-9.\-\[\]:_]+/?$',
+        caseSensitive: false,
+      ).hasMatch(text) ||
+      uri.host.isEmpty ||
+      uri.port <= 0 ||
+      uri.port > 65535 ||
+      uri.authority.endsWith(':')) {
+    throw const DeskError('请输入 HTTPS 服务器地址，可包含端口，不含路径');
+  }
+  return uri.origin;
+}
+
+String _field(Json data, String key) {
+  final value = data[key];
+  if (value is String && value.isNotEmpty) return value;
+  throw _invalid;
+}
+
+class Device {
+  Device.fromJson(Json data)
+    : id = _field(data, 'id'),
+      name = _field(data, 'name'),
+      os = switch (data['os']) {
+        'darwin' || 'macos' => 'macOS',
+        'windows' => 'Windows',
+        'linux' => 'Linux',
+        String os when os.isNotEmpty => os,
+        _ => '未知系统',
+      },
+      online = data['online'] == true,
+      control = data['permission'] == 'control';
+
+  final String id, name, os;
+  final bool online, control;
+  String get permission => control ? '完全控制' : '仅查看';
+  bool matches(String query) {
+    final q = query.trim().toLowerCase();
+    return [name, id, os].any((field) => field.toLowerCase().contains(q));
+  }
+}
+
+class Challenge {
+  Challenge(Json data, {required bool setup})
+    : token = _field(data, 'challengeToken'),
+      secret = setup ? _field(data, 'secret') : null,
+      uri = setup ? _field(data, 'uri') : null;
+  final String token;
+  final String? secret, uri;
+}
+
+class DeskSession extends ChangeNotifier {
+  DeskSession({http.Client? client, DateTime Function()? now})
+    : _now = now ?? DateTime.now,
+      _client =
+          client ??
+          IOClient(
+            HttpClient()..connectionTimeout = const Duration(seconds: 10),
+          );
+  final http.Client _client;
+  final DateTime Function() _now;
+  late DateTime _renewAt;
+  // The login keychain works with ad-hoc macOS builds without a Team ID.
+  static const _storage = FlutterSecureStorage(
+    mOptions: MacOsOptions(
+      accountName: 'Desk',
+      usesDataProtectionKeychain: false,
+    ),
+  );
+  static const _key = 'desk.desktop.account.v1';
+  String _origin = '', _username = '', _access = '', _refresh = '';
+  String get origin => _origin;
+  String get username => _username;
+  Challenge? challenge;
+  String? warning;
+  Future<void>? _rotation;
+  Future<void>? _logoutTask;
+  bool get _leaving => _logoutTask != null;
+  int _generation = 0;
+  bool get signedIn => _access.isNotEmpty && !_leaving;
+
+  Future<Json> _request(String path, {Json? body, String? access}) async {
+    final cancel = Completer<void>();
+    final request = http.AbortableRequest(
+      body == null ? 'GET' : 'POST',
+      Uri.parse('$_origin/api/$path'),
+      abortTrigger: cancel.future,
+    )..followRedirects = false;
+    if (access != null) request.headers['Authorization'] = 'Bearer $access';
+    if (body != null) {
+      request.headers['Content-Type'] = 'application/json';
+      request.bodyBytes = utf8.encode(jsonEncode(body));
+    }
+    final timeout = Timer(const Duration(seconds: 15), cancel.complete);
+    try {
+      final response = await _client.send(request);
+      final bytes = BytesBuilder(copy: false);
+      await for (final chunk in response.stream) {
+        bytes.add(chunk);
+        if (bytes.length > 1024 * 1024) throw _invalid;
+      }
+      final status = response.statusCode;
+      if (status >= 300 && status < 400) {
+        throw const DeskError('服务器返回了重定向，请直接填写最终 HTTPS 地址');
+      }
+      final envelope = jsonDecode(utf8.decode(bytes.takeBytes()));
+      if (envelope is! Json) throw _invalid;
+      if (status != 200 || envelope['code'] != 0) {
+        final message = envelope['message'];
+        throw DeskError(
+          switch (status) {
+            401 => '登录凭据无效或已过期',
+            403 => '没有访问权限',
+            404 => '服务器未提供 Desk 服务，请检查地址',
+            429 => '请求过于频繁，请稍后重试',
+            _ => '服务器请求失败（$status）',
+          },
+          status: status,
+          reason:
+              message is String && RegExp(r'^[A-Z_]{2,48}$').hasMatch(message)
+              ? message
+              : '',
+        );
+      }
+      final data = envelope['data'];
+      if (data == null) return {};
+      if (data is! Json) throw _invalid;
+      return data;
+    } on FormatException {
+      throw _invalid;
+    } on TlsException {
+      throw const DeskError('无法验证服务器证书，请检查地址和系统信任设置');
+    } on http.RequestAbortedException {
+      throw const DeskError('连接超时，请检查网络后重试');
+    } on IOException {
+      throw const DeskError('网络连接中断，请重试');
+    } on http.ClientException {
+      throw const DeskError('无法连接服务器，请检查网络和服务器地址');
+    } finally {
+      timeout.cancel();
+    }
+  }
+
+  Future<void> _save() async {
+    final clearing = _refresh.isEmpty;
+    try {
+      // One write binds the credential and the origin across a restart.
+      await _storage.write(
+        key: _key,
+        value: jsonEncode({
+          'origin': _origin,
+          'username': _username,
+          if (_refresh.isNotEmpty) 'refresh': _refresh,
+        }),
+      );
+    } on Exception {
+      if (!clearing) {
+        warning = '系统凭据存储不可用，登录状态只保留到本次退出';
+        return;
+      }
+      // Dropping the whole record is preferable to restoring a stale login.
+      try {
+        await _storage.delete(key: _key);
+      } on Exception {
+        warning = [?warning, '无法清除本机登录凭据，重新启动后可能自动登录'].join('。');
+      }
+    }
+  }
+
+  Future<void> restore() async {
+    try {
+      final saved = await _storage.read(key: _key);
+      if (saved == null) return;
+      final data = jsonDecode(saved);
+      if (data is! Json) throw _invalid;
+      _origin = serverOrigin(_field(data, 'origin'));
+      if (data['username'] is String) _username = data['username'];
+      if (data['refresh'] == null) return;
+      _username = _field(data, 'username');
+      _refresh = _field(data, 'refresh');
+    } on Exception {
+      warning = '无法读取系统凭据，请重新登录';
+      return;
+    }
+    await _rotate();
+  }
+
+  Future<void> login(String server, String name, String password) async {
+    if (_leaving || _rotation != null || signedIn) {
+      throw const DeskError('请先退出当前账号');
+    }
+    final next = serverOrigin(server);
+    // A previous restore may have failed before the old token was rotated.
+    // Never carry that credential into a new login attempt.
+    _refresh = '';
+    _origin = next;
+    _username = name.trim().toLowerCase();
+    if (_username.isEmpty || password.isEmpty) {
+      throw const DeskError('请输入用户名和密码');
+    }
+    challenge = null;
+    final data = await _request(
+      'auth/login',
+      body: {'username': _username, 'password': password, 'client': 'desktop'},
+    );
+    switch (data['step']) {
+      case 'setup':
+        final setup = await _request(
+          'auth/totp/setup',
+          body: {'challengeToken': _field(data, 'challengeToken')},
+        );
+        challenge = Challenge(setup, setup: true);
+      case 'totp':
+        challenge = Challenge(data, setup: false);
+      case null:
+        await _accept(data);
+      default:
+        throw _invalid;
+    }
+  }
+
+  Future<void> verify(String code) async {
+    final pending = challenge;
+    if (pending == null) throw _expired;
+    if (!RegExp(r'^\d{6}$').hasMatch(code)) throw const DeskError('请输入六位验证码');
+    // The server consumes the challenge even when the code is incorrect.
+    try {
+      final data = await _request(
+        pending.secret == null ? 'auth/login/totp' : 'auth/totp/activate',
+        body: {'challengeToken': pending.token, 'code': code},
+      );
+      await _accept(data);
+    } on DeskError catch (e) {
+      if (e.status == 401) throw const DeskError('验证码错误或已过期，请重新登录');
+      rethrow;
+    } finally {
+      challenge = null;
+    }
+  }
+
+  Future<void> _accept(Json data) async {
+    final access = _field(data, 'accessToken');
+    _refresh = _field(data, 'refreshToken');
+    _access = access;
+    // The Go API issues 15-minute access tokens. Leave time for the
+    // signaling handshake after /client/sessions returns the ticket.
+    _renewAt = _now().add(const Duration(minutes: 14));
+    warning = null;
+    await _save();
+    if (!_leaving) notifyListeners();
+  }
+
+  Json get _exchange => {'client': 'desktop', 'refreshToken': _refresh};
+
+  Future<void> _rotate() =>
+      _rotation ??= _refreshLogin().whenComplete(() => _rotation = null);
+
+  Future<void> _refreshLogin() async {
+    try {
+      await _accept(await _request('auth/refresh', body: _exchange));
+    } on DeskError catch (e) {
+      if (e.status != 401) rethrow;
+      await _forget(_expired.message);
+      throw _expired;
+    }
+  }
+
+  Future<void> _forget(String? message) async {
+    _generation++;
+    _access = _refresh = '';
+    warning = message;
+    await _save();
+    if (!_leaving) notifyListeners();
+  }
+
+  Future<void> logout({String? nextOrigin}) =>
+      _logoutTask ??= _logout(nextOrigin)
+          .whenComplete(() => _logoutTask = null);
+
+  Future<void> _logout(String? nextOrigin) async {
+    final next = nextOrigin == null ? null : serverOrigin(nextOrigin);
+    String? message;
+    try {
+      // A refresh revokes the previous token. Wait for the replacement
+      // before revoking and overwriting our local copy.
+      try {
+        await _rotation;
+      } on DeskError {
+        /* revoke whatever remains */
+      }
+      if (_refresh.isNotEmpty) await _request('auth/logout', body: _exchange);
+    } on DeskError catch (e) {
+      if (e.status != 401) message = '已在本机退出，无法确认服务器是否撤销登录';
+    } finally {
+      if (next != null && next != _origin) {
+        _origin = next;
+        _username = '';
+      }
+      await _forget(message);
+      notifyListeners();
+    }
+  }
+
+  Future<Json> _authorized(String path, int generation, {Json? body}) async {
+    for (var attempt = 0; attempt < 2; attempt++) {
+      if (!signedIn || generation != _generation) throw _expired;
+      final token = _access;
+      try {
+        final result = await _request(path, body: body, access: token);
+        if (!signedIn || generation != _generation) throw _expired;
+        return result;
+      } on DeskError catch (e) {
+        if (e.status != 401 || !signedIn || generation != _generation) rethrow;
+        if (token != _access) continue;
+        if (attempt == 1) {
+          await _forget(_expired.message);
+          throw _expired;
+        }
+        await _rotate();
+      }
+    }
+    throw _expired;
+  }
+
+  Future<List<Device>> devices() async {
+    final generation = _generation;
+    final devices = <String, Device>{};
+    for (int page = 1; ; page++) {
+      final data = await _authorized(
+        'client/devices?page=$page&pageSize=100',
+        generation,
+      );
+      final items = data['items'], total = data['total'];
+      if (items is! List || total is! int || total < 0 || total > 1000000) {
+        throw _invalid;
+      }
+      for (final item in items) {
+        if (item is! Json) throw _invalid;
+        if (item['permission'] != 'control' && item['permission'] != 'view') {
+          continue;
+        }
+        final device = Device.fromJson(item);
+        devices[device.id] = device;
+      }
+      if (page * 100 >= total || items.isEmpty) break;
+    }
+    return devices.values.toList()..sort(
+      (a, b) => a.online == b.online
+          ? a.name.toLowerCase().compareTo(b.name.toLowerCase())
+          : (a.online ? -1 : 1),
+    );
+  }
+
+  Future<Json> issue(
+    Device device,
+    String publicKey,
+    String reconnectOf,
+  ) async {
+    final generation = _generation;
+    try {
+      if (!signedIn) throw _expired;
+      if (_rotation != null || !_now().isBefore(_renewAt)) await _rotate();
+      final data = await _authorized(
+        'client/sessions',
+        generation,
+        body: {
+          'deviceId': device.id,
+          'permission': device.control ? 'control' : 'view',
+          'controllerPubkey': publicKey,
+          if (reconnectOf.isNotEmpty) 'reconnectOf': reconnectOf,
+        },
+      );
+      if (!signedIn || generation != _generation) throw _expired;
+      return {...data, 'accessToken': _access};
+    } on DeskError catch (e) {
+      return {'error': e.reason.isNotEmpty ? e.reason : 'CONNECT_FAILED'};
+    }
+  }
+
+  @override
+  void dispose() {
+    _client.close();
+    super.dispose();
+  }
+}
