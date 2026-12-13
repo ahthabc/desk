@@ -1,6 +1,6 @@
 # Desk
 
-Desk 是面向企业内网的跨平台远程桌面项目。子项目 1 包括 [1a 协议与票据](docs/superpowers/plans/2026-12-13-sp1a-protocol-and-ticket.md)、[1b 账号与设备管理](docs/superpowers/plans/2026-12-13-sp1b-control-plane.md) 和 [1c 会话与信令](docs/superpowers/plans/2026-12-13-sp1c-session-signal.md)。[子项目 2](docs/superpowers/plans/2026-12-13-sp2-web-admin.md) 的 [Web 管理后台](web/README.md) 已嵌入服务端，可在浏览器中完成账号、设备、授权、会话和审计管理。QUIC 通道、中继和桌面客户端按[设计文档](docs/superpowers/specs/2026-12-13-remote-desktop-design.md)后续交付。
+Desk 是面向企业内网的跨平台远程桌面项目。子项目 1 包括 [1a 协议与票据](docs/superpowers/plans/2026-12-13-sp1a-protocol-and-ticket.md)、[1b 账号与设备管理](docs/superpowers/plans/2026-12-13-sp1b-control-plane.md) 和 [1c 会话与信令](docs/superpowers/plans/2026-12-13-sp1c-session-signal.md)。[子项目 2](docs/superpowers/plans/2026-12-13-sp2-web-admin.md) 的 [Web 管理后台](web/README.md) 已嵌入服务端，可在浏览器中完成账号、设备、授权、会话和审计管理。[子项目 3](docs/superpowers/plans/2026-12-13-sp3-network.md) 提供经过双向认证的 QUIC 通道、UDP 回显和中继。桌面采集、输入、系统服务和客户端界面按[设计文档](docs/superpowers/specs/2026-12-13-remote-desktop-design.md)后续交付。
 
 ## 开发环境
 
@@ -15,6 +15,8 @@ Desk 是面向企业内网的跨平台远程桌面项目。子项目 1 包括 [1
 | `make proto-lint` | 用 buf 检查协议定义 |
 | `make test-go`、`make test-rust` | 单独测试 Go 或 Rust |
 | `make test-control` | 使用临时证书和 SQLite 运行本地 HTTPS、WSS 及 Rust 验票联调 |
+| `make test-net` | 本机启动控制面、两个 Rust 进程，验证直连、无回显局域网和中继 |
+| `make test-nat` | 在 Docker 内搭建双 NAT，验证打洞直连、阻断后回落和两端防火墙命中 |
 | `make build-server` | 构建 Web 管理后台并嵌入服务端二进制 |
 | `make test-web` | 检查前端类型及行为测试 |
 | `make test-web-e2e` | 用浏览器和真实 HTTPS 服务验证三种后台角色与普通用户限制 |
@@ -76,11 +78,35 @@ server/bin/desk-server serve -config /etc/desk/desk.yaml
 
 ## 会话与设备信令
 
-从 1b 升级时，先备份数据库和密钥，再用原配置执行 `serve`，服务自动创建 `sessions` 表。使用反向代理时，请允许 `/signal/device` 升级 WebSocket，并保留双向心跳。设备认证使用 [Protobuf 二进制消息](proto/desk/v1/signal.proto)。每 20 秒发起心跳，60 秒无回应视为离线。只有已批准且在线的设备能获得新会话。
+从 1b 升级时，先备份数据库和密钥，再用原配置执行 `serve`，服务自动创建 `sessions` 表。使用反向代理时，请允许 `/signal/device` 和 `/signal/controller` 升级 WebSocket，并保留双向心跳。设备认证使用 [Protobuf 二进制消息](proto/desk/v1/signal.proto)。每 20 秒发起心跳，60 秒无回应视为离线。只有已批准且在线的设备能获得新会话。
 
 桌面端用访问令牌调用 `POST /api/client/sessions`，传入目标设备、权限和每次会话新生成的临时公钥。后台可查询 `GET /api/admin/sessions`，有管理权限的账号还可调用 `POST /api/admin/sessions/{id}/terminate`。字段、编码和筛选条件见 [1c 接口约定](docs/superpowers/plans/2026-12-13-sp1c-session-signal.md)。
 
 会话的授权撤销时间 `revokedAtMs` 和实际结束时间 `endedAtMs` 独立记录。后者缺失时，服务尚未得到终止时间。若 `endEstimated` 为真，时间为服务端估计值，设备补报后可修正。授权已撤销的会话不会通过重连恢复。
+
+## 部署 UDP 回显与中继
+
+仅需局域网直连可保留上面的控制面配置。要在同一进程提供中继，替换 `roles` 并增加以下配置。用客户端可达的 UDP 地址替换域名，用 `openssl rand -hex 32` 的随机输出替换占位值。配置文件须保密。
+
+```yaml
+roles: [control, relay]
+udp_listen: ":443"
+relays:
+  - address: "relay.example.org:443"
+    secret: "<替换为随机共享密钥>"
+```
+
+单独部署时，控制面使用 `roles: [control]`，在 `relays` 中列出所有中继。控制面为每个新会话轮流选择一台。每个中继使用 `roles: [relay]`，只需要 `udp_listen` 和属于它的那一条 `relays`，执行同一个 `desk-server serve -config FILE`。单独的中继无需 `admin init`、数据库、TLS 证书或控制面私钥。凡启用本机 `relay` 角色的配置都只填写一条中继地址。
+
+两处 `secret` 必须逐字节相同，每台中继使用独立密钥，确保控制面和中继的系统时钟同步。防火墙需单独放行 UDP 监听端口。TCP 反向代理只承载 HTTP 和信令。每个中继地址应指向同一台有状态的 UDP 实例，两端须访问同一实例。
+
+## 验收组网
+
+`make test-net` 用临时证书、账号和设备运行 [desk-smoke](server/cmd/desk-smoke/network.go) 及两个 [Rust 测试进程](core/crates/net/examples/peer.rs)。测试用例依次验证正常直连、回显不可达时仍能直连、被控端不公布候选地址时走中继。每次都检查两端实际路径、Hello 授权、双向数据报和可靠流匹配。测试不访问真实桌面。
+
+`make test-nat` 需要可运行 Linux 容器的 Docker，首次构建需要获取镜像和依赖。测试使用临时目录和断网容器。实验容器使用 `NET_ADMIN` 和 `SYS_ADMIN` 创建网络命名空间，挂载的测试程序和脚本为只读。两个私网分别经过 SNAT 网关，共用一个模拟公网。先用正常候选地址打洞，再阻断网关间 UDP，保留控制面和中继。两轮分别应打印 `desk-smoke OK: network direct` 和 `desk-smoke OK: network relay`，且阻断规则都应收到数据包。该拓扑覆盖端口保持型 NAT，未覆盖所有商用路由器。
+
+[desk-net](core/crates/net/src/lib.rs) 以 `Network::bind` 创建长驻的设备端口或一次性的主控端口。双栈平台可绑定 `[::]:0`。主控用本次签票的临时密钥和返回的 `Offer` 调用 `Network::connect`。设备保留同一 `Device` 实例，在每次信令认证后通过 `Wire::recv` 读取消息，收到连接请求时调用 `Device::accept`。桌面回调在预留和收到 Hello 时各调用一次。连接建立后，上层保留控制流、处理后续信令并在终止时调用 `Device::end`，传入真实原因。系统服务的持续授权确认、断线重连调度和审计事件重发在子项目 4 接入。
 
 ## 修改协议
 
