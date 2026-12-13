@@ -322,6 +322,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "desk-ffi"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "desk-auth",
+ "desk-codec",
+ "desk-net",
+ "desk-proto",
+ "desk-session",
+ "hex",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "desk-input"
 version = "0.1.0"
 dependencies = [

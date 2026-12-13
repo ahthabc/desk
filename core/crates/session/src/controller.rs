@@ -122,6 +122,21 @@ where
     }
 }
 
+// A failed write may race the peer's ordered SessionEnd. Preserve explicit
+// revocation or user-switch reasons before declaring a lost channel.
+async fn read_end(rx: &mut mpsc::Receiver<Body>) -> Reason {
+    timeout(Duration::from_millis(650), async {
+        while let Some(msg) = rx.recv().await {
+            if let Body::SessionEnd(end) = msg {
+                return end.reason();
+            }
+        }
+        Reason::ChannelLost
+    })
+    .await
+    .unwrap_or(Reason::ChannelLost)
+}
+
 pub struct Controller {
     connection: quinn::Connection,
     tx: quinn::SendStream,
@@ -133,6 +148,7 @@ pub struct Controller {
     order: Order,
     decoder: Vp9Decoder,
     ack: HelloAck,
+    path: ConnectionPath,
     ticker: tokio::time::Interval,
     latest: Option<Update>,
     ended: bool,
@@ -175,6 +191,7 @@ impl Controller {
             order: Order::new(),
             decoder: Vp9Decoder::new()?,
             ack,
+            path: link.path,
             ticker,
             latest: None,
             ended: false,
@@ -211,6 +228,22 @@ impl Controller {
         })
         .await?;
         Self::new(link)
+    }
+
+    pub fn path(&self) -> ConnectionPath {
+        self.path
+    }
+
+    pub fn channel_closed(&self) -> bool {
+        self.connection.close_reason().is_some()
+    }
+
+    pub fn rtt(&self) -> Duration {
+        self.connection.rtt()
+    }
+
+    pub fn permission(&self) -> Permission {
+        self.ack.permission()
     }
 
     pub fn epoch(&self) -> u32 {
@@ -310,6 +343,26 @@ impl Controller {
         Ok(())
     }
 
+    fn finish(&mut self, reason: Reason) -> Reason {
+        self.ended = true;
+        self.reader.abort_all();
+        self.streams.abort_all();
+        self.held.clear();
+        self.latest = None;
+        if reason != Reason::ChannelLost {
+            self.previous = None;
+        }
+        reason
+    }
+
+    /// A failed input write does not establish why the peer ended its session.
+    /// Give a concurrent terminal message a bounded chance to arrive.
+    pub async fn finish_transport(&mut self) -> Reason {
+        let reason = read_end(&mut self.ctrl).await;
+        self.connection.close(0u32.into(), b"end");
+        self.finish(reason)
+    }
+
     /// 返回下一次状态变化或最新画面。连续调用以驱动接收和关键帧恢复。
     pub async fn next(&mut self) -> Result<Update> {
         ensure!(!self.ended, "session ended");
@@ -328,17 +381,11 @@ impl Controller {
                         return Ok(Update::Desktop(state));
                     }
                     other => {
-                        self.ended = true;
-                        self.reader.abort_all();
-                        self.streams.abort_all();
                         let reason = match other {
                             Some(Body::SessionEnd(e)) => e.reason(),
                             _ => Reason::ChannelLost,
                         };
-                        if reason != Reason::ChannelLost {
-                            self.previous = None;
-                        }
-                        return Ok(Update::End(reason));
+                        return Ok(Update::End(self.finish(reason)));
                     }
                 },
                 _ = std::future::ready(()), if self.latest.is_some() => return Ok(self.latest.take().unwrap()),
@@ -391,6 +438,23 @@ mod tests {
                 Duration::from_secs(if busy { 3 } else { 0 })
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn write_failure_observes_pending_terminal_reason_before_reconnecting() {
+        let (tx, mut rx) = mpsc::channel(4);
+        tx.send(Body::DesktopState(DesktopState::default()))
+            .await
+            .unwrap();
+        tx.send(Body::SessionEnd(SessionEnd {
+            reason: Reason::Revoked as i32,
+        }))
+        .await
+        .unwrap();
+        assert_eq!(read_end(&mut rx).await, Reason::Revoked);
+        assert_eq!(read_end(&mut rx).await, Reason::ChannelLost);
+        drop(tx);
+        assert_eq!(read_end(&mut rx).await, Reason::ChannelLost);
     }
 
     #[test]
