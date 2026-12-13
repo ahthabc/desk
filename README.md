@@ -19,11 +19,16 @@ Desk 是面向企业内网的跨平台远程桌面项目。子项目 1 包括 [1
 | `make test-control` | 使用临时证书和 SQLite 运行本地 HTTPS、WSS 及 Rust 验票联调 |
 | `make test-net` | 本机启动控制面、两个 Rust 进程，验证直连、无回显局域网和中继 |
 | `make test-nat` | 在 Docker 内搭建双 NAT，验证打洞直连、阻断后回落和两端防火墙命中 |
-| `make test-desktop` | 临时账号、合成桌面、真实 VP9 与 QUIC，覆盖八个端到端场景 |
+| `make test-desktop` | 临时账号、合成桌面、真实 VP9 与 QUIC，覆盖 12 个端到端场景 |
+| `make test-desktop-timeout` | 真实阻断设备信令，保留直连，等待授权到期并核对补报 |
 | `make test-desktop-linux` | Docker 内运行 Linux 工作区与隔离的 Xvfb 采集和输入测试 |
 | `make build-client` | 编译本机 Flutter 主控、Rust 动态库与设备端 |
 | `make package-client` | 构建并检查本机开发安装包，输出到 `app/build/installers/` |
 | `make test-client` | 测试构建与打包工具、Flutter 界面及 Dart 到 Rust 的直连、中继和仅查看会话 |
+| `make test-client-widget` | Flutter 从登录到真实授权会话，使用临时服务及合成桌面 |
+| `make test-client-motion` | FFmpeg 生成 1080p30 片源，在直连上连续测量 60 秒 |
+| `make test-deb DEB=/path/to/desk.deb` | 只在一次性 Debian 容器内安装本地构建的开发包、入网、退网和卸载 |
+| `make test-phase1` | 顺序运行[第 1 期自动验收](docs/desktop-acceptance.md)，含三库、浏览器、双 NAT、离线长测与客户端联调 |
 | `make build-server` | 构建 Web 管理后台并嵌入服务端二进制 |
 | `make test-web` | 检查前端类型及行为测试 |
 | `make test-web-e2e` | 用浏览器和真实 HTTPS 服务验证三种后台角色与普通用户限制 |
