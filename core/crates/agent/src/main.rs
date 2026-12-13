@@ -12,6 +12,8 @@ mod enroll;
 mod gate;
 mod ipc;
 mod storage;
+#[cfg(any(windows, test))]
+mod supervise;
 use anyhow::{Result, bail};
 use bridge::Hub;
 use desk_auth::TicketVerifier;
@@ -102,7 +104,27 @@ async fn service() -> Result<()> {
     }
 }
 
-const HELP: &str = "desk-agent enroll --server https://HOST [--token TOKEN] [--ca FILE.pem]\ndesk-agent status | unenroll | service | worker | desktop";
+const HELP: &str = "desk-agent enroll --server https://HOST [--token TOKEN] [--ca FILE.pem]\ndesk-agent config secure-desktop on|off\ndesk-agent status | unenroll | service | worker | desktop";
+
+/// Local administrator switch for the Windows secure desktop, design 4.2.
+/// The running service rereads it within half a second.
+fn configure_secure_desktop(store: &Store, value: &str) -> Result<String> {
+    let enabled = match value {
+        "on" => true,
+        "off" => false,
+        _ => bail!(HELP),
+    };
+    if !cfg!(windows) {
+        bail!("安全桌面访问仅支持 Windows 独立服务");
+    }
+    let actor = std::env::var("USERNAME").unwrap_or_else(|_| "unknown".into());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis()
+        .try_into()?;
+    store.set_secure_switch(enabled, &actor, now)?;
+    Ok(format!("secure_desktop={}", store.secure_switch().label()))
+}
 
 fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_current_thread()
@@ -124,7 +146,17 @@ fn main() -> Result<()> {
             windows::dispatch()?;
         }
         Some("enroll") => runtime()?.block_on(enroll::enroll(&Store::system()?, &args[1..]))?,
-        Some("status") if args.len() == 1 => println!("{}", status(&Store::system()?)?),
+        Some("status") if args.len() == 1 => {
+            let store = Store::system()?;
+            println!(
+                "{} secure_desktop={}",
+                status(&store)?,
+                store.secure_switch().label()
+            );
+        }
+        Some("config") if args.len() == 3 && args[1] == "secure-desktop" => {
+            println!("{}", configure_secure_desktop(&Store::system()?, &args[2])?)
+        }
         Some("unenroll") if args.len() == 1 => {
             let store = Store::system()?;
             let _lock = store.lock("enrollment.lock")?;
@@ -139,3 +171,19 @@ fn main() -> Result<()> {
 
 #[cfg(any(windows, test))]
 mod virtual_display;
+
+#[cfg(all(test, unix))]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn secure_desktop_switch_is_windows_only_and_takes_only_on_or_off() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store(dir.path().to_owned());
+        assert!(configure_secure_desktop(&store, "yes").is_err());
+        assert!(configure_secure_desktop(&store, "on").is_err());
+        assert_eq!(store.secure_switch(), storage::Switch::Off);
+        assert!(!dir.path().join("audit.log").exists());
+        Ok(())
+    }
+}

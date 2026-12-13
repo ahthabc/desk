@@ -74,7 +74,7 @@
 2. `SetTokenInformation(TokenSessionId, console)` 把令牌移到控制台会话。服务以 LocalSystem 运行，具备 `SeTcbPrivilege`。
 3. 用 `AdjustTokenPrivileges` 删除子进程不需要的特权，只保留 `SeChangeNotifyPrivilege`。访问 `Winlogon` 桌面靠 SYSTEM 身份和桌面 ACL，不需要额外特权。
 4. `CreateProcessAsUserW`，`lpDesktop = winsta0\Winlogon`，命令行 `desk-agent secure-worker`，环境块用 `CreateEnvironmentBlock(token=NULL)` 生成的系统环境。
-5. 创建时加入带 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的作业对象。服务崩溃或停止时，安全 worker 随之结束。
+5. 进程收尾不用作业对象。微软文档规定作业内的进程须与作业处于同一会话，会话 0 的服务无法把控制台会话里的 worker 放进作业（第 3 步实现时发现，第 7 步实机确认）。改为两层：服务正常收尾时先关管道，等待 worker 在 3 秒宽限内自行退出，逾时 `TerminateProcess`；服务崩溃时管道断开，worker 读管道失败后自行退出。用户 worker 已按此实现（`supervise::retire`），自行退出保证断开锁屏仍能执行。
 
 ### 3.3 管道和身份校验
 
@@ -124,8 +124,10 @@ pub struct Console {
 
 ### 4.2 本机：管理员开关
 
-- `desk-agent enroll` 新增 `--allow-secure-desktop`，或对已入网设备执行 `desk-agent config secure-desktop on|off`，都需要本机管理员。
-- 值写入现有受保护的 `ProgramData\Desk` 设备目录（DACL 仅 SYSTEM 和 Administrators），随设备配置一起读取。
+- 本机管理员执行 `desk-agent config secure-desktop on|off`。`enroll` 的 `--allow-secure-desktop` 参数暂不提供，入网后再执行该命令即可。
+- 值写入现有受保护的 `ProgramData\Desk` 设备目录（DACL 仅 SYSTEM 和 Administrators）的 `secure-desktop` 文件。文件缺失、损坏、超长、版本未知、为链接或权限不符时一律视为关闭，`desk-agent status` 显示 `secure_desktop=invalid`。
+- 每次修改追加一行到同目录的 `audit.log`（时间、动作、执行者账户名），超过 1 MiB 时轮转为 `audit.log.1`。开启必须写入审计，否则回滚为关闭；关闭先生效，再报告审计失败。
+- 服务每 0.5 秒重读一次，关闭后立即停止列出登录界面。
 - 本机未开启时，服务端开关不生效，设备不上报 `supports_secure_desktop`。
 
 两把钥匙的理由：只开服务端时，服务端被攻破即可远程登录所有设备的登录界面；只开本机时，管理员无法集中撤销。两者都开才生效，任一方关闭立即生效。
@@ -239,8 +241,8 @@ message SessionTicket {
 |---|---|---|
 | 1 | 协议字段、Go 绑定、服务端策略列、Web 开关、票据判定和审计 | 是，Go 单测和 Web e2e |
 | 2 | `capture`：`Console` 目标、身份戳、`logon_screen` 上报 | 部分，纯逻辑部分 `cfg(test)` |
-| 3 | `agent`：本机开关、`DeskAgent.Secure` 管道、SYSTEM 令牌启动、作业对象 | 编译检查 |
-| 4 | 安全 worker：专用线程、跟随输入桌面、不碰 `Default` 的守卫 | 守卫逻辑单测 |
+| 3 | `agent`：本机开关与本机审计、管道身份校验（含 SYSTEM 身份）、管道 ACL、worker 收尾宽限 | 是，纯逻辑；Windows 部分做类型检查 |
+| 4 | 安全 worker：`DeskAgent.Secure` 管道、SYSTEM 令牌启动、专用线程、跟随输入桌面、不碰 `Default` 的守卫 | 守卫逻辑单测 |
 | 5 | Hub：双 worker 槽位、按可用性选择、迁移时的 epoch 处理、4.4 节免确认 | 是，沿用 `bridge.rs` 的合成测试 |
 | 6 | 主控端：桌面列表显示登录界面目标、安全桌面标签、SAS 按钮 | 是，Flutter 测试 |
 | 7 | Windows 实机验收（第 9.2 节）、`docs/desktop-acceptance.md` 补充步骤 | 否 |

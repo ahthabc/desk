@@ -138,7 +138,8 @@ relays:
 |---|---|
 | `desk-agent desktop` | 客户端以普通用户启动，通过父子进程管道接收登记回执和开关指令，退出时停止。无需手工启动 |
 | `desk-agent enroll --server https://HOST [--ca FILE.pem] [--token TOKEN]` | 管理员入网。无令牌时按服务端设置等待审批。私有 CA 使用 PEM 格式。命令行参数可能留在 shell 历史中，避免在共享环境传入令牌 |
-| `desk-agent status` | 管理员读取本机身份、信令和 worker 状态 |
+| `desk-agent status` | 管理员读取本机身份、信令、worker 状态和安全桌面开关 |
+| `desk-agent config secure-desktop on\|off` | Windows 本机管理员设置安全桌面访问开关，默认关闭，写入本机审计。须与后台开关同时开启；当前版本仅保存和审计，尚未提供登录界面远控 |
 | `desk-agent unenroll` | 管理员删除本机入网记录，保留服务端历史审计 |
 | `desk-agent service` | Windows 由服务管理器调用，Unix 以 root 运行。持有设备身份，管理信令、授权和 QUIC |
 | `desk-agent worker` | 运行在活动用户的图形会话中。Windows 由服务创建，Unix 由用户会话启动。与服务使用同一可执行文件 |

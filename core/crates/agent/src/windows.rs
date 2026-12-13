@@ -7,7 +7,7 @@ use crate::{
         windows_targets::{ConsoleTarget, with_logon_screen},
     },
     storage::Store,
-    worker,
+    supervise, worker,
 };
 use anyhow::{Result, ensure};
 use desk_session::Backend;
@@ -195,9 +195,6 @@ pub async fn confirm() -> Result<bool> {
 }
 
 const PIPE: &str = r"\\.\pipe\DeskAgent.Worker";
-// Local administrator switch, design 4.2. Off until step 3 adds the setting,
-// so the service neither lists the logon screen nor reports support.
-const SECURE_DESKTOP: bool = false;
 fn start_worker(sid: u32) -> Result<(u32, OwnedHandle)> {
     let exe = wide(std::env::current_exe()?);
     let mut desktop = wide(r"winsta0\default");
@@ -251,8 +248,10 @@ async fn connect(hub: &Hub) -> Result<()> {
         !target.logon_screen,
         "the logon screen needs the secure worker"
     );
+    // Pipe ACLs must stay protected and allow-only.
+    ensure!(supervise::trustees(supervise::USER_PIPE_SDDL).is_some());
     let pipe = unsafe {
-        let (_guard, mut attrs) = security("D:P(A;;GA;;;SY)(A;;GRGW;;;IU)")?;
+        let (_guard, mut attrs) = security(supervise::USER_PIPE_SDDL)?;
         ServerOptions::new()
             .first_pipe_instance(true)
             .max_instances(1)
@@ -263,27 +262,83 @@ async fn connect(hub: &Hub) -> Result<()> {
             )?
     };
     let (pid, process) = start_worker(sid)?;
-    timeout(Duration::from_secs(10), pipe.connect()).await??;
+    let worker = Process(process);
+    let result = async {
+        timeout(Duration::from_secs(10), pipe.connect()).await??;
+        let expected = supervise::Peer {
+            pid,
+            session: sid,
+            system: false,
+        };
+        supervise::accept(expected, peer(&pipe)?)?;
+        use supervise::Child;
+        hub.bridge(pipe, || {
+            (current() && worker.running()).then_some(target.stamp)
+        })
+        .await
+    }
+    .await;
+    // The pipe is closed by now. A worker that ends by itself locks the
+    // workstation on its way out; one that lingers is terminated.
+    supervise::retire(&worker, Duration::from_secs(3)).await;
+    result
+}
+
+struct Process(OwnedHandle);
+impl supervise::Child for Process {
+    fn running(&self) -> bool {
+        unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) == WAIT_TIMEOUT }
+    }
+    fn kill(&self) {
+        unsafe {
+            TerminateProcess(self.0.as_raw_handle(), 1);
+        }
+    }
+}
+
+/// Process, session and LocalSystem identity of the pipe client.
+fn peer(pipe: &tokio::net::windows::named_pipe::NamedPipeServer) -> Result<supervise::Peer> {
     unsafe {
-        let (mut client, mut session) = (0, 0);
-        check(GetNamedPipeClientProcessId(
-            pipe.as_raw_handle(),
-            &mut client,
-        ))?;
+        let (mut pid, mut session) = (0, 0);
+        check(GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut pid))?;
         check(GetNamedPipeClientSessionId(
             pipe.as_raw_handle(),
             &mut session,
         ))?;
-        ensure!(client == pid && session == sid);
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        ensure!(!process.is_null(), "cannot inspect the pipe client");
+        let process = OwnedHandle::from_raw_handle(process);
+        let mut token = null_mut();
+        check(OpenProcessToken(
+            process.as_raw_handle(),
+            TOKEN_QUERY,
+            &mut token,
+        ))?;
+        let token = OwnedHandle::from_raw_handle(token);
+        let mut size = 0;
+        GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut size);
+        ensure!(
+            size > 0 && size < 1024,
+            "cannot read the pipe client identity"
+        );
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+        check(GetTokenInformation(
+            token.as_raw_handle(),
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            size,
+            &mut size,
+        ))?;
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        Ok(supervise::Peer {
+            pid,
+            session,
+            system: IsWellKnownSid(user.User.Sid, WinLocalSystemSid) != 0,
+        })
     }
-    hub.bridge(pipe, || unsafe {
-        (current() && WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_TIMEOUT)
-            .then_some(target.stamp)
-    })
-    .await
 }
 
-pub async fn serve(_: &Store, hub: &Hub) -> Result<()> {
+pub async fn serve(store: &Store, hub: &Hub) -> Result<()> {
     let discover = async {
         loop {
             if hub.enabled() || hub.instance().is_some() {
@@ -297,7 +352,10 @@ pub async fn serve(_: &Store, hub: &Hub) -> Result<()> {
                         logon_screen: false,
                     })
                     .collect();
-                let console = if SECURE_DESKTOP {
+                // Reread every tick so that turning the local switch off takes effect at once.
+                let secure =
+                    supervise::effective(store.secure_switch(), supervise::SECURE_WORKER_READY);
+                let console = if secure {
                     desk_capture::console_session().map(|c| ConsoleTarget {
                         number: c.number,
                         stamp: c.stamp(),
@@ -306,7 +364,7 @@ pub async fn serve(_: &Store, hub: &Hub) -> Result<()> {
                 } else {
                     None
                 };
-                hub.refresh_targets(with_logon_screen(sessions, console, SECURE_DESKTOP));
+                hub.refresh_targets(with_logon_screen(sessions, console, secure));
             }
             sleep(Duration::from_millis(500)).await;
         }
