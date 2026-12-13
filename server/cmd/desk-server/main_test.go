@@ -1,11 +1,17 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"desk/server/internal/control"
 )
@@ -147,4 +153,120 @@ func TestAdminCommandRetry(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRoleLifecycle(t *testing.T) {
+	for _, roles := range []string{"relay", "control", "control, relay"} {
+		t.Run(roles, func(t *testing.T) {
+			withHTTP := strings.Contains(roles, "control")
+			withUDP := strings.Contains(roles, "relay")
+			dir := t.TempDir()
+			tcp, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tcp.Close()
+			udp, err := net.ListenPacket("udp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer udp.Close()
+			httpAddr, udpAddr := tcp.Addr().String(), udp.LocalAddr().String()
+			file := filepath.Join(dir, "desk.yaml")
+			config := "roles: [" + roles + "]\nlisten: " + httpAddr + "\nudp_listen: " + udpAddr + "\nrelays: [{address: 'relay.test:443', secret: test-only}]\n"
+			if withHTTP {
+				config += "data_dir: " + filepath.Join(dir, "data") + "\norigin: https://desk.test\ntls: {enabled: false}\n"
+			}
+			if err := os.WriteFile(file, []byte(config), 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			// Admin initialization never opens listeners, even in the combined role.
+			initErr := run([]string{"admin", "init", "-config", file}, passwordPipe(t, "sample-password-42\n"))
+			if withHTTP && initErr != nil || !withHTTP && initErr == nil {
+				t.Fatalf("admin init returned %v", initErr)
+			}
+			args := []string{"serve", "-config", file}
+			if withUDP {
+				udp.Close()
+			}
+			if withHTTP && withUDP {
+				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+				defer cancel()
+				if err := runContext(ctx, args, nil); err == nil || !errors.Is(err, syscall.EADDRINUSE) {
+					t.Fatalf("expected HTTP bind failure, got %v", err)
+				}
+			}
+			if withHTTP {
+				tcp.Close()
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- runContext(ctx, args, nil) }()
+			until := time.Now().Add(5 * time.Second)
+			for {
+				select {
+				case err := <-done:
+					t.Fatalf("exited before ready: %v", err)
+				default:
+				}
+				if (!withUDP || echoReady(udpAddr)) && (!withHTTP || httpReady(httpAddr)) {
+					break
+				}
+				if time.Now().After(until) {
+					t.Fatal("server did not become ready")
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			cancel()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("server did not stop")
+			}
+			if withHTTP {
+				reopened, err := net.Listen("tcp", httpAddr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				reopened.Close()
+			}
+			if withUDP {
+				reopened, err := net.ListenPacket("udp", udpAddr)
+				if err != nil {
+					t.Fatal(err)
+				}
+				reopened.Close()
+			}
+		})
+	}
+}
+
+func echoReady(addr string) bool {
+	c, err := net.Dial("udp", addr)
+	if err != nil {
+		return false
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(100 * time.Millisecond))
+	if _, err = c.Write([]byte{1, 1, 2, 3, 4, 5, 6, 7, 8}); err != nil {
+		return false
+	}
+	var b [32]byte
+	n, err := c.Read(b[:])
+	return err == nil && n == 15 && b[0] == 2
+}
+
+func httpReady(addr string) bool {
+	client := http.Client{Timeout: 500 * time.Millisecond}
+	r, err := client.Get("http://" + addr + "/")
+	if err != nil {
+		return false
+	}
+	defer r.Body.Close()
+	return r.StatusCode == http.StatusOK
 }

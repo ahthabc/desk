@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -35,6 +36,10 @@ type Config struct {
 		Secret  string `yaml:"secret"`
 	} `yaml:"relays"`
 	RequireTOTP bool `yaml:"require_totp"`
+}
+
+func (c Config) HasRole(role string) bool {
+	return slices.Contains(c.Roles, role)
 }
 
 func validAddr(address string) bool {
@@ -172,15 +177,37 @@ func LoadConfig(path string) (Config, error) {
 	if d.Decode(&c) != nil || d.Decode(new(any)) != io.EOF {
 		return Config{}, errors.New("invalid YAML configuration")
 	}
+	if len(c.Roles) == 0 {
+		return Config{}, errors.New("missing roles")
+	}
+	for i, role := range c.Roles {
+		if (role != "control" && role != "relay") || slices.Contains(c.Roles[:i], role) {
+			return Config{}, errors.New("unknown or duplicate role")
+		}
+	}
+	if !validAddr(c.UDPListen) {
+		return Config{}, errors.New("invalid UDP listen address")
+	}
+	if c.HasRole("relay") && len(c.Relays) != 1 {
+		return Config{}, errors.New("relay role requires exactly one relay address and secret")
+	}
+	seen := make(map[string]bool)
+	for _, relay := range c.Relays {
+		host, _, _ := net.SplitHostPort(relay.Address)
+		if host == "" || !validAddr(relay.Address) || strings.TrimSpace(relay.Secret) == "" || seen[relay.Address] {
+			return Config{}, errors.New("invalid relay configuration")
+		}
+		seen[relay.Address] = true
+	}
+	if !c.HasRole("control") {
+		return c, nil
+	}
 	c.Origin, err = normalizeOrigin(c.Origin)
 	if err != nil {
 		return Config{}, err
 	}
-	if !validAddr(c.Listen) || !validAddr(c.UDPListen) || !filepath.IsAbs(c.DataDir) {
+	if !validAddr(c.Listen) || !filepath.IsAbs(c.DataDir) {
 		return Config{}, errors.New("invalid listen address or absolute data_dir required")
-	}
-	if len(c.Roles) != 1 || c.Roles[0] != "control" {
-		return Config{}, errors.New("only the control role is supported")
 	}
 	if c.TrustedProxy != "" && !net.ParseIP(c.TrustedProxy).IsLoopback() {
 		return Config{}, errors.New("trusted_proxy requires a single loopback IP")
@@ -193,12 +220,6 @@ func LoadConfig(path string) (Config, error) {
 		host, _, _ := net.SplitHostPort(c.Listen)
 		if !net.ParseIP(host).IsLoopback() {
 			return Config{}, errors.New("plain HTTP must bind a loopback address behind a local TLS proxy")
-		}
-	}
-	for _, relay := range c.Relays {
-		host, _, _ := net.SplitHostPort(relay.Address)
-		if host == "" || !validAddr(relay.Address) || relay.Secret == "" {
-			return Config{}, errors.New("invalid relay configuration")
 		}
 	}
 	switch c.Database.Driver {

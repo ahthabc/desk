@@ -35,14 +35,14 @@ func writeSignal(ctx context.Context, ws *websocket.Conn, msg *deskv1.SignalMess
 	return ws.Write(ctx, websocket.MessageBinary, raw) == nil
 }
 
-func (s *Server) deviceSignal(w http.ResponseWriter, r *http.Request) {
+func (s *Server) deviceSignal(lifetime context.Context, w http.ResponseWriter, r *http.Request) {
 	ws, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
 	}
 	defer ws.CloseNow()
 	ws.SetReadLimit(64 << 10)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(lifetime)
 	defer cancel()
 	p := &devicePeer{ctx: ctx, cancel: cancel, out: make(chan deviceDelivery, 32)}
 	if !s.authenticateDevice(ws, p) {
@@ -166,6 +166,11 @@ func (s *Server) handleDeviceMessage(p *devicePeer, msg *deskv1.SignalMessage) b
 	}
 	if status := msg.GetAgentStatus(); status != nil && !p.retiring {
 		p.agent = status
+		h.mu.Unlock()
+		return true
+	}
+	if response := msg.GetConnectResponse(); response != nil && p.active {
+		p.respond(response)
 		h.mu.Unlock()
 		return true
 	}

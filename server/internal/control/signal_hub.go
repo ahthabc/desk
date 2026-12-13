@@ -30,6 +30,8 @@ type devicePeer struct {
 	out    chan deviceDelivery
 	active bool
 	agent  *deskv1.AgentStatus
+	// 仅原始设备连接可答复同一会话的发起者。由 hub.mu 保护。
+	controllers map[string]chan *deskv1.ConnectResponse
 	// 禁用或删除时仍待补报的撤销会话，待 deviceChanged 复核数据库后才停止业务。
 	finalIDs map[string]struct{}
 	retiring bool
@@ -79,6 +81,11 @@ func (h *deviceHub) revokeBatch(deviceID string, sessionIDs []string, retiring b
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if p := h.peers[deviceID]; p != nil && p.active && len(sessionIDs) != 0 {
+		for _, id := range sessionIDs {
+			if p.controllers[id] != nil {
+				p.respond(&deskv1.ConnectResponse{SessionId: id, Reason: deskv1.Reason_REASON_REVOKED})
+			}
+		}
 		if retiring {
 			p.awaitFinalEvents(sessionIDs)
 		}

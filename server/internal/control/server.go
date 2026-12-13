@@ -40,6 +40,7 @@ type Server struct {
 	startedMS      int64
 	lastReports    map[string]int64
 	relayAddrs     []string
+	relaySecrets   map[string]string
 	nextRelay      int
 }
 

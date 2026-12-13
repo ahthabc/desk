@@ -209,8 +209,10 @@ func OpenServer(c Config, init bool) (*Server, error) {
 	ready = true
 	s := NewServer(db, signer, master, jwt, c.Origin)
 	s.TrustedProxy = c.TrustedProxy
+	s.relaySecrets = make(map[string]string, len(c.Relays))
 	for _, relay := range c.Relays {
 		s.relayAddrs = append(s.relayAddrs, relay.Address)
+		s.relaySecrets[relay.Address] = relay.Secret
 	}
 	return s, nil
 }

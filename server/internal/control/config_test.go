@@ -61,3 +61,48 @@ func TestConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestRelayRoleConfig(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "desk.yaml")
+	load := func(text string) (Config, error) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return LoadConfig(p)
+	}
+	const one = "relays: [{address: 'relay.test:443', secret: ' bytes '}]\n"
+	const two = "relays: [{address: 'a.test:443', secret: x}, {address: '[::1]:443', secret: y}]\n"
+	control := "origin: https://desk.test\ndata_dir: " + dir + "\ntls: {cert: tls.crt, key: tls.key}\n"
+	c, err := load("roles: [relay]\n" + one)
+	if err != nil || c.UDPListen != ":443" || len(c.Relays) != 1 || c.Relays[0].Secret != " bytes " || c.Database.DSN != "" {
+		t.Errorf("standalone relay: %v", err)
+	}
+	for _, roles := range []string{"[control, relay]", "[relay, control]"} {
+		c, err := load(control + "roles: " + roles + "\nudp_listen: '[::1]:8443'\n" + one)
+		if err != nil || c.UDPListen != "[::1]:8443" || c.Database.DSN == "" {
+			t.Errorf("combined roles %s: %v", roles, err)
+		}
+	}
+	c, err = load(control + two)
+	if err != nil || len(c.Relays) != 2 {
+		t.Errorf("multiple external relays: %v", err)
+	}
+	for _, bad := range []string{
+		"roles: []\n", "roles: [signal]\n", "roles: [control, control]\n",
+		"roles: [relay, relay]\n" + one, "roles: [control, relay, relay]\n" + one,
+		"roles: [relay]\n", "roles: [control, relay]\n" + two, "roles: [relay]\n" + two,
+		"roles: [relay]\nudp_listen: ':0'\n" + one,
+		"roles: [relay]\nrelays: [{address: ':443', secret: x}]",
+		"roles: [relay]\nrelays: [{address: 'r.test:443', secret: '  '}]",
+		"relays: [{address: 'r.test:443', secret: x}, {address: 'r.test:443', secret: y}]",
+	} {
+		if _, err := load(control + bad); err == nil {
+			t.Errorf("accepted invalid config %q", bad)
+		}
+	}
+	if _, err := load("roles: [relay, control]\n" + one); err == nil {
+		t.Error("combined roles skipped control validation")
+	}
+}
