@@ -62,6 +62,12 @@ type Device struct {
 	EnrolledAtMS  int64  `gorm:"column:enrolled_at_ms" json:"enrolledAtMs"`
 	LastOnlineMS  int64  `gorm:"column:last_online_ms" json:"lastOnlineMs"`
 }
+
+// 只保留公钥摘要，防止桌面客户端下一次登录时自动恢复管理员删除的设备。
+type DeletedDesktopKey struct {
+	KeyHash string `gorm:"size:64;primaryKey" json:"-"`
+}
+
 type EnrollmentToken struct {
 	ID          string `gorm:"size:32;primaryKey" json:"id"`
 	TokenHash   string `gorm:"size:64;uniqueIndex" json:"-"`

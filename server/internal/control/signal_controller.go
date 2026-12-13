@@ -191,7 +191,7 @@ func (s *Server) forwardConnect(ctx context.Context, a *controllerAttempt, msg *
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	p := h.peers[row.DeviceID]
-	if p == nil || !p.active || p.ctx.Err() != nil {
+	if !p.connectable() {
 		return deskv1.Reason_REASON_DEVICE_OFFLINE
 	}
 	if p.controllers[row.ID] != nil {
@@ -228,7 +228,7 @@ func (s *Server) forwardRelay(ctx context.Context, a *controllerAttempt) *deskv1
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	p := h.peers[row.DeviceID]
-	if p != a.peer || !p.active || p.ctx.Err() != nil {
+	if p != a.peer || !p.connectable() {
 		return rejection(row.ID, deskv1.Reason_REASON_DEVICE_OFFLINE)
 	}
 	var channel uint64

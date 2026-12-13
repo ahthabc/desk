@@ -29,6 +29,7 @@ type Server struct {
 	Origin         string
 	Now            func() time.Time
 	Online         func(string) bool
+	Connectable    func(string) bool
 	AgentStatus    func(string) *deskv1.AgentStatus
 	ActiveSessions func() int
 	// 1c 在同一事务中重新判定，返回仅在提交成功后发送通知的回调。
@@ -48,6 +49,7 @@ func NewServer(db *gorm.DB, signer *ticket.Signer, master, jwt [32]byte, origin 
 	s := &Server{DB: db, Signer: signer, Master: master, JWT: jwt, Origin: origin, Now: time.Now,
 		startedMS: time.Now().UnixMilli(), lastReports: make(map[string]int64), hub: newDeviceHub()}
 	s.Online = s.hub.online
+	s.Connectable = s.hub.connectable
 	s.AgentStatus = s.hub.status
 	s.Recheck = s.recheckSessions
 	return s

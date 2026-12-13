@@ -159,12 +159,12 @@ func TestDeviceSignalApproval(t *testing.T) {
 	id, key := signalDevice(t, s, "pending")
 	admin := accessFor(t, s, seedUser(t, s, "manager", "admin"))
 	ws, msg := signalAuth(t, s, id, key)
-	if msg.GetAuthOk().GetDeviceState() != deskv1.DeviceState_DEVICE_STATE_PENDING || s.Online(id) {
+	if msg.GetAuthOk().GetDeviceState() != deskv1.DeviceState_DEVICE_STATE_PENDING || !s.Online(id) || s.Connectable(id) {
 		t.Fatalf("pending auth %v online=%v", msg, s.Online(id))
 	}
 	path := "/api/admin/devices/" + id
 	request(t, s, "POST", path+"/approve", admin, nil, 200)
-	if signalRead(t, ws).GetDeviceApproved() == nil || !s.Online(id) {
+	if signalRead(t, ws).GetDeviceApproved() == nil || !s.Online(id) || !s.Connectable(id) {
 		t.Fatal("approval did not promote pending connection")
 	}
 	request(t, s, "POST", path+"/disable", admin, nil, 200)

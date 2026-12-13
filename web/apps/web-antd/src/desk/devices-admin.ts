@@ -24,12 +24,18 @@ export interface Device {
   clientVersion: string;
   publicKey: string;
   state: keyof typeof stateAction;
-  method: 'approval' | 'token';
+  method: 'approval' | 'desktop' | 'token';
   enrolledAtMs: number;
   lastOnlineMs: number;
   online: boolean;
+  remoteControlAllowed?: boolean | null;
   macosAccessibility: PermissionStatus;
   macosScreenRecording: PermissionStatus;
+}
+
+export function remoteControlLabel(allowed: Device['remoteControlAllowed']) {
+  if (allowed == null) return '未知';
+  return allowed ? '已开启' : '已关闭';
 }
 
 export function filterDevices(rows: Device[], state: Device['state'] | 'all', keyword: string) {

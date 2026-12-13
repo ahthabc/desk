@@ -24,12 +24,13 @@ type deviceHub struct {
 }
 
 type devicePeer struct {
-	id     string
-	ctx    context.Context
-	cancel context.CancelFunc
-	out    chan deviceDelivery
-	active bool
-	agent  *deskv1.AgentStatus
+	id      string
+	ctx     context.Context
+	cancel  context.CancelFunc
+	out     chan deviceDelivery
+	active  bool
+	desktop bool
+	agent   *deskv1.AgentStatus
 	// 仅原始设备连接可答复同一会话的发起者。由 hub.mu 保护。
 	controllers map[string]chan *deskv1.ConnectResponse
 	// 禁用或删除时仍待补报的撤销会话，待 deviceChanged 复核数据库后才停止业务。
@@ -47,18 +48,39 @@ func newDeviceHub() *deviceHub {
 	return &deviceHub{peers: make(map[string]*devicePeer), interval: 20 * time.Second}
 }
 
+// 已签名的待审批设备也在后台显示在线，但不向主控开放连接。
+func (p *devicePeer) online() bool {
+	return p != nil && !p.retiring && p.ctx.Err() == nil
+}
+
+func (p *devicePeer) connectable() bool {
+	if !p.online() || !p.active {
+		return false
+	}
+	// 自动登记设备每次重连都需明确允许。旧版入网设备没有这个字段。
+	if p.agent == nil || p.agent.RemoteControlAllowed == nil {
+		return !p.desktop
+	}
+	return p.agent.GetRemoteControlAllowed()
+}
+
 func (h *deviceHub) online(id string) bool {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	p := h.peers[id]
-	return p != nil && p.active && p.ctx.Err() == nil
+	return h.peers[id].online()
+}
+
+func (h *deviceHub) connectable(id string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.peers[id].connectable()
 }
 
 func (h *deviceHub) status(id string) *deskv1.AgentStatus {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	p := h.peers[id]
-	if p == nil || !p.active || p.ctx.Err() != nil {
+	if !p.online() {
 		return nil
 	}
 	return proto.CloneOf(p.agent)
@@ -130,12 +152,12 @@ func (s *Server) registerDevice(ctx context.Context, p *devicePeer, a *deskv1.De
 	// 在签票共用的锁内先确定启动基准，再发布在线状态。AuthOk 必须排在所有推送之前。
 	now := s.Now().UnixMilli()
 	state := deskv1.DeviceState_DEVICE_STATE_PENDING
-	p.id, p.active = d.ID, d.State == "active"
+	p.id, p.active, p.desktop = d.ID, d.State == "active", d.Method == "desktop"
 	if p.active {
 		state = deskv1.DeviceState_DEVICE_STATE_ACTIVE
-		if err := db.Model(&d).Update("last_online_ms", now).Error; err != nil {
-			return false, deskv1.AuthRejectReason_AUTH_REJECT_REASON_UNSPECIFIED
-		}
+	}
+	if err := db.Model(&d).Update("last_online_ms", now).Error; err != nil {
+		return false, deskv1.AuthRejectReason_AUTH_REJECT_REASON_UNSPECIFIED
 	}
 	ok := &deskv1.SignalMessage{Body: &deskv1.SignalMessage_AuthOk{
 		AuthOk: &deskv1.AuthOk{ServerTimeMs: now, DeviceState: state},
@@ -179,7 +201,7 @@ func (s *Server) removeDevice(p *devicePeer, allowFinalEvents bool) {
 		h.mu.Unlock()
 		return
 	}
-	wasActive := p.active
+	wasOnline := !p.retiring
 	p.active = false
 	if allowFinalEvents && len(p.finalIDs) > 0 {
 		// 已禁用和已删除的设备不能重新认证，短暂保留原连接以收取实际结束时间。
@@ -190,7 +212,7 @@ func (s *Server) removeDevice(p *devicePeer, allowFinalEvents bool) {
 		close(p.out) // 写协程先发完已入队的 Revoke 或 Ack，再断开。
 	}
 	h.mu.Unlock()
-	if wasActive {
+	if wasOnline {
 		if err := s.DB.Model(&Device{}).Where("id = ?", p.id).Update("last_online_ms", s.Now().UnixMilli()).Error; err != nil {
 			log.Printf("更新设备 %s 下线时间失败: %v", p.id, err)
 		}
@@ -231,10 +253,6 @@ func (s *Server) deviceChanged(deviceID, state string) {
 	if state == "disabled" {
 		s.removeDevice(p, true)
 	} else if state == "active" && !p.active {
-		if err := s.DB.Model(&d).Update("last_online_ms", s.Now().UnixMilli()).Error; err != nil {
-			p.cancel()
-			return
-		}
 		h.mu.Lock()
 		p.active = true
 		approved := &deskv1.SignalMessage{Body: &deskv1.SignalMessage_DeviceApproved{DeviceApproved: &deskv1.DeviceApproved{}}}

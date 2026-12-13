@@ -42,7 +42,7 @@ func testDB(t *testing.T) *gorm.DB {
 	}
 	t.Cleanup(func() {
 		if driver != "sqlite" {
-			for _, model := range []any{&Session{}, &AdminAuditLog{}, &Challenge{}, &RefreshToken{}, &Policy{}, &EnrollmentToken{}, &DeviceGroupMember{}, &UserGroupMember{}, &UserGroup{}, &DeviceGroup{}, &Device{}, &User{}, &Setting{}} {
+			for _, model := range []any{&Session{}, &AdminAuditLog{}, &Challenge{}, &RefreshToken{}, &Policy{}, &EnrollmentToken{}, &DeviceGroupMember{}, &UserGroupMember{}, &UserGroup{}, &DeviceGroup{}, &Device{}, &DeletedDesktopKey{}, &User{}, &Setting{}} {
 				if err := db.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(model).Error; err != nil {
 					t.Error(err)
 				}

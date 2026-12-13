@@ -96,6 +96,7 @@ fn agent_status_reports_macos_permissions_independently() {
                 unavailable_reason: Reason::PermissionNotGranted as i32,
                 macos_screen_recording: screen_recording as i32,
                 macos_accessibility: accessibility as i32,
+                remote_control_allowed: None,
             })),
         };
 
@@ -126,4 +127,21 @@ fn frame_header_timestamp_round_trip() {
     let back = FrameHeader::decode(header.encode_to_vec().as_slice()).expect("decode");
 
     assert_eq!(back, header);
+}
+
+#[test]
+fn explicit_remote_control_off_is_distinct_from_legacy_status() {
+    let legacy = AgentStatus::decode(&[][..]).unwrap();
+    assert_eq!(legacy.remote_control_allowed, None);
+    for allowed in [false, true] {
+        let status = AgentStatus {
+            remote_control_allowed: Some(allowed),
+            ..Default::default()
+        };
+        assert_ne!(status, legacy);
+        assert_eq!(
+            AgentStatus::decode(status.encode_to_vec().as_slice()).unwrap(),
+            status
+        );
+    }
 }

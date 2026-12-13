@@ -32,7 +32,7 @@ func TestSessionIssue(t *testing.T) {
 	const path = "/api/client/sessions"
 	in := map[string]string{"deviceId": d.ID, "permission": "control", "controllerPubkey": testDevicePublicKey(t)}
 	request(t, s, "POST", path, token, in, 409)
-	s.Online = func(id string) bool { return id == d.ID }
+	s.Connectable = func(id string) bool { return id == d.ID }
 	out := request(t, s, "POST", path, token, in, 200)
 	signed := out["ticket"].(map[string]any)
 	raw, err := hex.DecodeString(signed["ticket"].(string))
@@ -64,7 +64,7 @@ func TestSessionIssue(t *testing.T) {
 func TestSessionRevocationAndPermissions(t *testing.T) {
 	s := testServer(t)
 	_, d, p, token := sessionFixture(t, s)
-	s.Online = func(id string) bool { return id == d.ID }
+	s.Connectable = func(id string) bool { return id == d.ID }
 	s.relayAddrs = []string{"one:443", "two:443"}
 	admin := accessFor(t, s, seedUser(t, s, "manager", "admin"))
 	audit := accessFor(t, s, seedUser(t, s, "read-only", "auditor"))
@@ -134,7 +134,7 @@ func TestSessionRevocationAndPermissions(t *testing.T) {
 func TestSessionReconnectAndRollback(t *testing.T) {
 	s := testServer(t)
 	u, d, _, token := sessionFixture(t, s)
-	s.Online = func(id string) bool { return id == d.ID }
+	s.Connectable = func(id string) bool { return id == d.ID }
 	s.relayAddrs = []string{"a:443", "b:443"}
 	in := map[string]string{"deviceId": d.ID, "controllerPubkey": testDevicePublicKey(t), "permission": "view"}
 	issue := func(want int) map[string]any { return request(t, s, "POST", "/api/client/sessions", token, in, want) }
@@ -199,7 +199,7 @@ func TestSessionReconnectAndRollback(t *testing.T) {
 func TestSessionAuditSurvivesDeletes(t *testing.T) {
 	s := testServer(t)
 	u, d, p, token := sessionFixture(t, s)
-	s.Online = func(id string) bool { return true }
+	s.Connectable = func(id string) bool { return true }
 	admin := accessFor(t, s, seedUser(t, s, "manager", "admin"))
 	out := request(t, s, "POST", "/api/client/sessions", token, map[string]string{"deviceId": d.ID, "controllerPubkey": testDevicePublicKey(t), "permission": "control"}, 200)
 	id := out["sessionId"].(string)

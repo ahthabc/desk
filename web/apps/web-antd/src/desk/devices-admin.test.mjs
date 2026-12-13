@@ -33,6 +33,13 @@ test('不同设备状态只允许相应的转换', () => {
   assert.equal(admin.stateAction.disabled, 'enable');
 });
 
+test('远控开关区分开启、关闭与未上报，旧客户端不会显示为关闭', () => {
+  assert.equal(admin.remoteControlLabel(true), '已开启');
+  assert.equal(admin.remoteControlLabel(false), '已关闭');
+  assert.equal(admin.remoteControlLabel(null), '未知');
+  assert.equal(admin.remoteControlLabel(undefined), '未知');
+});
+
 test('只标记明确被拒绝的 macOS 权限，未知和不适用不会误报', () => {
   const status = { macosAccessibility: 'unknown', macosScreenRecording: 'unknown' };
   assert.deepEqual(admin.missingPermissions(status), []);

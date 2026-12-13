@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, shallowRef, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   Alert,
@@ -20,7 +20,14 @@ import {
 import { RefreshCw } from 'lucide-vue-next';
 
 import { allItems, api, formatTime } from './api';
-import { checkedName, type Device, filterDevices, missingPermissions, stateAction } from './devices-admin';
+import {
+  checkedName,
+  type Device,
+  filterDevices,
+  missingPermissions,
+  remoteControlLabel,
+  stateAction,
+} from './devices-admin';
 import { useInventory } from './devices-list';
 
 const path = '/admin/devices';
@@ -36,11 +43,12 @@ const filters = [
   ...Object.entries(states).map(([value, { label }]) => ({ value, label })),
 ];
 const permissionLabels = { granted: '已授权', denied: '未授权', unknown: '未知或不适用' };
+const enrollmentLabels = { approval: '人工审批', desktop: '客户端登录', token: '入网令牌' };
 const actions = { approve: '批准', enable: '启用', disable: '禁用', delete: '删除', rename: '改名' };
 type Action = keyof typeof actions;
 const impact = {
-  approve: '批准后设备将启用，拥有访问权限的用户可以连接此设备。',
-  enable: '启用后拥有访问权限的用户可以重新连接此设备。',
+  approve: '批准后设备将启用。远程连接仍需用户授权和设备端允许。',
+  enable: '启用后，拥有访问权限的用户可在设备端允许时重新连接。',
   disable: '禁用将断开当前会话，并阻止新的连接。',
   delete: '这将断开当前会话并移除设备的组成员关系。删除后需重新入网。',
 };
@@ -64,6 +72,7 @@ const state = computed<Device['state'] | 'all'>({
 });
 
 const devices = shallowRef<Device[]>([]);
+const detail = ref<Device>();
 const rows = computed(() =>
   filterDevices(devices.value, state.value, keyword.value).map((d) => ({
     ...d,
@@ -75,6 +84,7 @@ const rows = computed(() =>
 const { editable, loading, error, formError, saving, busy, pagination, refresh, save } = useInventory(
   async () => {
     devices.value = await allItems<Device>(path);
+    if (detail.value) detail.value = devices.value.find((d) => d.id === detail.value?.id);
   },
   () => rows.value.length,
 );
@@ -87,12 +97,12 @@ const columns = computed(() => [
   { title: '操作系统', key: 'os', width: 145 },
   { title: '设备状态', key: 'state', width: 105 },
   { title: '在线状态', key: 'online', width: 100 },
+  { title: '远程控制', key: 'remoteControl', width: 100 },
   { title: '权限缺失', key: 'permissions', width: 145 },
   { title: '最后在线', key: 'lastOnline', width: 185 },
   { title: '操作', key: 'actions', width: editable.value ? 210 : 85 },
 ]);
 
-const detail = ref<Device>();
 async function showDetails(id: string) {
   if (busy.value) return;
   loading.value = true;
@@ -106,6 +116,14 @@ async function showDetails(id: string) {
 }
 
 const selected = ref<Device>();
+let timer: ReturnType<typeof setInterval>;
+onMounted(() => {
+  timer = setInterval(() => {
+    if (!document.hidden && !busy.value && !selected.value) void refresh();
+  }, 10_000);
+});
+onUnmounted(() => clearInterval(timer));
+
 const action = ref<Action>('rename');
 const name = ref('');
 function promptAction(device: Device, next: Action) {
@@ -148,9 +166,9 @@ function submit() {
       row-key="id"
       :columns="columns"
       :data-source="rows"
-      :loading="loading"
+      :loading="loading && !devices.length"
       :pagination="pagination"
-      :scroll="{ x: editable ? 1085 : 960 }"
+      :scroll="{ x: editable ? 1185 : 1060 }"
     >
       <template #emptyText>{{
         state === 'pending' && !keyword ? '暂无待审批设备' : '暂无匹配设备'
@@ -170,6 +188,11 @@ function submit() {
           :status="record.online ? 'success' : 'default'"
           :text="record.online ? '在线' : '离线'"
         />
+        <template v-else-if="column.key === 'remoteControl'">
+          <span :class="{ muted: record.remoteControlAllowed == null }">{{
+            remoteControlLabel(record.remoteControlAllowed)
+          }}</span>
+        </template>
         <template v-else-if="column.key === 'permissions'">
           <Tag v-for="missing in record.missing" :key="missing" color="warning">{{ missing }}</Tag>
           <span v-if="!record.missing.length" class="muted">—</span>
@@ -224,9 +247,10 @@ function submit() {
       <DescriptionsItem label="设备状态"
         >{{ states[detail.state].label }} · {{ detail.online ? '在线' : '离线' }}</DescriptionsItem
       >
-      <DescriptionsItem label="入网方式">{{
-        detail.method === 'token' ? '入网令牌' : '人工审批'
+      <DescriptionsItem label="远程控制">{{
+        remoteControlLabel(detail.remoteControlAllowed)
       }}</DescriptionsItem>
+      <DescriptionsItem label="入网方式">{{ enrollmentLabels[detail.method] }}</DescriptionsItem>
       <DescriptionsItem label="入网时间">{{ formatTime(detail.enrolledAtMs) }}</DescriptionsItem>
       <DescriptionsItem label="最后在线">{{ formatTime(detail.lastOnlineMs) }}</DescriptionsItem>
       <DescriptionsItem label="屏幕录制">{{

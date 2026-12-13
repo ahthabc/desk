@@ -1630,6 +1630,8 @@ type AgentStatus struct {
 	UnavailableReason    Reason                `protobuf:"varint,2,opt,name=unavailable_reason,json=unavailableReason,proto3,enum=desk.v1.Reason" json:"unavailable_reason,omitempty"`
 	MacosScreenRecording MacosPermissionStatus `protobuf:"varint,3,opt,name=macos_screen_recording,json=macosScreenRecording,proto3,enum=desk.v1.MacosPermissionStatus" json:"macos_screen_recording,omitempty"`
 	MacosAccessibility   MacosPermissionStatus `protobuf:"varint,4,opt,name=macos_accessibility,json=macosAccessibility,proto3,enum=desk.v1.MacosPermissionStatus" json:"macos_accessibility,omitempty"`
+	// 客户端登记的设备报告本地开关。旧版和独立系统服务不发送该字段。
+	RemoteControlAllowed *bool `protobuf:"varint,5,opt,name=remote_control_allowed,json=remoteControlAllowed,proto3,oneof" json:"remote_control_allowed,omitempty"`
 	unknownFields        protoimpl.UnknownFields
 	sizeCache            protoimpl.SizeCache
 }
@@ -1690,6 +1692,13 @@ func (x *AgentStatus) GetMacosAccessibility() MacosPermissionStatus {
 		return x.MacosAccessibility
 	}
 	return MacosPermissionStatus_MACOS_PERMISSION_STATUS_UNSPECIFIED
+}
+
+func (x *AgentStatus) GetRemoteControlAllowed() bool {
+	if x != nil && x.RemoteControlAllowed != nil {
+		return *x.RemoteControlAllowed
+	}
+	return false
 }
 
 var File_desk_v1_signal_proto protoreflect.FileDescriptor
@@ -1788,12 +1797,14 @@ const file_desk_v1_signal_proto_rawDesc = "" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12'\n" +
 	"\x06reason\x18\x02 \x01(\x0e2\x0f.desk.v1.ReasonR\x06reason\"\x10\n" +
-	"\x0eDeviceApproved\"\xa1\x02\n" +
+	"\x0eDeviceApproved\"\xf7\x02\n" +
 	"\vAgentStatus\x12+\n" +
 	"\x11desktop_available\x18\x01 \x01(\bR\x10desktopAvailable\x12>\n" +
 	"\x12unavailable_reason\x18\x02 \x01(\x0e2\x0f.desk.v1.ReasonR\x11unavailableReason\x12T\n" +
 	"\x16macos_screen_recording\x18\x03 \x01(\x0e2\x1e.desk.v1.MacosPermissionStatusR\x14macosScreenRecording\x12O\n" +
-	"\x13macos_accessibility\x18\x04 \x01(\x0e2\x1e.desk.v1.MacosPermissionStatusR\x12macosAccessibility*^\n" +
+	"\x13macos_accessibility\x18\x04 \x01(\x0e2\x1e.desk.v1.MacosPermissionStatusR\x12macosAccessibility\x129\n" +
+	"\x16remote_control_allowed\x18\x05 \x01(\bH\x00R\x14remoteControlAllowed\x88\x01\x01B\x19\n" +
+	"\x17_remote_control_allowed*^\n" +
 	"\vDeviceState\x12\x1c\n" +
 	"\x18DEVICE_STATE_UNSPECIFIED\x10\x00\x12\x18\n" +
 	"\x14DEVICE_STATE_PENDING\x10\x01\x12\x17\n" +
@@ -1936,6 +1947,7 @@ func file_desk_v1_signal_proto_init() {
 		(*SignalMessage_AgentStatus)(nil),
 		(*SignalMessage_SessionEventAck)(nil),
 	}
+	file_desk_v1_signal_proto_msgTypes[18].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{

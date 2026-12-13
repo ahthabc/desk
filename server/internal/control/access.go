@@ -39,7 +39,7 @@ func (s *Server) accessRoutes(r *http.ServeMux) {
 			return nil, err
 		}
 		for i := range rows {
-			rows[i].Online = s.Online(rows[i].ID)
+			rows[i].Online = s.Connectable(rows[i].ID)
 		}
 		return paginate(c, rows)
 	})

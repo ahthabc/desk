@@ -91,7 +91,7 @@ func TestPolicyLifecycleAndVisibility(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s.Online = func(id string) bool { return id == all[0].ID }
+	s.Connectable = func(id string) bool { return id == all[0].ID }
 	const path = "/api/admin/policies"
 	const devices = "/api/client/devices?page=1&pageSize=1"
 	in := map[string]string{"name": "demo", "subjectType": "user", "subjectId": user.ID, "targetType": "device", "targetId": all[0].ID, "permission": "deny"}

@@ -260,7 +260,7 @@ func overview(c *Call) (any, error) {
 	}
 	online, pending := 0, 0
 	for _, d := range devices {
-		if d.State == "active" && c.S.Online(d.ID) {
+		if c.S.deviceOnline(d) {
 			online++
 		}
 		if d.State == "pending" {

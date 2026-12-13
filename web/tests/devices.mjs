@@ -45,7 +45,22 @@ export async function testDevices(page, { username, groupName, headers }, device
     assert.equal(body.data, null);
   }
 
+  const registration = await page.request.post('/api/client/register-device', {
+    headers,
+    data: { hostname: 'Login-Mac', os: 'macOS', publicKey: randomBytes(32).toString('hex') },
+  });
+  assert.equal(registration.status(), 200);
   await page.goto('/devices?pending=1');
+  const desktop = row('Login-Mac');
+  await desktop.getByText('离线').waitFor();
+  await desktop.getByText('未知', { exact: true }).waitFor();
+  await button('详情', desktop).click();
+  await dialog.getByText('客户端登录').waitFor();
+  await dialog.getByText('远程控制', { exact: true }).waitFor();
+  await dialog.locator('.ant-modal-close').click();
+  await button('删除', desktop).click();
+  await submit('删除');
+  await desktop.waitFor({ state: 'detached' });
   const pending = row('Lab-Mac');
   await pending.getByText('待审批').waitFor();
   await button('详情', pending).click();

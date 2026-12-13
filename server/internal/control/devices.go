@@ -14,6 +14,7 @@ func (s *Server) deviceRoutes(r *http.ServeMux) {
 	const tokens = "/api/admin/enrollment-tokens"
 	const devices = "/api/admin/devices"
 	s.route(r, "POST /api/device/enroll", "public", enrollDevice)
+	s.route(r, "POST /api/client/register-device", "login", registerDesktop)
 	s.route(r, "POST "+tokens, "manage", createEnrollmentToken)
 	s.route(r, "GET "+tokens, "staff", func(c *Call) (any, error) {
 		return list[EnrollmentToken](c, c.DB.Model(&EnrollmentToken{}))
@@ -93,30 +94,83 @@ func validDeviceText(value string, maxBytes int) bool {
 	return len(value) <= maxBytes && !strings.ContainsRune(value, '\x00')
 }
 
-func enrollDevice(c *Call) (any, error) {
-	var in struct {
-		PublicKey     string  `json:"publicKey"`
-		Hostname      string  `json:"hostname"`
-		OS            string  `json:"os"`
-		OSVersion     string  `json:"osVersion"`
-		ClientVersion string  `json:"clientVersion"`
-		Token         *string `json:"token"`
-	}
-	if err := decode(c, &in); err != nil {
-		return nil, err
-	}
+type registration struct {
+	PublicKey     string `json:"publicKey"`
+	Hostname      string `json:"hostname"`
+	OS            string `json:"os"`
+	OSVersion     string `json:"osVersion"`
+	ClientVersion string `json:"clientVersion"`
+}
+
+func (in registration) device(now int64, method string) (Device, error) {
 	key, err := hex.DecodeString(in.PublicKey)
 	if err != nil || len(key) != ed25519.PublicKeySize {
-		return nil, fail(400, "设备公钥必须是十六进制编码的 32 字节")
+		return Device{}, fail(400, "设备公钥必须是十六进制编码的 32 字节")
 	}
 	in.Hostname = strings.TrimSpace(in.Hostname)
 	in.OS = strings.TrimSpace(in.OS)
 	if in.Hostname == "" || !validDeviceText(in.Hostname, 128) ||
 		in.OS == "" || !validDeviceText(in.OS, 64) ||
 		!validDeviceText(in.OSVersion, 64) || !validDeviceText(in.ClientVersion, 64) {
-		return nil, fail(400, "设备信息无效")
+		return Device{}, fail(400, "设备信息无效")
 	}
-	d := Device{ID: randomID(), Name: in.Hostname, Hostname: in.Hostname, OS: in.OS, OSVersion: in.OSVersion, ClientVersion: in.ClientVersion, PublicKey: hex.EncodeToString(key), State: "pending", Method: "approval", EnrolledAtMS: c.Now}
+	return Device{ID: randomID(), Name: in.Hostname, Hostname: in.Hostname, OS: in.OS, OSVersion: in.OSVersion, ClientVersion: in.ClientVersion, PublicKey: hex.EncodeToString(key), State: "pending", Method: method, EnrolledAtMS: now}, nil
+}
+
+func registrationReceipt(c *Call, d Device) map[string]string {
+	return map[string]string{"deviceId": d.ID, "state": d.State, "keyId": c.S.Signer.KeyID(), "ticketPublicKey": hex.EncodeToString(c.S.Signer.PublicKey())}
+}
+
+func registerDesktop(c *Call) (any, error) {
+	if c.Client != "desktop" {
+		return nil, fail(403, "NOT_AUTHORIZED")
+	}
+	var in registration
+	if err := decode(c, &in); err != nil {
+		return nil, err
+	}
+	d, err := in.device(c.Now, "desktop")
+	if err != nil {
+		return nil, err
+	}
+	// 登录只证明用户身份。重试只能读取回执，设备仍须通过信令签名证明持有私钥。
+	var existing Device
+	result := c.DB.Where("public_key = ?", d.PublicKey).Limit(1).Find(&existing)
+	if result.Error != nil {
+		return nil, result.Error
+	}
+	if result.RowsAffected != 0 {
+		if existing.Method != "desktop" && existing.Method != "approval" {
+			return nil, fail(409, "设备已入网")
+		}
+		return registrationReceipt(c, existing), nil
+	}
+	var removed int64
+	if err := c.DB.Model(&DeletedDesktopKey{}).Where("key_hash = ?", digest(d.PublicKey)).Count(&removed).Error; err != nil {
+		return nil, err
+	}
+	if removed != 0 {
+		return nil, fail(409, "设备已删除，请重新入网")
+	}
+	if err := c.DB.Create(&d).Error; err != nil {
+		return nil, err
+	}
+	c.Changed()
+	return registrationReceipt(c, d), nil
+}
+
+func enrollDevice(c *Call) (any, error) {
+	var in struct {
+		registration
+		Token *string `json:"token"`
+	}
+	if err := decode(c, &in); err != nil {
+		return nil, err
+	}
+	d, err := in.device(c.Now, "approval")
+	if err != nil {
+		return nil, err
+	}
 	var token EnrollmentToken
 	if in.Token != nil {
 		// 令牌检查和扣次合并为条件更新。建机、入组及授权重判失败会一起回滚。
@@ -153,12 +207,13 @@ func enrollDevice(c *Call) (any, error) {
 		}
 	}
 	c.Changed()
-	return map[string]string{"deviceId": d.ID, "state": d.State, "keyId": c.S.Signer.KeyID(), "ticketPublicKey": hex.EncodeToString(c.S.Signer.PublicKey())}, nil
+	return registrationReceipt(c, d), nil
 }
 
 type inventoryDevice struct {
 	Device
 	Online               bool   `json:"online"`
+	RemoteControlAllowed *bool  `json:"remoteControlAllowed"`
 	MacosScreenRecording string `json:"macosScreenRecording"`
 	MacosAccessibility   string `json:"macosAccessibility"`
 }
@@ -175,7 +230,20 @@ func (s *Server) inventory(d Device) inventoryDevice {
 			return "unknown"
 		}
 	}
-	return inventoryDevice{d, d.State == "active" && s.Online(d.ID), label(status.GetMacosScreenRecording()), label(status.GetMacosAccessibility())}
+	row := inventoryDevice{
+		Device:               d,
+		Online:               s.deviceOnline(d),
+		MacosScreenRecording: label(status.GetMacosScreenRecording()),
+		MacosAccessibility:   label(status.GetMacosAccessibility()),
+	}
+	if row.Online && status != nil {
+		row.RemoteControlAllowed = status.RemoteControlAllowed
+	}
+	return row
+}
+
+func (s *Server) deviceOnline(d Device) bool {
+	return (d.State == "active" || d.State == "pending") && s.Online(d.ID)
 }
 
 func withDevice(action string) func(*Call) (any, error) {
@@ -210,6 +278,11 @@ func withDevice(action string) func(*Call) (any, error) {
 			}
 			if err := c.DB.Where("device_id = ?", d.ID).Delete(&DeviceGroupMember{}).Error; err != nil {
 				return nil, err
+			}
+			if d.Method == "desktop" {
+				if err := c.DB.Create(&DeletedDesktopKey{KeyHash: digest(d.PublicKey)}).Error; err != nil {
+					return nil, err
+				}
 			}
 			if err := c.DB.Delete(&d).Error; err != nil {
 				return nil, err

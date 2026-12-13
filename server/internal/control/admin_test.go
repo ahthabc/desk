@@ -197,7 +197,7 @@ func TestAdminSettingsAuditOverview(t *testing.T) {
 	s.Online = func(id string) bool { return true }
 	s.ActiveSessions = func() int { return 2 }
 	counts := request(t, s, "GET", "/api/admin/overview", read, nil, 200)
-	if counts["onlineDevices"] != float64(1) || counts["activeSessions"] != float64(2) || counts["pendingDevices"] != float64(1) {
+	if counts["onlineDevices"] != float64(2) || counts["activeSessions"] != float64(2) || counts["pendingDevices"] != float64(1) {
 		t.Fatal(counts)
 	}
 }

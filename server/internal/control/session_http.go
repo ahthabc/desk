@@ -73,7 +73,7 @@ func issueSession(c *Call) (any, error) {
 	if !ok {
 		return nil, fail(403, "NOT_AUTHORIZED")
 	}
-	if !c.S.Online(row.DeviceID) {
+	if !c.S.Connectable(row.DeviceID) {
 		return nil, fail(409, "DEVICE_OFFLINE")
 	}
 	var d Device

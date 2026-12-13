@@ -61,7 +61,7 @@ func OpenDatabase(driver, dsn string, initialTOTP bool) (*gorm.DB, error) {
 
 func migrate(db *gorm.DB, initial bool) error {
 	if err := db.AutoMigrate(&User{}, &RefreshToken{}, &Challenge{}, &UserGroup{}, &UserGroupMember{},
-		&Device{}, &DeviceGroup{}, &DeviceGroupMember{}, &EnrollmentToken{}, &Policy{}, &AdminAuditLog{}, &Session{}, &Setting{}); err != nil {
+		&Device{}, &DeletedDesktopKey{}, &DeviceGroup{}, &DeviceGroupMember{}, &EnrollmentToken{}, &Policy{}, &AdminAuditLog{}, &Session{}, &Setting{}); err != nil {
 		return err
 	}
 	row := Setting{Key: "require_totp", Value: strconv.FormatBool(initial)}
