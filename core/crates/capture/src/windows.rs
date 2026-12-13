@@ -108,6 +108,26 @@ pub fn session_state() -> &'static str {
     }
 }
 
+/// The session attached to the physical console, including the logon screen.
+/// A user that cannot be identified yields None instead of a logon screen.
+pub fn console_session() -> Option<windows_session::Console> {
+    let attached = unsafe { WTSGetActiveConsoleSessionId() };
+    let data = info(attached)?;
+    let state = if data.SessionState == WTSActive {
+        windows_session::WtsState::Active
+    } else if data.SessionState == WTSConnected {
+        windows_session::WtsState::Connected
+    } else {
+        windows_session::WtsState::Other
+    };
+    let user = if data.UserName[0] == 0 {
+        None
+    } else {
+        Some(identify(data)?)
+    };
+    windows_session::console(data.SessionId, attached, state, data.ConnectTime, user)
+}
+
 pub fn logins() -> Vec<(Login, bool)> {
     let mut live = enumerate_logins();
     let console = unsafe { WTSGetActiveConsoleSessionId() };

@@ -1,7 +1,14 @@
 //! LocalSystem 只在设备启用后为选定的活动会话启动一个普通用户 worker。
 //! 命名管道只接受本服务持有进程句柄的那个 worker，拒绝网络客户端。
 pub mod display;
-use crate::{bridge::Hub, storage::Store, worker};
+use crate::{
+    bridge::{
+        Hub,
+        windows_targets::{ConsoleTarget, with_logon_screen},
+    },
+    storage::Store,
+    worker,
+};
 use anyhow::{Result, ensure};
 use desk_session::Backend;
 use std::{
@@ -188,6 +195,9 @@ pub async fn confirm() -> Result<bool> {
 }
 
 const PIPE: &str = r"\\.\pipe\DeskAgent.Worker";
+// Local administrator switch, design 4.2. Off until step 3 adds the setting,
+// so the service neither lists the logon screen nor reports support.
+const SECURE_DESKTOP: bool = false;
 fn start_worker(sid: u32) -> Result<(u32, OwnedHandle)> {
     let exe = wide(std::env::current_exe()?);
     let mut desktop = wide(r"winsta0\default");
@@ -237,6 +247,10 @@ async fn connect(hub: &Hub) -> Result<()> {
             && desk_capture::login(sid).is_some_and(|(login, _)| login.stamp() == target.stamp)
     };
     ensure!(current(), "Windows session changed");
+    ensure!(
+        !target.logon_screen,
+        "the logon screen needs the secure worker"
+    );
     let pipe = unsafe {
         let (_guard, mut attrs) = security("D:P(A;;GA;;;SY)(A;;GRGW;;;IU)")?;
         ServerOptions::new()
@@ -280,9 +294,19 @@ pub async fn serve(_: &Store, hub: &Hub) -> Result<()> {
                         transport: login.transport,
                         stamp: login.stamp(),
                         locked,
+                        logon_screen: false,
                     })
                     .collect();
-                hub.refresh_targets(sessions);
+                let console = if SECURE_DESKTOP {
+                    desk_capture::console_session().map(|c| ConsoleTarget {
+                        number: c.number,
+                        stamp: c.stamp(),
+                        logon_screen: c.state() == desk_capture::ConsoleState::LogonScreen,
+                    })
+                } else {
+                    None
+                };
+                hub.refresh_targets(with_logon_screen(sessions, console, SECURE_DESKTOP));
             }
             sleep(Duration::from_millis(500)).await;
         }

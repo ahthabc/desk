@@ -77,6 +77,8 @@ pub use platform::primary;
 #[cfg(any(test, windows))]
 mod windows_session;
 #[cfg(windows)]
+pub use platform::console_session;
+#[cfg(windows)]
 pub use platform::{current_login, login, logins, output_changed, session_state};
 #[cfg(windows)]
-pub use windows_session::Login;
+pub use windows_session::{Console, ConsoleEvent, ConsoleState, Login, transition};

@@ -48,6 +48,105 @@ pub fn add_console(choices: &mut Vec<(Login, bool)>, console: Option<(Login, boo
     }
 }
 
+/// WTS connection state, reduced to what the console needs. The logon screen
+/// runs in a connected session without a user; a signed-in console is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WtsState {
+    Active,
+    Connected,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsoleState {
+    LogonScreen,
+    Locked,
+    Unlocked,
+}
+
+/// The session attached to the physical console, with or without a user.
+/// Only the secure desktop design (docs/superpowers/specs/
+/// 2026-12-13-windows-secure-desktop-design.md, 3.5) uses the logon screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Console {
+    pub number: u32,
+    pub connected: i64,
+    pub user: Option<(Login, bool)>,
+}
+
+impl Console {
+    /// Identity of the console attachment. A logon in the same session keeps it;
+    /// RDP taking the console, fast user switching or number reuse changes it.
+    pub fn stamp(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        ("console-attachment", self.number, self.connected).hash(&mut h);
+        h.finish()
+    }
+
+    pub fn state(&self) -> ConsoleState {
+        match self.user {
+            None => ConsoleState::LogonScreen,
+            Some((_, true)) => ConsoleState::Locked,
+            Some((_, false)) => ConsoleState::Unlocked,
+        }
+    }
+}
+
+pub fn console(
+    number: u32,
+    attached: u32,
+    state: WtsState,
+    connected: i64,
+    user: Option<(Login, bool)>,
+) -> Option<Console> {
+    if number != attached || number == 0 || number == u32::MAX || state == WtsState::Other {
+        return None;
+    }
+    if user.is_some_and(|(login, _)| login.number != number) {
+        return None;
+    }
+    Some(Console {
+        number,
+        connected,
+        user,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsoleEvent {
+    Attached,
+    Detached,
+    /// Another attachment or logon took the console. Nothing carries over.
+    Replaced,
+    LoggedIn,
+    LoggedOut,
+    Locked,
+    Unlocked,
+}
+
+pub fn transition(prev: Option<&Console>, next: Option<&Console>) -> Option<ConsoleEvent> {
+    use ConsoleEvent::*;
+    let (a, b) = match (prev, next) {
+        (None, None) => return None,
+        (None, Some(_)) => return Some(Attached),
+        (Some(_), None) => return Some(Detached),
+        (Some(a), Some(b)) => (a, b),
+    };
+    if a.stamp() != b.stamp() {
+        return Some(Replaced);
+    }
+    match (a.user, b.user) {
+        (None, None) => None,
+        (None, Some(_)) => Some(LoggedIn),
+        (Some(_), None) => Some(LoggedOut),
+        (Some((x, _)), Some((y, _))) if x.stamp() != y.stamp() => Some(Replaced),
+        (Some((_, false)), Some((_, true))) => Some(Locked),
+        (Some((_, true)), Some((_, false))) => Some(Unlocked),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,6 +188,78 @@ mod tests {
             assert_eq!(classify(1, 1, false, proto, true), None);
         }
     }
+    fn user(number: u32, logon: i64) -> Login {
+        Login {
+            number,
+            transport: "console",
+            logon,
+            connected: 20,
+        }
+    }
+
+    #[test]
+    fn console_needs_the_attached_session_and_a_usable_state() {
+        use WtsState::*;
+        let c = console(1, 1, Connected, 20, None).unwrap();
+        assert_eq!(c.state(), ConsoleState::LogonScreen);
+        assert!(console(1, 1, Active, 20, None).is_some());
+        // Disconnected or another session than the one attached to the console.
+        assert!(console(1, 1, Other, 20, None).is_none());
+        assert!(console(2, 1, Connected, 20, None).is_none());
+        for sid in [0, u32::MAX] {
+            assert!(console(sid, sid, Connected, 20, None).is_none());
+        }
+        let locked = console(1, 1, Active, 20, Some((user(1, 10), true))).unwrap();
+        assert_eq!(locked.state(), ConsoleState::Locked);
+        let open = console(1, 1, Active, 20, Some((user(1, 10), false))).unwrap();
+        assert_eq!(open.state(), ConsoleState::Unlocked);
+        // A user record from another session is never attached to the console.
+        assert!(console(1, 1, Active, 20, Some((user(4, 10), false))).is_none());
+    }
+
+    #[test]
+    fn console_stamp_tracks_attachment_not_the_signed_in_user() {
+        use WtsState::*;
+        let logon = console(1, 1, Connected, 20, None).unwrap();
+        let signed_in = console(1, 1, Active, 20, Some((user(1, 10), false))).unwrap();
+        assert_eq!(logon.stamp(), signed_in.stamp());
+        // Reattach after RDP or fast user switching, or a reused session number.
+        assert_ne!(
+            logon.stamp(),
+            console(1, 1, Connected, 21, None).unwrap().stamp()
+        );
+        assert_ne!(
+            logon.stamp(),
+            console(2, 2, Connected, 20, None).unwrap().stamp()
+        );
+        // Never collides with the user target of the same session.
+        assert_ne!(signed_in.stamp(), user(1, 10).stamp());
+    }
+
+    #[test]
+    fn console_transitions_cover_login_lock_logout_and_replacement() {
+        use ConsoleEvent::*;
+        use WtsState::*;
+        let logon = console(1, 1, Connected, 20, None);
+        let open = console(1, 1, Active, 20, Some((user(1, 10), false)));
+        let locked = console(1, 1, Active, 20, Some((user(1, 10), true)));
+        let relogin = console(1, 1, Active, 20, Some((user(1, 30), false)));
+        let rdp_back = console(1, 1, Connected, 25, None);
+        let t = |a: &Option<Console>, b: &Option<Console>| transition(a.as_ref(), b.as_ref());
+        assert_eq!(t(&logon, &logon), None);
+        assert_eq!(t(&logon, &open), Some(LoggedIn));
+        assert_eq!(t(&open, &locked), Some(Locked));
+        assert_eq!(t(&locked, &open), Some(Unlocked));
+        assert_eq!(t(&open, &logon), Some(LoggedOut));
+        assert_eq!(t(&locked, &logon), Some(LoggedOut));
+        // Same attachment, a different logon: the old user's grant must not carry over.
+        assert_eq!(t(&open, &relogin), Some(Replaced));
+        assert_eq!(t(&open, &rdp_back), Some(Replaced));
+        assert_eq!(t(&open, &None), Some(Detached));
+        assert_eq!(t(&None, &logon), Some(Attached));
+        assert_eq!(t(&None, &None), None);
+    }
+
     #[test]
     fn reconnect_and_relogin_invalidate_the_session_even_if_number_is_reused() {
         let a = Login {
