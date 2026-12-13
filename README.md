@@ -1,6 +1,6 @@
 # Desk
 
-Desk 是面向企业内网的跨平台远程桌面项目。子项目 1 包括 [1a 协议与票据](docs/superpowers/plans/2026-12-13-sp1a-protocol-and-ticket.md)、[1b 账号与设备管理](docs/superpowers/plans/2026-12-13-sp1b-control-plane.md) 和 [1c 会话与信令](docs/superpowers/plans/2026-12-13-sp1c-session-signal.md)。[子项目 2](docs/superpowers/plans/2026-12-13-sp2-web-admin.md) 的 [Web 管理后台](web/README.md) 已嵌入服务端，可在浏览器中完成账号、设备、授权、会话和审计管理。[子项目 3](docs/superpowers/plans/2026-12-13-sp3-network.md) 提供经过双向认证的 QUIC 通道、UDP 回显和中继。[子项目 4](docs/superpowers/plans/2026-12-13-sp4-desktop.md) 实现桌面采集、VP9、键鼠输入、会话管理和设备端服务。三平台实机验证进度见[桌面验收](docs/desktop-acceptance.md)。客户端界面和安装包由子项目 5 交付。
+Desk 是面向企业内网的跨平台远程桌面项目。子项目 1 包括 [1a 协议与票据](docs/superpowers/plans/2026-12-13-sp1a-protocol-and-ticket.md)、[1b 账号与设备管理](docs/superpowers/plans/2026-12-13-sp1b-control-plane.md) 和 [1c 会话与信令](docs/superpowers/plans/2026-12-13-sp1c-session-signal.md)。[子项目 2](docs/superpowers/plans/2026-12-13-sp2-web-admin.md) 的 [Web 管理后台](web/README.md) 已嵌入服务端，可在浏览器中完成账号、设备、授权、会话和审计管理。[子项目 3](docs/superpowers/plans/2026-12-13-sp3-network.md) 提供经过双向认证的 QUIC 通道、UDP 回显和中继。[子项目 4](docs/superpowers/plans/2026-12-13-sp4-desktop.md) 实现桌面采集、VP9、键鼠输入、会话管理和设备端服务。三平台实机验证进度见[桌面验收](docs/desktop-acceptance.md)。[子项目 5](docs/superpowers/plans/2026-12-13-sp5-client.md) 提供 [Flutter 主控客户端](app/README.md)及[各平台打包脚本](packaging/README.md)。
 
 ## 开发环境
 
@@ -21,6 +21,9 @@ Desk 是面向企业内网的跨平台远程桌面项目。子项目 1 包括 [1
 | `make test-nat` | 在 Docker 内搭建双 NAT，验证打洞直连、阻断后回落和两端防火墙命中 |
 | `make test-desktop` | 临时账号、合成桌面、真实 VP9 与 QUIC，覆盖八个端到端场景 |
 | `make test-desktop-linux` | Docker 内运行 Linux 工作区与隔离的 Xvfb 采集和输入测试 |
+| `make build-client` | 编译本机 Flutter 主控、Rust 动态库与设备端 |
+| `make package-client` | 构建并检查本机开发安装包，输出到 `app/build/installers/` |
+| `make test-client` | 测试构建与打包工具、Flutter 界面及 Dart 到 Rust 的直连、中继和仅查看会话 |
 | `make build-server` | 构建 Web 管理后台并嵌入服务端二进制 |
 | `make test-web` | 检查前端类型及行为测试 |
 | `make test-web-e2e` | 用浏览器和真实 HTTPS 服务验证三种后台角色与普通用户限制 |
