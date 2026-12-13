@@ -12,12 +12,14 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 type scenario struct {
 	server, program, mode string
 	clientProbe, caFile   string
 	nat, desktop          bool
+	proxy                 *signalProxy
 }
 
 func parseArgs(args []string) (scenario, error) {
@@ -26,13 +28,13 @@ func parseArgs(args []string) (scenario, error) {
 	}
 	if len(args) == 5 && args[0] == "--client" && args[4] != "" {
 		switch args[1] {
-		case "direct", "view", "relay":
+		case "direct", "view", "relay", "motion":
 			return scenario{server: args[2], program: args[3], mode: args[1], clientProbe: args[4], desktop: true}, nil
 		}
 	}
 	if len(args) == 4 && args[0] == "--desktop" {
 		switch args[1] {
-		case "direct", "relay", "view", "pause", "revoke", "pause-revoke", "switch", "reconnect":
+		case "direct", "relay", "view", "pause", "revoke", "pause-revoke", "switch", "reconnect", "disable", "delete-policy", "remove-member", "offline-recover", "offline-timeout":
 			return scenario{server: args[2], program: args[3], mode: args[1], desktop: true}, nil
 		}
 	}
@@ -42,7 +44,7 @@ func parseArgs(args []string) (scenario, error) {
 			return scenario{server: args[2], program: args[3], mode: args[1], nat: os.Getenv("DESK_NAT") == "1"}, nil
 		}
 	}
-	return scenario{}, errors.New("usage: desk-smoke PATH_TO_DESK_SERVER PATH_TO_DESK_TICKET_VERIFY | desk-smoke --net direct|relay|lan PATH_TO_DESK_SERVER PATH_TO_PEER | desk-smoke --desktop MODE PATH_TO_DESK_SERVER PATH_TO_DESKTOP | desk-smoke --client direct|view|relay SERVER AGENT PROBE")
+	return scenario{}, errors.New("usage: desk-smoke PATH_TO_DESK_SERVER PATH_TO_DESK_TICKET_VERIFY | desk-smoke --net direct|relay|lan PATH_TO_DESK_SERVER PATH_TO_PEER | desk-smoke --desktop MODE PATH_TO_DESK_SERVER PATH_TO_DESKTOP | desk-smoke --client direct|view|relay|motion SERVER AGENT PROBE")
 }
 
 func (s scenario) host() string {
@@ -99,7 +101,7 @@ func startPeer(cmd *exec.Cmd, config map[string]string) (*peer, error) {
 		p.stop()
 		return nil, err
 	}
-	if config["mode"] != "reconnect" || config["session_id"] == "" {
+	if (config["mode"] != "reconnect" && !strings.HasPrefix(config["mode"], "offline-")) || config["session_id"] == "" {
 		in.Close()
 	}
 	return p, nil
@@ -180,14 +182,22 @@ func (s scenario) connect(ctx context.Context, agent *peer, origin, cert, token 
 		}
 		controller.in.Close()
 	}
-	if s.desktop && (s.mode == "revoke" || s.mode == "pause-revoke") {
+	if s.proxy != nil {
+		if err := s.offlineRevoke(agent, controller, terminate); err != nil {
+			return err
+		}
+	}
+	var start time.Time
+	switch s.mode {
+	case "revoke", "pause-revoke", "disable", "delete-policy", "remove-member":
 		marker := "FIRST_FRAME"
 		if s.mode == "pause-revoke" {
 			marker = "PAUSED"
 		}
-		if !controller.out.Scan() || controller.out.Text() != marker {
-			return fmt.Errorf("missing %s before revocation", marker)
+		if err := controller.expect(marker); err != nil {
+			return err
 		}
+		start = time.Now()
 		if err := terminate(); err != nil {
 			return err
 		}
@@ -198,6 +208,13 @@ func (s scenario) connect(ctx context.Context, agent *peer, origin, cert, token 
 	}
 	if err := controller.checkPath(want); err != nil {
 		return fmt.Errorf("controller: %w", err)
+	}
+	if !start.IsZero() {
+		elapsed := time.Since(start)
+		fmt.Printf("%s: controller exited after %s\n", s.mode, elapsed)
+		if elapsed > 5*time.Second {
+			return errors.New("revocation exceeded 5s")
+		}
 	}
 	if err := agent.checkPath(want); err != nil {
 		return fmt.Errorf("agent: %w", err)

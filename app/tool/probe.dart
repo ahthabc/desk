@@ -72,7 +72,15 @@ Future<void> main() async {
           Pointer<Uint32>,
         )
       >('desk_frame_copy');
-  const capacity = 320 * 180 * 4;
+  final motion = cfg['mode'] == 'motion';
+  final width = motion ? 1920 : 320;
+  final height = motion ? 1080 : 180;
+  final capacity = width * height * 4;
+  final measuring = Stopwatch();
+  final latencies = <int>[];
+  int? firstFrame;
+  var lastFrame = -1;
+  var rejected = 0;
   final pixels = calloc<Uint8>(capacity);
   final w = calloc<Uint32>(), h = calloc<Uint32>();
   final control = cfg['mode'] != 'view';
@@ -80,7 +88,10 @@ Future<void> main() async {
   final elapsed = Stopwatch()..start();
   try {
     while (true) {
-      check(elapsed.elapsed.inSeconds < 33, 'deadline exceeded');
+      check(
+        elapsed.elapsed.inSeconds < (motion ? 80 : 33),
+        'deadline exceeded',
+      );
       await Future<void>.delayed(const Duration(milliseconds: 16));
       final state = session.poll();
       check(state['phase'] != 'ended', 'unexpected end ${state["reason"]}');
@@ -89,17 +100,61 @@ Future<void> main() async {
         check(session.reply(state['request'], data), 'ticket rejected');
       }
       if (state['phase'] != 'active') continue;
+      final frame = state['frame'] as int;
+      if (frame == lastFrame) continue;
+      lastFrame = frame;
       check(
         state['canControl'] == control &&
             state['direct'] == (cfg['mode'] != 'relay'),
         'wrong policy or path',
       );
       check(
-        copy(session.id, pixels, capacity, 1280, w, h) == 1 &&
-            w.value == 320 &&
-            h.value == 180,
+        copy(session.id, pixels, capacity, width * 4, w, h) == 1 &&
+            w.value == width &&
+            h.value == height,
         'texture copy failed',
       );
+      if (motion) {
+        firstFrame ??= frame;
+        if (!measuring.isRunning) measuring.start();
+        final now = DateTime.now().millisecondsSinceEpoch;
+        var stamp = 0;
+        var valid = true;
+        for (var i = 0; i < 20; i++) {
+          var votes = 0;
+          for (var j = i; j < 60; j += 20) {
+            if (pixels[(16 * width + 32 * j + 16) * 4] > 128) votes++;
+          }
+          if (votes == 1 || votes == 2) valid = false;
+          if (votes >= 2) stamp |= 1 << i;
+        }
+        final latency = (now - stamp) & 0xfffff;
+        // A lossy codec can repeat individual blocks. Do not guess a
+        // timestamp when the copies disagree. Count and bound such samples.
+        if (valid && latency < 80000) {
+          latencies.add(latency);
+        } else {
+          rejected++;
+        }
+        if (measuring.elapsed.inSeconds < 60) continue;
+        final seconds = measuring.elapsedMicroseconds / 1e6;
+        final fps = (frame - firstFrame) / seconds;
+        check(latencies.isNotEmpty, 'no intact timestamps');
+        latencies.sort();
+        final median = latencies[latencies.length ~/ 2];
+        final p95 = latencies[(latencies.length * .95).floor()];
+        stderr.writeln(
+          '1080p30 loopback: ${seconds.toStringAsFixed(2)}s, '
+          '${frame - firstFrame} decoded, ${fps.toStringAsFixed(2)} FPS, '
+          '${latencies.length + rejected} copies, $rejected unreadable timestamps, encode-to-copy p50=${median}ms p95=${p95}ms',
+        );
+        check(
+          latencies.length >= (latencies.length + rejected) * .95,
+          'unreliable timestamps',
+        );
+        check(fps >= 20 && median <= 200, 'synthetic performance regression');
+        break;
+      }
       if (!sent) {
         check((pixels.value - 24).abs() < 10, 'wrong first frame');
         final generation = state['generation'];

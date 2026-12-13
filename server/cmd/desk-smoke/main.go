@@ -24,7 +24,15 @@ func main() {
 		os.Exit(2)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	limit := 45 * time.Second
+	switch s.mode {
+	case "motion":
+		limit = 100 * time.Second
+	case "offline-timeout":
+		// 等待真实授权时限和重连退避，以便核对迟到的结束审计。
+		limit = 215 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	err = run(ctx, s)
 	cancel()
 	stop()
@@ -42,6 +50,10 @@ func main() {
 }
 
 func run(ctx context.Context, s scenario) error {
+	return withServer(ctx, s, api.exercise)
+}
+
+func withServer(ctx context.Context, s scenario, exercise func(api, context.Context, string, scenario, string) error) error {
 	dir, err := os.MkdirTemp("", "desk-smoke-")
 	if err != nil {
 		return err
@@ -107,7 +119,7 @@ func run(ctx context.Context, s scenario) error {
 				cmd.Process.Kill()
 				<-done
 			}()
-			return a.exercise(ctx, password, s, cert)
+			return exercise(a, ctx, password, s, cert)
 		}
 		cmd.Process.Kill()
 		<-done

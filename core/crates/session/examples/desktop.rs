@@ -6,6 +6,9 @@ use desk_proto::v1::*;
 use std::{collections::HashMap, env, io, sync::Arc, time::Duration};
 use tokio::time::timeout;
 
+#[path = "desktop/motion.rs"]
+mod motion;
+
 type Config = HashMap<String, String>;
 
 fn key(hex: &str) -> Result<[u8; 32]> {
@@ -40,7 +43,14 @@ async fn main() -> Result<()> {
     let local = DeviceKey::from_seed(key(&cfg["seed"])?);
     let bind = "127.0.0.1:0";
     let net = Network::bind(bind.parse()?)?;
-    let path = timeout(Duration::from_secs(39), async {
+    let limit = if cfg["mode"] == "offline-timeout" {
+        210
+    } else if cfg["mode"] == "motion" {
+        90
+    } else {
+        39
+    };
+    let path = timeout(Duration::from_secs(limit), async {
         match env::args().nth(1).as_deref() {
             Some("agent") => agent(net, local, &cfg, &signal).await,
             Some("controller") => controller(net, local, &cfg, &signal).await,
@@ -70,10 +80,13 @@ struct State {
     stopped: bool,
     paused: bool,
     locked_until: Option<Instant>,
+    last_action: Option<Instant>,
+    stopped_at: Option<Instant>,
     epoch: u32,
     inputs: Vec<InputEvent>,
     tx: Option<mpsc::Sender<(u32, Encoded)>>,
     encoder: Option<Vp9Encoder>,
+    motion: Option<mpsc::Sender<Command>>,
     sent: Option<u8>,
 }
 struct Fake {
@@ -87,6 +100,12 @@ impl Backend for Fake {
         if status == Some(DeviceState::Active) && !s.ready {
             s.ready = true;
             println!("READY");
+        } else if self.mode.starts_with("offline-") {
+            match status {
+                None => println!("OFFLINE"),
+                Some(DeviceState::Active) => println!("REAUTHENTICATED"),
+                _ => {}
+            }
         }
     }
     fn advertise(&self, _: &str) -> bool {
@@ -109,8 +128,16 @@ impl Backend for Fake {
             session,
             worker: 1,
             codec: VideoCodec::Vp9,
-            width: 320,
-            height: 180,
+            width: if self.mode == "motion" {
+                motion::WIDTH
+            } else {
+                320
+            },
+            height: if self.mode == "motion" {
+                motion::HEIGHT
+            } else {
+                180
+            },
         })
     }
     fn status(&self) -> AgentStatus {
@@ -131,16 +158,25 @@ impl Backend for Fake {
     }
     fn command(&self, cmd: Command) -> Result<()> {
         let mut s = self.state.lock().unwrap();
+        if self.mode == "offline-timeout"
+            && matches!(cmd, Command::Capture { .. } | Command::Input(_))
+        {
+            s.last_action = Some(Instant::now());
+        }
         match cmd {
             Command::Start { epoch, desktop } => {
                 ensure!(desktop.session == 1 && desktop.worker == 1);
                 s.epoch = epoch;
                 s.started = true;
                 s.stopped = false;
-                s.encoder = Some(Vp9Encoder::new(320, 180)?);
+                if self.mode != "motion" {
+                    s.encoder = Some(Vp9Encoder::new(320, 180)?);
+                }
             }
             Command::Stop => {
                 s.stopped = true;
+                s.stopped_at = Some(Instant::now());
+                s.motion = None;
                 s.encoder = None;
             }
             Command::Pause => {
@@ -164,6 +200,16 @@ impl Backend for Fake {
                 epoch,
             } => {
                 ensure!(s.epoch == epoch);
+                if self.mode == "motion" {
+                    if s.motion.is_none() {
+                        s.motion = Some(motion::start(s.tx.as_ref().unwrap().clone())?);
+                    }
+                    return match s.motion.as_ref().unwrap().try_send(cmd) {
+                        Ok(()) => Ok(()),
+                        Err(mpsc::error::TrySendError::Full(_)) if !force => Ok(()),
+                        Err(e) => Err(e.into()),
+                    };
+                }
                 let value = if s.inputs.len() < 2 { 24u8 } else { 204 };
                 if !force && s.sent == Some(value) {
                     return Ok(());
@@ -205,6 +251,7 @@ async fn agent(
         let mut path = ConnectionPath::Unspecified;
         let rounds = if cfg["mode"] == "reconnect" { 2 } else { 1 };
         for round in 0..rounds {
+            let mut reserved = 0;
             for ty in [
                 SessionEventType::Reserved,
                 SessionEventType::Established,
@@ -215,8 +262,28 @@ async fn agent(
                     reason == 0 && event.r#type() == ty,
                     "event rejected or mismatched"
                 );
+                if ty == SessionEventType::Reserved {
+                    reserved = event.at_ms;
+                }
                 if ty == SessionEventType::Established {
                     path = event.path();
+                    if cfg["mode"].starts_with("offline-") {
+                        println!("ESTABLISHED");
+                    }
+                }
+                if ty == SessionEventType::Ended && cfg["mode"] == "offline-timeout" {
+                    ensure!(event.reason() == Reason::AuthConfirmTimeout);
+                    // 首次 30 秒报告前已断线，预留即最后确认。分别检查媒体操作和退出通知的时间。
+                    let s = state.lock().unwrap();
+                    let idle = s.stopped_at.unwrap().duration_since(s.last_action.unwrap());
+                    let last_ms = event.at_ms - reserved - idle.as_millis() as i64;
+                    eprintln!(
+                        "offline-timeout: last capture/input at {last_ms} ms after reservation"
+                    );
+                    ensure!(
+                        last_ms < 120_000,
+                        "desktop action after authorization expired"
+                    );
                 }
             }
             if round == 0 && rounds == 2 {
@@ -227,10 +294,13 @@ async fn agent(
         let s = state.lock().unwrap();
         ensure!(s.started && s.stopped);
         match cfg["mode"].as_str() {
-            "view" | "revoke" => ensure!(s.inputs.is_empty()),
+            "view" | "revoke" | "disable" | "delete-policy" | "remove-member" => {
+                ensure!(s.inputs.is_empty())
+            }
             "pause-revoke" => ensure!(s.paused && s.epoch == 1 && s.inputs.len() == 1),
             "pause" => ensure!(s.paused && s.epoch == 2 && s.inputs.len() == 1),
             "switch" => ensure!(s.inputs.len() == 1),
+            "motion" => ensure!(s.inputs.is_empty()),
             _ => {
                 ensure!(s.inputs.len() == 2);
                 ensure!(
@@ -310,7 +380,22 @@ async fn controller(
     }
     let mut untrusted = None;
     let expected = match mode {
-        "revoke" => {
+        "offline-recover" | "offline-timeout" => {
+            println!("FIRST_FRAME");
+            // Go 侧已切断设备 WSS 并禁用账号。用输入导致的帧变化证实直连仍可用。
+            let resume = tokio::task::spawn_blocking(read_config).await??;
+            ensure!(resume["status"] == "disabled");
+            controller.input(test_key(true)).await?;
+            controller.focus_lost().await?;
+            next_frame(&mut controller, 204, 1).await?;
+            println!("DIRECT_ACTIVE");
+            if mode == "offline-timeout" {
+                Reason::AuthConfirmTimeout
+            } else {
+                Reason::Revoked
+            }
+        }
+        "revoke" | "disable" | "delete-policy" | "remove-member" => {
             println!("FIRST_FRAME");
             Reason::Revoked
         }
@@ -380,6 +465,9 @@ async fn controller(
         reason == expected,
         "unexpected session end {reason:?}, expected {expected:?}"
     );
+    if mode.starts_with("offline-") {
+        println!("SESSION_ENDED");
+    }
     drop(untrusted);
     let _ = timeout(Duration::from_secs(1), conn.closed()).await;
     Ok(path)

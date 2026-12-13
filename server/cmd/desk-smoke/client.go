@@ -167,7 +167,16 @@ func (a api) exercise(ctx context.Context, password string, s scenario, cert str
 	var ws *websocket.Conn
 	var boot int64
 	if s.mode != "" {
-		agent, err = s.agent(ctx, a.origin, cert, device, key)
+		origin := a.origin
+		if strings.HasPrefix(s.mode, "offline-") {
+			s.proxy, err = newSignalProxy(ctx, origin)
+			if err != nil {
+				return err
+			}
+			defer s.proxy.Close()
+			origin = "https://" + s.proxy.Addr().String()
+		}
+		agent, err = s.agent(ctx, origin, cert, device, key)
 		if err != nil {
 			return fmt.Errorf("start agent: %w", err)
 		}
@@ -206,10 +215,22 @@ func (a api) exercise(ctx context.Context, password string, s scenario, cert str
 		"name": "lab-control", "subjectType": "user", "subjectId": user.ID,
 		"targetType": "device", "targetId": device.DeviceID, "permission": issue["permission"],
 	}
-	if err := a.request(ctx, "POST", "/api/admin/policies", admin, grant, nil, 200); err != nil {
+	var policy, group struct{ ID string }
+	if s.mode == "remove-member" {
+		if err := a.request(ctx, "POST", "/api/admin/user-groups", admin, map[string]string{"name": "support"}, &group, 200); err != nil {
+			return err
+		}
+		if err := a.request(ctx, "PUT", "/api/admin/user-groups/"+group.ID+"/members/"+user.ID, admin, nil, nil, 200); err != nil {
+			return err
+		}
+		grant["subjectType"], grant["subjectId"] = "user_group", group.ID
+	}
+	if err := a.request(ctx, "POST", "/api/admin/policies", admin, grant, &policy, 200); err != nil {
 		return err
 	}
 	var result, resumed issuedSession
+	var revokedAt int64
+	auditPath := "/api/admin/sessions?deviceId=" + device.DeviceID
 	if s.clientProbe != "" {
 		result.SessionID, err = s.runClient(ctx, agent, a.origin, desktop, device.DeviceID)
 		if err != nil {
@@ -230,7 +251,29 @@ func (a api) exercise(ctx context.Context, password string, s scenario, cert str
 				return resumed, err
 			}
 			err = s.connect(ctx, agent, a.origin, cert, desktop, controllerKey, result, func() error {
-				return a.request(ctx, "POST", "/api/admin/sessions/"+result.SessionID+"/terminate", admin, nil, nil, 200)
+				switch s.mode {
+				case "disable", "offline-recover", "offline-timeout":
+					err := a.request(ctx, "PATCH", "/api/admin/users/"+user.ID, admin, map[string]bool{"disabled": true}, nil, 200)
+					if err != nil || s.proxy == nil {
+						return err
+					}
+					var page sessionPage
+					if err := a.request(ctx, "GET", auditPath, admin, nil, &page, 200); err != nil {
+						return err
+					}
+					if len(page.Items) != 1 || page.Items[0].ID != result.SessionID || page.Items[0].Reason != "REVOKED" ||
+						page.Items[0].State != "ended" || page.Items[0].RevokedAtMS == 0 || page.Items[0].EndedAtMS != 0 {
+						return errors.New("expected revocation with no actual end time while offline")
+					}
+					revokedAt = page.Items[0].RevokedAtMS
+					return nil
+				case "delete-policy":
+					return a.request(ctx, "DELETE", "/api/admin/policies/"+policy.ID, admin, nil, nil, 200)
+				case "remove-member":
+					return a.request(ctx, "DELETE", "/api/admin/user-groups/"+group.ID+"/members/"+user.ID, admin, nil, nil, 200)
+				default:
+					return a.request(ctx, "POST", "/api/admin/sessions/"+result.SessionID+"/terminate", admin, nil, nil, 200)
+				}
 			}, renew)
 			if err != nil || !s.desktop {
 				return err
@@ -238,15 +281,16 @@ func (a api) exercise(ctx context.Context, password string, s scenario, cert str
 		}
 	}
 	if agent != nil {
-		var page struct {
-			Items []struct {
-				ID, State, Path, Reason, Permission, ReconnectOf  string
-				ReservedAtMS, StartedAtMS, EndedAtMS, RevokedAtMS int64
-				EndEstimated                                      bool
-			}
-		}
-		if err = a.request(ctx, "GET", "/api/admin/sessions?deviceId="+device.DeviceID, admin, nil, &page, 200); err != nil {
+		var page sessionPage
+		if err = a.request(ctx, "GET", auditPath, admin, nil, &page, 200); err != nil {
 			return err
+		}
+		for _, row := range page.Items {
+			if row.UserID != user.ID || row.Username != "alice" || row.DeviceID != device.DeviceID || row.DeviceName != enroll["hostname"] ||
+				row.ControllerIP != s.host() || row.Permission != issue["permission"] || row.ReservedAtMS <= 0 ||
+				row.StartedAtMS < row.ReservedAtMS || row.EndedAtMS < row.StartedAtMS || row.EndEstimated || row.State != "ended" {
+				return errors.New("wrong session identity, permission or timestamps")
+			}
 		}
 		if s.mode == "reconnect" {
 			if len(page.Items) != 2 {
@@ -256,8 +300,7 @@ func (a api) exercise(ctx context.Context, password string, s scenario, cert str
 			if next.ID == result.SessionID {
 				orig, next = next, orig
 			}
-			if orig.ID != result.SessionID || orig.Reason != "CHANNEL_LOST" || orig.State != "ended" || orig.EndEstimated ||
-				orig.EndedAtMS < orig.StartedAtMS || orig.StartedAtMS <= 0 ||
+			if orig.ID != result.SessionID || orig.Reason != "CHANNEL_LOST" || orig.Path != "direct" ||
 				next.ID != resumed.SessionID || next.ReconnectOf != orig.ID || next.ReservedAtMS < orig.EndedAtMS {
 				return errors.New("invalid reconnect audit")
 			}
@@ -269,21 +312,28 @@ func (a api) exercise(ctx context.Context, password string, s scenario, cert str
 			return errors.New("missing desktop audit")
 		}
 		row := page.Items[0]
+		if s.proxy != nil {
+			if row.RevokedAtMS != revokedAt || row.EndedAtMS <= revokedAt {
+				return errors.New("late end changed revocation or failed to record actual stop")
+			}
+			if elapsed := row.EndedAtMS - row.ReservedAtMS; s.mode == "offline-timeout" && (elapsed < 119_900 || elapsed > 120_000) {
+				return fmt.Errorf("authorization stop outside 119900–120000ms: %dms", elapsed)
+			}
+			fmt.Printf("%s: end - reserve %d ms, end - revoke %d ms\n", s.mode, row.EndedAtMS-row.ReservedAtMS, row.EndedAtMS-row.RevokedAtMS)
+		}
 		path, reason := "direct", "BYE"
 		switch s.mode {
 		case "relay":
 			path = "relay"
-		case "revoke", "pause-revoke":
+		case "revoke", "pause-revoke", "disable", "delete-policy", "remove-member", "offline-recover", "offline-timeout":
 			reason = "REVOKED"
 		case "switch":
 			reason = "LOCAL_SESSION_CHANGED"
 		}
-		if row.ID != result.SessionID || row.State != "ended" || row.Permission != issue["permission"] ||
-			row.EndEstimated || row.Path != path || row.Reason != reason || row.ReservedAtMS <= 0 ||
-			row.StartedAtMS < row.ReservedAtMS || row.EndedAtMS < row.StartedAtMS || (reason == "REVOKED" && row.RevokedAtMS == 0) {
+		if row.ID != result.SessionID || row.Path != path || row.Reason != reason || (reason == "REVOKED") != (row.RevokedAtMS > 0) {
 			return fmt.Errorf("invalid desktop audit state=%s path=%s reason=%s", row.State, row.Path, row.Reason)
 		}
-		return nil
+		return a.adminAudit(ctx, admin, s.mode, policy.ID, user.ID, grant, row)
 	}
 	out, err := exec.CommandContext(ctx, s.program,
 		"--public-key", device.TicketPublicKey, "--key-id", device.KeyID, "--device-id", device.DeviceID,

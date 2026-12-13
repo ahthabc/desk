@@ -100,7 +100,7 @@ func TestPeerProcess(t *testing.T) {
 }
 
 func TestDesktopScenarios(t *testing.T) {
-	for _, mode := range []string{"direct", "relay", "view", "pause", "revoke", "pause-revoke", "switch", "reconnect"} {
+	for _, mode := range []string{"direct", "relay", "view", "pause", "revoke", "pause-revoke", "switch", "reconnect", "disable", "delete-policy", "remove-member", "offline-recover", "offline-timeout"} {
 		s, err := parseArgs([]string{"--desktop", mode, "server", "desktop"})
 		if err != nil || s.mode != mode {
 			t.Fatalf("%s %v", mode, err)
@@ -113,7 +113,7 @@ func TestDesktopScenarios(t *testing.T) {
 
 func TestClientSmokeLocalOnly(t *testing.T) {
 	t.Setenv("DESK_NAT", "1")
-	for _, mode := range []string{"direct", "relay", "view"} {
+	for _, mode := range []string{"direct", "relay", "view", "motion"} {
 		s, err := parseArgs([]string{"--client", mode, "server", "fake-agent", "dart-probe"})
 		if err != nil || !s.desktop || s.mode != mode || s.host() != "127.0.0.1" {
 			t.Fatalf("bad client smoke scenario %v", err)
