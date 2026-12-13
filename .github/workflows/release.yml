@@ -1,0 +1,186 @@
+name: 编译并发布 Desk
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desk-release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: 核对发布版本
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: version
+        run: |
+          version=$(sed -nE 's/^version: ([0-9]+\.[0-9]+\.[0-9]+)(\+[0-9]+)?$/\1/p' app/pubspec.yaml)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == "refs/tags/v$version" ]] || {
+            echo "::error::请从 main 或与应用版本一致的标签 v$version 发布"
+            exit 1
+          }
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+  server:
+    name: 测试并编译服务端
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.x'
+          cache-dependency-path: server/go.sum
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: 测试并嵌入管理后台
+        run: |
+          corepack enable
+          make test-web web
+          test -s server/internal/webui/dist/index.html
+          make test-go
+      - name: 打包各平台服务端和许可文件
+        working-directory: server
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+          CGO_ENABLED: '0'
+        run: |
+          mkdir -p ../dist
+          for target in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64 windows-arm64; do
+            export GOOS=${target%-*} GOARCH=${target#*-}
+            name="desk-server-$TAG-$target"
+            mkdir "$name"
+            cp ../README.md ../LICENSE internal/webui/dist/vben-license.txt "$name/"
+            ext=""
+            if [[ "$GOOS" == windows ]]; then ext=".exe"; fi
+            go build -mod=readonly -trimpath -ldflags="-s -w" -o "$name/desk-server$ext" ./cmd/desk-server
+            if [[ "$GOOS" == windows ]]; then
+              zip -qr "../dist/$name.zip" "$name"
+            else
+              tar -czf "../dist/$name.tar.gz" "$name"
+            fi
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desk-server
+          path: dist/*
+          if-no-files-found: error
+
+  client:
+    name: 编译客户端和设备端（${{ matrix.os }}）
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: '3.50.1'
+          channel: stable
+      - name: 安装 Linux 编译和打包依赖
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev libsecret-1-dev libvpx-dev dpkg-dev rpm rpm2cpio cpio
+      - name: 安装 macOS 视频库
+        if: runner.os == 'macOS'
+        run: |
+          brew install libvpx pkg-config
+          echo "VPX_DIR=$(brew --prefix libvpx)" >> "$GITHUB_ENV"
+      - name: 安装 Windows 静态视频库和打包工具
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          vcpkg install libvpx:x64-windows-static-md
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $vpx = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static-md"
+          $lib = Get-ChildItem "$vpx\lib\*vpx*.lib" | Select-Object -First 1
+          if (!$lib) { throw "未找到 libvpx 静态库" }
+          "VPX_DIR=$vpx" >> $env:GITHUB_ENV
+          "VPX_LIB_NAME=$($lib.BaseName)" >> $env:GITHUB_ENV
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.Util.wixext/5.0.2
+      - name: 构建并解包校验安装包
+        shell: bash
+        run: |
+          rustup default stable
+          python_cmd=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then python_cmd=python; fi
+          "$python_cmd" -B app/tool/build.py --package ${{ runner.os == 'Linux' && 'release' || 'development' }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desk-${{ runner.os }}
+          path: app/build/installers/*
+          if-no-files-found: error
+
+  publish:
+    name: 校验附件并发布版本
+    needs: [version, server, client]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: desk-*
+          merge-multiple: true
+          path: dist
+      - name: 生成 SHA-256 校验清单并创建发布页
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          version=${TAG#v}
+          for file in desk-server-"$TAG"-{linux,darwin}-{amd64,arm64}.tar.gz \
+                      desk-server-"$TAG"-windows-{amd64,arm64}.zip \
+                      desk-"$version"-{amd64.deb,x86_64.rpm,dev-macos-arm64.pkg,dev-windows-x64.msi}; do
+            test -s "$file" || { echo "::error::缺少附件 $file"; exit 1; }
+          done
+          sha256sum -- * > ../SHA256SUMS
+          mv ../SHA256SUMS .
+          sha256sum -c SHA256SUMS
+          cat > ../notes.md <<EOF_NOTES
+          ## Desk $TAG
+
+          - 服务端已内嵌网页管理后台，支持 Linux、macOS（darwin）和 Windows 的 x86-64 与 ARM64 架构。
+          - 桌面安装包包含主控客户端和设备端服务。Linux x86-64 提供 DEB 和 RPM，构建环境为 Ubuntu 24.04，请核对目标系统的运行库版本。
+          - Windows x64 的 MSI 未签名，macOS 14 及以上 Apple 芯片的 PKG 未经开发者签名和公证。带有 \`-dev\` 的安装包仅供隔离环境测试。
+          - 安装前请使用 \`SHA256SUMS\` 核对下载文件。设备端入网前请先部署服务端。
+
+          [部署说明](https://github.com/$GH_REPO/blob/$TAG/README.md) · [客户端安装说明](https://github.com/$GH_REPO/blob/$TAG/packaging/README.md)
+          EOF_NOTES
+          if gh api "repos/$GH_REPO/git/ref/tags/$TAG" > ../ref.json 2> ../ref.err; then
+            test "$(jq -r .object.sha ../ref.json)" = "$GITHUB_SHA" || {
+              echo "::error::标签已存在且指向其他提交"
+              exit 1
+            }
+          else
+            grep -q 'HTTP 404' ../ref.err || { cat ../ref.err; exit 1; }
+          fi
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "Desk $TAG" --notes-file ../notes.md ./*

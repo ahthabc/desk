@@ -2,6 +2,12 @@
 
 Desk 是面向企业内网的跨平台远程桌面项目。子项目 1 包括 [1a 协议与票据](docs/superpowers/plans/2026-12-13-sp1a-protocol-and-ticket.md)、[1b 账号与设备管理](docs/superpowers/plans/2026-12-13-sp1b-control-plane.md) 和 [1c 会话与信令](docs/superpowers/plans/2026-12-13-sp1c-session-signal.md)。[子项目 2](docs/superpowers/plans/2026-12-13-sp2-web-admin.md) 的 [Web 管理后台](web/README.md) 已嵌入服务端，可在浏览器中完成账号、设备、授权、会话和审计管理。[子项目 3](docs/superpowers/plans/2026-12-13-sp3-network.md) 提供经过双向认证的 QUIC 通道、UDP 回显和中继。[子项目 4](docs/superpowers/plans/2026-12-13-sp4-desktop.md) 实现桌面采集、VP9、键鼠输入、会话管理和设备端服务。三平台实机验证进度见[桌面验收](docs/desktop-acceptance.md)。[子项目 5](docs/superpowers/plans/2026-12-13-sp5-client.md) 提供 [Flutter 主控客户端](app/README.md)及[各平台打包脚本](packaging/README.md)。
 
+## 下载与发布
+
+从 [GitHub Releases](https://github.com/ahthabc/desk/releases) 下载对应系统和架构的安装包或服务端压缩包，并用同一版本的 `SHA256SUMS` 核对文件。服务端已内嵌管理后台。桌面安装包包含主控和设备端服务，安装会注册系统服务。带 `-dev` 的 Windows 和 macOS 包仅用于隔离环境测试，详见[签名和安装说明](packaging/README.md)。
+
+发布新版本时，先更新 `app/pubspec.yaml` 中的版本号并提交。在 [GitHub Actions](https://github.com/ahthabc/desk/actions/workflows/release.yml) 的“编译并发布 Desk”中选择 `main` 手动运行，也可推送与版本号一致的轻量标签（如 `v0.1.0`）。手动运行时，所有构建和校验通过后才会创建对应标签并发布。已发布版本不会自动覆盖。
+
 ## 开发环境
 
 需要 Go 1.24 及以上、Rust 1.85 及以上、buf 1.40 及以上，以及 Make 和兼容 POSIX 的 shell。Rust 构建使用 `protoc-bin-vendored`，无需在系统中安装 `protoc`。首次构建需要下载依赖或准备好缓存。
