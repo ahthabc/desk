@@ -188,6 +188,9 @@ class _WorkspaceState extends State<Workspace> {
           // Leave room for the empty/error view even on short windows.
           final height =
               (bounds.maxWidth < 470 ? 496.0 : 430.0) +
+              (local.showMacPermissions
+                  ? (bounds.maxWidth < 300 ? 68 : 36)
+                  : 0) +
               (widget.account.warning == null ? 0 : 80);
           if (bounds.maxHeight >= height) return _deviceList(local);
           return SingleChildScrollView(

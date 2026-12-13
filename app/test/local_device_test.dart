@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:desk_app/desk_app.dart';
 import 'package:desk_app/desk_session.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -47,12 +48,19 @@ class _Agent implements Process {
 
   void _send(Json event) => _output.add(utf8.encode('${jsonEncode(event)}\n'));
 
-  void status({String worker = 'offline', bool? online}) => _send({
+  void status({
+    String worker = 'offline',
+    bool? online,
+    bool? screen,
+    bool? ax,
+  }) => _send({
     'event': 'status',
     'state': state,
     'online': online ?? state == 'active',
     'allowed': allowed,
     'worker': worker,
+    'macosScreenRecording': ?screen,
+    'macosAccessibility': ?ax,
   });
 
   @override
@@ -303,6 +311,8 @@ void main() {
   testWidgets(
     'restore separates local device from remote access, shows approval, permissions and confirmed state',
     (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
       await session((_) async => reply(tokens)).login(origin, 'sam', 'pw');
       tester.view.physicalSize = const Size(590, 520);
       tester.view.devicePixelRatio = 1;
@@ -343,11 +353,32 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('在线'), findsOneWidget);
       expect(find.textContaining('系统设置'), findsOneWidget);
-      helper.status(worker: 'ready');
+      expect(find.text('屏幕录制 · 未检测'), findsOneWidget);
+      helper.status(
+        worker: 'REASON_PERMISSION_NOT_GRANTED',
+        screen: true,
+        ax: false,
+      );
       await tester.pumpAndSettle();
+      expect(find.text('屏幕录制 · 已授权'), findsOneWidget);
+      expect(find.text('辅助功能 · 未授权'), findsOneWidget);
+      helper.status(
+        worker: 'REASON_PERMISSION_NOT_GRANTED',
+        screen: false,
+        ax: true,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('屏幕录制 · 未授权'), findsOneWidget);
+      expect(find.text('辅助功能 · 已授权'), findsOneWidget);
+      helper.status(worker: 'ready', screen: true, ax: true);
+      await tester.pumpAndSettle();
+      expect(find.text('屏幕录制 · 已授权'), findsOneWidget);
+      expect(find.text('辅助功能 · 已授权'), findsOneWidget);
       expect(find.textContaining('本机确认'), findsOneWidget);
       await tester.tap(toggle);
       await tester.pumpAndSettle();
+      expect(find.text('屏幕录制 · 未检测'), findsOneWidget);
+      expect(find.text('辅助功能 · 未检测'), findsOneWidget);
       expect(tester.widget<Switch>(toggle).value, isFalse);
       expect(local.online, isTrue);
       expect(helper.commands.last, {'op': 'allow', 'value': false});

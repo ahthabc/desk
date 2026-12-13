@@ -260,7 +260,8 @@ mod tests {
         assert_eq!(
             initial,
             json!({"event":"status", "state":"active", "online":false,
-            "allowed":false, "worker":"offline"})
+            "allowed":false, "worker":"offline",
+            "macosScreenRecording":null, "macosAccessibility":null})
         );
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(poll().is_pending());

@@ -2,7 +2,7 @@ use crate::ipc::{Kind, Packet};
 use anyhow::{Context, Result, ensure};
 use desk_codec::Encoded;
 use desk_net::Desktop;
-use desk_proto::v1::{AgentStatus, DeviceState, Reason, VideoCodec};
+use desk_proto::v1::{AgentStatus, DeviceState, MacosPermissionStatus, Reason, VideoCodec};
 use desk_session::{Backend, Command};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, mpsc};
@@ -11,11 +11,22 @@ use tokio::sync::{Notify, mpsc};
 pub struct Hub(Arc<Mutex<State>>, Arc<Notify>);
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Snapshot<'a> {
     state: &'a str,
     online: bool,
     allowed: bool,
     worker: &'static str,
+    macos_screen_recording: Option<bool>,
+    macos_accessibility: Option<bool>,
+}
+
+fn permission(value: MacosPermissionStatus) -> Option<bool> {
+    match value {
+        MacosPermissionStatus::Granted => Some(true),
+        MacosPermissionStatus::Denied => Some(false),
+        MacosPermissionStatus::Unspecified => None,
+    }
 }
 
 #[derive(Default)]
@@ -87,10 +98,13 @@ impl Hub {
     }
     pub fn snapshot<'a>(&self, initial: &'a str) -> Snapshot<'a> {
         let s = self.0.lock().unwrap();
+        let status = s.worker.as_ref().map_or_else(absent, |w| w.status);
         Snapshot {
             state: s.state.unwrap_or(initial),
             online: s.online,
             allowed: s.allowed.unwrap_or(false),
+            macos_screen_recording: permission(status.macos_screen_recording()),
+            macos_accessibility: permission(status.macos_accessibility()),
             worker: match &s.worker {
                 None => "offline",
                 Some(w) if w.status.desktop_available => "ready",
@@ -432,6 +446,34 @@ mod tests {
         hub.deleted();
         assert!(rx.is_closed());
         assert!(!hub.enabled());
+        Ok(())
+    }
+
+    #[test]
+    fn companion_reports_independent_permissions_only_for_attached_worker() -> Result<()> {
+        use desk_proto::v1::MacosPermissionStatus::{Denied, Granted};
+        let hub = Hub::companion();
+        hub.signal(Some(DeviceState::Active));
+        hub.allow(true);
+        let _rx = hub.attach(1)?;
+        let snapshot = || serde_json::to_value(hub.snapshot("active")).unwrap();
+        for (screen, ax) in [(Granted, Denied), (Denied, Granted)] {
+            hub.receive(Packet {
+                status: Some(AgentStatus {
+                    macos_screen_recording: screen as _,
+                    macos_accessibility: ax as _,
+                    unavailable_reason: Reason::PermissionNotGranted as _,
+                    ..Default::default()
+                }),
+                ..Packet::new(Kind::Ready)
+            })?;
+            let data = snapshot();
+            assert_eq!(data["macosScreenRecording"], screen == Granted);
+            assert_eq!(data["macosAccessibility"], ax == Granted);
+        }
+        hub.allow(false);
+        assert!(snapshot()["macosScreenRecording"].is_null());
+        assert!(snapshot()["macosAccessibility"].is_null());
         Ok(())
     }
 

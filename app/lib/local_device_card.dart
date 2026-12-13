@@ -31,13 +31,39 @@ class LocalDeviceCard extends StatelessWidget {
         if (!device.allowed) return '开启后，仅已获授权的用户可请求连接，每次连接都需在本机确认。';
         return switch (device.worker) {
           'ready' => '每次连接都需在本机确认。关闭开关会断开当前远程连接。',
-          'REASON_PERMISSION_NOT_GRANTED' => '请在系统设置中授予屏幕录制和辅助功能权限。每次连接仍需确认。',
+          'REASON_PERMISSION_NOT_GRANTED' =>
+            '请在「系统设置 → 隐私与安全性」中补齐权限。如已开启，请重启客户端。',
           'REASON_UNSUPPORTED_ENVIRONMENT' => '当前桌面环境不支持远程控制。',
           _ => '桌面暂不可用，请检查系统权限。每次连接都需在本机确认。',
         };
       default:
         return '本机暂时无法接受远程连接，请检查服务器状态。';
     }
+  }
+
+  Widget _permission(String label, bool? granted) {
+    final (text, color) = switch (granted) {
+      true => ('已授权', ocean),
+      false => ('未授权', const Color(0xff894018)),
+      null => ('未检测', muted),
+    };
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+        child: Text(
+          '$label · $text',
+          style: TextStyle(
+            color: color,
+            fontSize: 12,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
+      ),
+    );
   }
 
   @override
@@ -122,6 +148,17 @@ class LocalDeviceCard extends StatelessWidget {
                   control,
                 ],
               ),
+            if (device.showMacPermissions) ...[
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                children: [
+                  _permission('屏幕录制', device.macosScreenRecording),
+                  _permission('辅助功能', device.macosAccessibility),
+                ],
+              ),
+            ],
             const SizedBox(height: 6),
             Row(
               children: [

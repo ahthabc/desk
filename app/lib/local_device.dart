@@ -40,6 +40,9 @@ class LocalDevice extends ChangeNotifier {
   String name = '', id = '', state = '', worker = '';
   String? error;
   bool online = false, allowed = false;
+  bool? macosScreenRecording, macosAccessibility;
+
+  bool get showMacPermissions => defaultTargetPlatform == TargetPlatform.macOS;
 
   bool get changing => _requested != null;
   bool get canToggle => !changing && (state == 'active' || state == 'pending');
@@ -209,18 +212,25 @@ class LocalDevice extends ChangeNotifier {
         final nextWorker = _field(status, 'worker');
         final nextAllowed = status['allowed'] as bool;
         final nextOnline = status['online'] as bool;
+        // Older helpers and workers that have not checked yet report no value.
+        final screen = status['macosScreenRecording'] as bool?;
+        final accessibility = status['macosAccessibility'] as bool?;
         if (_requested == nextAllowed) {
           _requested = null;
           _ack?.cancel();
         }
         if (state == nextState &&
             worker == nextWorker &&
+            macosScreenRecording == screen &&
+            macosAccessibility == accessibility &&
             allowed == nextAllowed &&
             online == nextOnline) {
           continue;
         }
         state = nextState;
         worker = nextWorker;
+        macosScreenRecording = screen;
+        macosAccessibility = accessibility;
         online = nextOnline;
         allowed = nextAllowed;
         if (state == 'deleted' || state == 'disabled') _shutdown();
@@ -258,6 +268,7 @@ class LocalDevice extends ChangeNotifier {
     _requested = null;
     online = allowed = false;
     worker = '';
+    macosScreenRecording = macosAccessibility = null;
     _events?.cancel().ignore();
     _events = null;
     final process = _process;
