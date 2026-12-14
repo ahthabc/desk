@@ -300,9 +300,16 @@ func TestWindowsDesktopRecoveryStatus(t *testing.T) {
 	check("inactive")
 	status.UnavailableReason = deskv1.Reason_REASON_DESKTOP_UNAVAILABLE
 	check("unavailable")
+	status.WindowsSessionLocked = true
+	check("locked")
+	status.UnavailableReason = deskv1.Reason_REASON_NO_ACTIVE_SESSION
+	check("inactive")
+	status.UnavailableReason = deskv1.Reason_REASON_DESKTOP_UNAVAILABLE
 	status.DesktopAvailable = true
 	check("ready")
 	status.DesktopAvailable = false
+	status.WindowsSessionLocked = false
+	check("unavailable")
 	status.WindowsDesktops = []*deskv1.WindowsDesktop{{Id: randomID(), SessionNumber: 1, Transport: "console", Locked: true}}
 	check("locked")
 	status.WindowsDesktops = append(status.WindowsDesktops, &deskv1.WindowsDesktop{Id: randomID(), SessionNumber: 4, Transport: "rdp"})

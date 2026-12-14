@@ -201,6 +201,9 @@ message AgentStatus {
   repeated WindowsDesktop windows_desktops = 6;
   // 本机管理员已开启安全桌面访问，且服务能启动安全 worker。旧版不发送。
   bool supports_secure_desktop = 7;
+  // Windows 已明确报告当前用户会话锁定。仅用于显示，不授予访问权限。
+  // 未知、UAC 或显示器不可用时不设置，旧版仍按 unavailable_reason 处理。
+  bool windows_session_locked = 8;
 }
 
 message WindowsDesktop {

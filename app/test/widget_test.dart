@@ -285,6 +285,18 @@ void main() {
       await tester.pumpAndSettle();
       expect(requests, isEmpty);
       expect(find.text('等待 Windows 桌面'), findsOneWidget);
+      state = 'locked';
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Windows 已锁定'), findsOneWidget);
+      expect(find.text('连接此桌面'), findsNothing);
+      expect(requests, isEmpty);
+      state = 'unavailable';
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Windows 已锁定'), findsNothing);
+      expect(find.text('连接此桌面'), findsNothing);
+      expect(requests, isEmpty);
       state = 'ready';
       await tester.pump(const Duration(seconds: 4));
       await tester.pumpAndSettle();

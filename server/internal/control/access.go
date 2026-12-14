@@ -169,6 +169,9 @@ func windowsDesktopState(status *deskv1.AgentStatus, choices []desktopChoice) st
 	case deskv1.Reason_REASON_NO_ACTIVE_SESSION:
 		return "inactive"
 	case deskv1.Reason_REASON_DESKTOP_UNAVAILABLE:
+		if status.GetWindowsSessionLocked() {
+			return "locked"
+		}
 		return "unavailable"
 	}
 	return ""

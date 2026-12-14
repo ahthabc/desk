@@ -213,10 +213,24 @@ fn unlocked() -> Option<bool> {
     }
 }
 pub(crate) fn check(_prompt: bool) -> (Option<u64>, AgentStatus) {
-    let current = current_login();
-    let sid = current.map(|(login, _)| login.stamp());
-    let locked = current.is_none_or(|(_, locked)| locked) || unlocked() != Some(true);
-    (sid, guard::probe(sid, Some(locked), None))
+    let data = process_session().and_then(info);
+    let sid = data.and_then(identify).map(|(login, _)| login.stamp());
+    let flags = data.map(|d| d.SessionFlags as u32);
+    (sid, desktop_status(sid, flags, unlocked))
+}
+
+fn desktop_status(
+    sid: Option<u64>,
+    flags: Option<u32>,
+    input_ready: impl FnOnce() -> Option<bool>,
+) -> AgentStatus {
+    let available =
+        sid.is_some() && flags == Some(WTS_SESSIONSTATE_UNLOCK) && input_ready() == Some(true);
+    let mut status = guard::probe(sid, Some(!available), None);
+    // Unknown WTS state and a non-default input desktop also block access,
+    // but neither is proof that Windows locked this user's session.
+    status.windows_session_locked = sid.is_some() && flags == Some(WTS_SESSIONSTATE_LOCK);
+    status
 }
 
 fn primary() -> Result<(IDXGIAdapter1, IDXGIOutput1, DXGI_OUTPUT_DESC)> {
@@ -507,6 +521,26 @@ impl DxgiSource {
 mod tests {
     use super::*;
     use windows::Win32::Foundation::{E_ACCESSDENIED, E_NOINTERFACE};
+
+    #[test]
+    fn only_explicit_windows_lock_is_reported_as_locked() {
+        let lock = Some(WTS_SESSIONSTATE_LOCK);
+        let open = Some(WTS_SESSIONSTATE_UNLOCK);
+        for (session, flags, input, available, locked) in [
+            (Some(7), lock, Some(true), false, true),
+            (Some(7), open, Some(true), true, false),
+            (Some(7), open, Some(false), false, false),
+            (Some(7), open, None, false, false),
+            (Some(7), Some(u32::MAX), Some(true), false, false),
+            (None, lock, Some(true), false, false),
+            (None, None, None, false, false),
+        ] {
+            let status = desktop_status(session, flags, || input);
+            assert_eq!(status.desktop_available, available);
+            assert_eq!(status.windows_session_locked, locked);
+            assert!(!status.supports_secure_desktop);
+        }
+    }
 
     #[test]
     fn only_missing_or_unsupported_duplication_allows_gdi() {

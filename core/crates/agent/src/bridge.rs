@@ -267,7 +267,18 @@ impl Hub {
                     !status.supports_secure_desktop,
                     "user worker cannot advertise secure desktop support"
                 );
+                ensure!(
+                    !status.windows_session_locked
+                        || (!status.desktop_available
+                            && status.unavailable_reason() == Reason::DesktopUnavailable),
+                    "inconsistent lock report"
+                );
                 if status.desktop_available {
+                    // Keep the interruption visible until the session loop sends Pause.
+                    // A subsequent heartbeat can then announce readiness for a new epoch.
+                    if w.epoch.is_some() && !w.status.desktop_available {
+                        return Ok(());
+                    }
                     ensure!(
                         msg.width != 0
                             && msg.height != 0
@@ -277,6 +288,7 @@ impl Hub {
                     w.desktop.height = msg.height;
                 }
                 w.display_pending = msg.display_pending
+                    && !status.windows_session_locked
                     && !status.desktop_available
                     && status.unavailable_reason() == Reason::DesktopUnavailable;
                 w.status = status;
@@ -926,6 +938,60 @@ mod tests {
                 .get("dxgiResult")
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fast_unlock_must_not_reactivate_the_pre_lock_epoch() -> Result<()> {
+        let hub = Hub::companion();
+        hub.signal(Some(DeviceState::Active));
+        hub.configure(true, false, None);
+        let mut commands = hub.attach(7)?;
+        hub.receive(ready())?;
+        let desktop = hub.desktop().unwrap();
+        hub.command(start_as(desktop, 1, "alice"))?;
+        let session = commands.try_recv()?.session;
+        let mut frames = hub.subscribe();
+        let mut inconsistent = ready();
+        inconsistent.status.as_mut().unwrap().windows_session_locked = true;
+        assert!(hub.receive(inconsistent).is_err());
+        let frame = |epoch| Packet {
+            session,
+            epoch,
+            keyframe: true,
+            video: vec![1],
+            ..Packet::new(Kind::Frame)
+        };
+        hub.receive(Packet {
+            status: Some(AgentStatus {
+                windows_session_locked: true,
+                unavailable_reason: Reason::DesktopUnavailable as _,
+                ..Default::default()
+            }),
+            ..Packet::new(Kind::Ready)
+        })?;
+        assert!(hub.status().windows_session_locked);
+        assert!(!hub.status().supports_secure_desktop);
+        // An early ready report must not hide the transition from the session loop.
+        hub.receive(ready())?;
+        assert_eq!(hub.desktop().unwrap_err(), Reason::DesktopUnavailable);
+        hub.command(Command::Input(InputEvent {
+            desktop_epoch: 1,
+            ..Default::default()
+        }))?;
+        assert!(commands.try_recv().is_err());
+        hub.receive(frame(1))?;
+        assert!(frames.try_recv().is_err());
+        hub.command(Command::Pause)?;
+        assert_eq!(commands.try_recv()?.kind(), Kind::Pause);
+        hub.receive(ready())?;
+        assert!(!hub.status().windows_session_locked);
+        hub.command(start_as(hub.desktop().unwrap(), 2, "alice"))?;
+        assert_eq!(commands.try_recv()?.epoch, 2);
+        hub.receive(frame(1))?;
+        assert!(frames.try_recv().is_err());
+        hub.receive(frame(2))?;
+        assert_eq!(frames.try_recv()?.0, 2);
         Ok(())
     }
 
