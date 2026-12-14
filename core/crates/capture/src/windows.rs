@@ -264,19 +264,19 @@ pub fn output_changed(error: &anyhow::Error) -> bool {
         .is_some_and(|e| e.code() == DXGI_ERROR_ACCESS_LOST)
 }
 
-fn can_use_gdi(err: &anyhow::Error) -> bool {
+fn gdi_fallback(err: &anyhow::Error) -> Option<u32> {
     use windows::Win32::Foundation::E_NOINTERFACE;
-    err.downcast_ref::<windows::core::Error>().is_some_and(|e| {
-        matches!(
-            e.code(),
-            DXGI_ERROR_NOT_FOUND | DXGI_ERROR_UNSUPPORTED | E_NOINTERFACE
-        )
-    })
+    let code = err.downcast_ref::<windows::core::Error>()?.code();
+    matches!(
+        code,
+        DXGI_ERROR_NOT_FOUND | DXGI_ERROR_UNSUPPORTED | E_NOINTERFACE
+    )
+    .then_some(code.0 as u32)
 }
 
 pub(crate) enum Source {
     Dxgi(Box<DxgiSource>),
-    Gdi,
+    Gdi(u32),
 }
 
 impl Source {
@@ -284,19 +284,35 @@ impl Source {
         match DxgiSource::new() {
             Ok(source) => Ok(Self::Dxgi(Box::new(source))),
             // Never retry a denial, session change or lost access with another API.
-            Err(e) if can_use_gdi(&e) => {
+            Err(e) => {
+                let Some(reason) = gdi_fallback(&e) else {
+                    return Err(e);
+                };
                 gdi::dimensions()?;
-                Ok(Self::Gdi)
+                Ok(Self::Gdi(reason))
             }
-            Err(e) => Err(e),
+        }
+    }
+
+    fn dxgi_result(&self) -> u32 {
+        match self {
+            Self::Dxgi(_) => 0,
+            Self::Gdi(reason) => *reason,
         }
     }
 
     pub fn read(&mut self, force: bool) -> Result<Option<Pixels>> {
         match self {
             Self::Dxgi(source) => source.read(force),
-            Self::Gdi => gdi::read().map(Some),
+            Self::Gdi(_) => gdi::read().map(Some),
         }
+    }
+}
+
+impl Capture {
+    /// S_OK for DXGI, or the original HRESULT that required GDI fallback.
+    pub fn dxgi_result(&self) -> u32 {
+        self.source.dxgi_result()
     }
 }
 
@@ -495,9 +511,10 @@ mod tests {
     #[test]
     fn only_missing_or_unsupported_duplication_allows_gdi() {
         for code in [DXGI_ERROR_NOT_FOUND, DXGI_ERROR_UNSUPPORTED, E_NOINTERFACE] {
-            assert!(can_use_gdi(
-                &anyhow::Error::new(windows::core::Error::from_hresult(code)).context("DXGI")
-            ));
+            let error =
+                anyhow::Error::new(windows::core::Error::from_hresult(code)).context("DXGI");
+            let source = Source::Gdi(gdi_fallback(&error).unwrap());
+            assert_eq!(source.dxgi_result(), code.0 as u32);
         }
         for code in [
             E_ACCESSDENIED,
@@ -506,11 +523,27 @@ mod tests {
             DXGI_ERROR_SESSION_DISCONNECTED,
             DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
         ] {
-            assert!(!can_use_gdi(
-                &windows::core::Error::from_hresult(code).into()
-            ));
+            assert!(gdi_fallback(&windows::core::Error::from_hresult(code).into()).is_none());
         }
-        assert!(!can_use_gdi(&anyhow::anyhow!("unknown error")));
+        assert!(gdi_fallback(&anyhow::anyhow!("unknown error")).is_none());
+    }
+
+    #[test]
+    #[ignore = "reads the primary display of the active Windows console"]
+    fn gdi_primary_frame_with_simulated_dxgi_error() -> Result<()> {
+        let session = active_session()?;
+        let error = windows::core::Error::from_hresult(DXGI_ERROR_UNSUPPORTED);
+        let mut source = Capture {
+            source: Source::Gdi(gdi_fallback(&error.into()).context("expected GDI fallback")?),
+            frames: guard::Frames::new(session),
+        };
+        let (width, height) = gdi::dimensions()?;
+        let frame = source.capture(true)?.context("no GDI frame")?;
+        ensure!((frame.width, frame.height) == (width, height));
+        ensure!(frame.bgra.len() == pixel_bytes(width, height)?);
+        assert_eq!(source.dxgi_result(), DXGI_ERROR_UNSUPPORTED.0 as u32);
+        println!("GDI primary display: {width}x{height} (simulated DXGI_ERROR_UNSUPPORTED)");
+        Ok(())
     }
 
     #[test]
@@ -518,6 +551,7 @@ mod tests {
     fn dxgi_primary_frame() -> Result<()> {
         let (width, height) = dimensions()?;
         let mut source = Capture::new()?;
+        assert_eq!(source.dxgi_result(), 0);
         ensure!(matches!(source.source, Source::Dxgi(_)), "fell back to GDI");
         for _ in 0..20 {
             if let Some(frame) = source.capture(true)? {

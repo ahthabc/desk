@@ -198,6 +198,16 @@ class LocalDeviceCard extends StatelessWidget {
                     'locked' => '已锁屏',
                     _ => '桌面不可用',
                   }, style: const TextStyle(color: muted, fontSize: 13)),
+                if (device.dxgiResult case final int code
+                    when device.allowed &&
+                        device.online &&
+                        device.worker == 'ready')
+                  Text(
+                    code == 0
+                        ? '采集 · DXGI'
+                        : '采集 · GDI（DXGI 0x${code.toRadixString(16).toUpperCase().padLeft(8, '0')}）',
+                    style: const TextStyle(color: muted, fontSize: 13),
+                  ),
                 if (device.showMacPermissions) ...[
                   _permission('屏幕录制', device.macosScreenRecording),
                   _permission('辅助功能', device.macosAccessibility),

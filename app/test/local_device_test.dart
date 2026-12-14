@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:desk_app/desk_app.dart';
 import 'package:desk_app/desk_session.dart';
+import 'package:desk_app/local_device_card.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -53,6 +54,7 @@ class _Agent implements Process {
 
   void status({
     String worker = 'offline',
+    int? dxgiResult,
     bool? online,
     bool? screen,
     bool? ax,
@@ -65,6 +67,7 @@ class _Agent implements Process {
     'requestId': ?requestId,
     'connectedUsername': ?connected,
     'worker': worker,
+    'dxgiResult': ?dxgiResult,
     'macosScreenRecording': ?screen,
     'macosAccessibility': ?ax,
   });
@@ -123,6 +126,48 @@ void main() {
     await account.login(server, 'sam', 'pw');
     await tester.pump();
   }
+
+  testWidgets('capture backend follows live Windows frames only', (
+    tester,
+  ) async {
+    install(
+      (r) async => switch (r.url.path) {
+        '/api/auth/login' => reply(tokens),
+        '/api/client/register-device' => reply({
+          ..._receipt,
+          'state': 'active',
+        }),
+        _ => fail(r.url.path),
+      },
+    );
+    await login(tester);
+    local.allow(true);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ListenableBuilder(
+            listenable: local,
+            builder: (_, _) => LocalDeviceCard(device: local, onRetry: () {}),
+          ),
+        ),
+      ),
+    );
+    final helper = helpers.single;
+    helper.status(worker: 'ready');
+    await tester.pumpAndSettle();
+    expect(find.textContaining('采集 ·'), findsNothing);
+    helper.status(worker: 'ready', dxgiResult: 0);
+    await tester.pumpAndSettle();
+    expect(find.text('采集 · DXGI'), findsOneWidget);
+    helper.status(worker: 'ready', dxgiResult: 0x887a0004);
+    await tester.pumpAndSettle();
+    expect(find.text('采集 · GDI（DXGI 0x887A0004）'), findsOneWidget);
+    helper.status(worker: 'ready');
+    await tester.pumpAndSettle();
+    expect(find.textContaining('采集 ·'), findsNothing);
+    local.stop();
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets(
     'unattended is opt-in, survives refresh, requires a live matching identity and can be revoked',

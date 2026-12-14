@@ -175,6 +175,8 @@ impl Worker {
             epoch: msg.epoch,
             keyframe: frame.keyframe,
             video: frame.data,
+            #[cfg(windows)]
+            dxgi_result: Some(video.capture.dxgi_result()),
             ..Packet::new(Kind::Frame)
         }))
     }

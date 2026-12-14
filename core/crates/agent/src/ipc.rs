@@ -50,6 +50,9 @@ pub struct Packet {
     // From the signed permission, never supplied by the remote input stream.
     #[prost(bool, tag = "13")]
     pub control: bool,
+    // Windows only, local diagnostics. Missing on old workers or non-frame packets.
+    #[prost(uint32, optional, tag = "14")]
+    pub dxgi_result: Option<u32>,
 }
 
 impl Packet {

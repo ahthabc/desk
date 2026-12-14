@@ -27,6 +27,9 @@ pub struct Snapshot<'a> {
     #[cfg(windows)]
     #[serde(skip_serializing_if = "Option::is_none")]
     windows_session: Option<&'static str>,
+    #[cfg(windows)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dxgi_result: Option<u32>,
     macos_screen_recording: Option<bool>,
     macos_accessibility: Option<bool>,
 }
@@ -61,6 +64,8 @@ impl State {
 }
 
 struct Worker {
+    #[cfg(windows)]
+    dxgi_result: Option<u32>,
     desktop: Desktop,
     status: AgentStatus,
     first_probe: Option<watch::Sender<()>>,
@@ -190,6 +195,8 @@ impl Hub {
             #[cfg(windows)]
             windows_session: (s.allowed == Some(true) && s.can_activate())
                 .then(desk_capture::session_state),
+            #[cfg(windows)]
+            dxgi_result: s.worker.as_ref().and_then(|w| w.dxgi_result),
             worker: match &s.worker {
                 None => "offline",
                 Some(w) if w.status.desktop_available => "ready",
@@ -202,13 +209,22 @@ impl Hub {
     pub fn summary(&self, initial: &str) -> String {
         let s = self.snapshot(initial);
         let signal = if s.online { "online" } else { "offline" };
-        format!("state={} signal={signal} worker={}", s.state, s.worker)
+        let summary = format!("state={} signal={signal} worker={}", s.state, s.worker);
+        #[cfg(windows)]
+        let summary = match s.dxgi_result {
+            Some(0) => format!("{summary} capture=DXGI"),
+            Some(code) => format!("{summary} capture=GDI dxgi_hresult=0x{code:08X}"),
+            None => format!("{summary} capture=none"),
+        };
+        summary
     }
     fn attach(&self, session: u64) -> Result<mpsc::Receiver<Packet>> {
         let mut s = self.0.lock().unwrap();
         ensure!(s.can_activate() && s.worker.is_none());
         let (commands, rx) = mpsc::channel(128);
         s.worker = Some(Worker {
+            #[cfg(windows)]
+            dxgi_result: None,
             desktop: Desktop {
                 session,
                 worker: rand::random(),
@@ -264,6 +280,10 @@ impl Hub {
                     && !status.desktop_available
                     && status.unavailable_reason() == Reason::DesktopUnavailable;
                 w.status = status;
+                #[cfg(windows)]
+                if !w.status.desktop_available {
+                    w.dxgi_result = None;
+                }
                 // 只有首次探测主屏失败时继续等待。锁屏、权限不足等立即返回。
                 // 结束探测或移除 worker 都会关闭通道，唤醒等待者。
                 if !w.display_pending {
@@ -280,6 +300,10 @@ impl Hub {
                     && w.status.desktop_available
                 {
                     w.approved_frame |= msg.keyframe;
+                    #[cfg(windows)]
+                    {
+                        w.dxgi_result = msg.dxgi_result;
+                    }
                     // 若 IPC 后端丢失了参考帧，必须跳过所有后续差分帧，直到新关键帧入队。
                     if !w.force || msg.keyframe {
                         w.force = !w.frames.as_ref().is_some_and(|tx| {
@@ -557,6 +581,10 @@ impl Backend for Hub {
                 Packet::new(Kind::Stop)
             }
         };
+        #[cfg(windows)]
+        if matches!(pkt.kind(), Kind::Start | Kind::Pause | Kind::Stop) {
+            w.dxgi_result = None;
+        }
         pkt.session = w.run.unwrap_or_default();
         pkt.epoch = w.epoch.unwrap_or_default();
         // 始终保留 Pause/Stop 的位置。拥塞时让会话结束并清理原生资源。
@@ -852,6 +880,52 @@ mod tests {
         hub.configure(false, false, None);
         hub.signal(Some(DeviceState::Active));
         assert!(!hub.enabled());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn backend_tracks_only_current_frames_and_clears_on_pause_or_stop() -> Result<()> {
+        let hub = Hub::default();
+        hub.signal(Some(DeviceState::Active));
+        let mut rx = hub.attach(7)?;
+        hub.receive(ready())?;
+        let desktop = hub.desktop().unwrap();
+        hub.command(start_as(desktop, 1, "alice"))?;
+        let mut frame = Packet {
+            session: rx.try_recv()?.session,
+            epoch: 1,
+            video: vec![1],
+            keyframe: true,
+            ..Packet::new(Kind::Frame)
+        };
+        let summary = || hub.summary("active");
+        hub.receive(frame.clone())?;
+        assert!(summary().contains("capture=none"));
+        frame.dxgi_result = Some(0);
+        hub.receive(frame.clone())?;
+        assert!(summary().contains("capture=DXGI"));
+        assert_eq!(
+            serde_json::to_value(hub.snapshot("active"))?["dxgiResult"],
+            0
+        );
+        hub.command(Command::Pause)?;
+        assert!(summary().contains("capture=none"));
+        hub.command(start_as(desktop, 2, "alice"))?;
+        hub.receive(frame.clone())?;
+        assert!(summary().contains("capture=none"));
+        frame.epoch = 2;
+        frame.dxgi_result = Some(0x887a0004);
+        hub.receive(frame.clone())?;
+        assert!(summary().contains("capture=GDI dxgi_hresult=0x887A0004"));
+        hub.command(Command::Stop)?;
+        hub.receive(frame)?;
+        assert!(summary().contains("capture=none"));
+        assert!(
+            serde_json::to_value(hub.snapshot("active"))?
+                .get("dxgiResult")
+                .is_none()
+        );
         Ok(())
     }
 

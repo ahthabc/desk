@@ -1,10 +1,12 @@
 """Run the Flutter UI against disposable desk-server and synthetic desktops.
 
 python -B app/tool/test_widget_session.py (Windows/macOS/Linux, OpenSSL 1.1.1+).
+Pass --matrix NEW_ROOT OLD_ROOT to exercise five prebuilt combinations and a SQLite upgrade.
 No installed app, keychain, administrator privileges or real desktop required.
 """
+import argparse
 import base64
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import hmac
 import http.client
 import json
@@ -13,6 +15,7 @@ from pathlib import Path
 import secrets
 import shutil
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -23,6 +26,9 @@ ROOT = Path(__file__).resolve().parents[2]
 HOST = "127.0.0.1"
 FLUTTER = shutil.which("flutter") or "flutter"
 SERVER = "desk-server.exe" if os.name == "nt" else "desk-server"
+AGENT = "desk-agent.exe" if os.name == "nt" else "desk-agent"
+DESKTOP = Path("examples") / ("desktop.exe" if os.name == "nt" else "desktop")
+LIBRARY = {"darwin": "libdesk_ffi.dylib", "win32": "desk_ffi.dll"}.get(sys.platform, "libdesk_ffi.so")
 
 
 def totp(secret):
@@ -61,7 +67,23 @@ def start(stack, command):
     return process
 
 
-def exercise(work, target, stack):
+def serve(stack, work, server, port):
+    process = start(stack, [server, "serve", "-config", work / "config.yaml"])
+    context = ssl.create_default_context(cafile=str(work / "cert.pem"))
+    for _ in range(100):
+        try:
+            with context.wrap_socket(socket.create_connection((HOST, port), timeout=1), server_hostname=HOST):
+                return context
+        except ConnectionRefusedError:
+            if process.poll() is not None:
+                raise RuntimeError("desk-server failed to start")
+            time.sleep(0.05)
+    raise RuntimeError("desk-server readiness timed out")
+
+
+def exercise(work, target, stack, *, server=None, app=ROOT / "app", desktop=None):
+    server = server or work / SERVER
+    desktop = desktop or target / DESKTOP
     cert = certificate(work)
     password = secrets.token_hex(16)
     with socket.socket() as listener, socket.socket(type=socket.SOCK_DGRAM) as udp:
@@ -78,19 +100,9 @@ def exercise(work, target, stack):
             "tls": {"cert": str(work / "cert.pem"), "key": str(work / "key.pem")},
             "relays": [{"address": relay, "secret": secrets.token_hex(16)}],
         }))
-        server = work / SERVER
         subprocess.run([server, "admin", "init", "-config", config],
                        input=(password + "\n").encode(), check=True, stdout=subprocess.DEVNULL)
-    process = start(stack, [server, "serve", "-config", config])
-    context = ssl.create_default_context(cafile=str(work / "cert.pem"))
-    for _ in range(100):
-        try:
-            with context.wrap_socket(socket.create_connection((HOST, port), timeout=1), server_hostname=HOST):
-                break
-        except ConnectionRefusedError:
-            if process.poll() is not None:
-                raise RuntimeError("desk-server failed to start")
-            time.sleep(0.05)
+    context = serve(stack, work, server, port)
 
     def post(path, body, token=""):
         conn = http.client.HTTPSConnection(HOST, port, context=context, timeout=5)
@@ -128,7 +140,7 @@ def exercise(work, target, stack):
             post("admin/policies", {"name": mode, "subjectType": "user", "subjectId": user["id"],
                                     "targetType": "device", "targetId": device["deviceId"],
                                     "permission": "view" if mode == "view" else "control"}, admin)
-        agent = start(stack, [target / "examples" / ("desktop.exe" if os.name == "nt" else "desktop"), "agent"])
+        agent = start(stack, [desktop, "agent"])
         if mode != "hidden":
             agents[mode] = agent
         payload = {"origin": origin, "cert": cert, "mode": mode, "seed": seed,
@@ -141,11 +153,10 @@ def exercise(work, target, stack):
         if agent.stdout.readline() != b"READY\n":
             raise RuntimeError(f"{mode} agent failed to start")
 
-    library = {"darwin": "libdesk_ffi.dylib", "win32": "desk_ffi.dll"}.get(sys.platform, "libdesk_ffi.so")
     env = dict(os.environ, SSL_CERT_FILE=str(work / "cert.pem"), SSL_CERT_DIR="",
-               DESK_TEST_AGENT=str(target / ("desk-agent.exe" if os.name == "nt" else "desk-agent")),
+               DESK_TEST_AGENT=str(target / AGENT),
                DESK_TEST_SYNC=str(work),
-               DESK_TEST_LIB=str(target / library), DESK_TEST_ORIGIN=origin,
+               DESK_TEST_LIB=str(target / LIBRARY), DESK_TEST_ORIGIN=origin,
                DESK_TEST_HIDDEN=hidden, DESK_TEST_PASSWORD=user_password, DESK_TEST_PYTHON=sys.executable)
     def check_inventory(online, allowed, device_id=None):
         deadline = time.monotonic() + 35
@@ -172,7 +183,7 @@ def exercise(work, target, stack):
 
     test = stack.enter_context(subprocess.Popen(
         [FLUTTER, "test", "--no-pub", "--reporter", "expanded", "test/widget_session.dart"],
-        cwd=ROOT / "app", env=env))
+        cwd=app, env=env))
     stack.callback(test.kill)
     local_id = None
     for step in ("registered", "enabled", "disabled"):
@@ -190,7 +201,68 @@ def exercise(work, target, stack):
         print(f"{mode} OK")
 
 
+def check_upgrade(work, server):
+    """Use only the final disposable old-server database. Never print row contents."""
+    path = work / "data/desk.db"
+    flags = {"devices": "secure_desktop_access", "sessions": "secure_desktop"}
+    before = {}
+    with closing(sqlite3.connect(path)) as db:
+        for table, flag in flags.items():
+            cursor = db.execute(f"SELECT * FROM {table} ORDER BY id")
+            columns = [item[0] for item in cursor.description]
+            rows = cursor.fetchall()
+            if not rows or flag in columns:
+                raise RuntimeError(f"expected populated pre-upgrade {table}")
+            before[table] = columns, rows
+    port = int(json.loads((work / "config.yaml").read_text())["listen"].split(":")[-1])
+    with ExitStack() as stack:
+        serve(stack, work, server, port)
+    with closing(sqlite3.connect(path)) as db:
+        for table, flag in flags.items():
+            columns, rows = before[table]
+            fields = ", ".join(f'"{column}"' for column in columns)
+            if db.execute(f"SELECT {fields} FROM {table} ORDER BY id").fetchall() != rows:
+                raise RuntimeError(f"upgrade changed original {table} values")
+            if db.execute(f"SELECT 1 FROM {table} WHERE {flag} IS NOT 0 LIMIT 1").fetchone():
+                raise RuntimeError(f"upgrade did not disable {table}.{flag}")
+            print(f"upgrade {table} OK ({len(rows)} rows, {flag}=0)")
+
+
+def matrix(new, old):
+    """Keep Flutter, its local helper and FFI together. Each case gets a fresh DB."""
+    new, old = new.resolve(), old.resolve()
+    if new == old:
+        raise ValueError("matrix requires two separate builds")
+    for root in (new, old):
+        target = root / "core/target/debug"
+        for path in [root / "server" / SERVER, root / "app/test/widget_session.dart",
+                     target / AGENT, target / LIBRARY, target / DESKTOP]:
+            if not path.is_file():
+                raise FileNotFoundError(f"missing matrix input: {path}")
+    cases = [(new, new, new), (new, old, new), (new, new, old),
+             (old, new, new), (old, old, new)]
+    for server, controller, device in cases:
+        print(f"server={server} controller={controller} device={device}", flush=True)
+        with tempfile.TemporaryDirectory(prefix="desk-widget-") as directory:
+            work = Path(directory).resolve()
+            with ExitStack() as stack:
+                exercise(work, controller / "core/target/debug", stack,
+                         server=server / "server" / SERVER, app=controller / "app",
+                         desktop=device / "core/target/debug" / DESKTOP)
+            if server == old and controller == old:
+                check_upgrade(work, new / "server" / SERVER)
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--matrix", nargs=2, type=Path, metavar=("NEW_ROOT", "OLD_ROOT"),
+                        help="use prebuilt server, app and core/target/debug in each tree")
+    args = parser.parse_args()
+    if args.matrix:
+        try:
+            return matrix(*args.matrix)
+        except (FileNotFoundError, ValueError) as e:
+            parser.error(str(e))
     with tempfile.TemporaryDirectory(prefix="desk-widget-") as directory, ExitStack() as stack:
         work = Path(directory).resolve()
         subprocess.run([FLUTTER, "pub", "get", "--enforce-lockfile"], cwd=ROOT / "app", check=True)

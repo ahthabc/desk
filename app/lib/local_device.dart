@@ -46,6 +46,7 @@ class LocalDevice extends ChangeNotifier {
   Timer? _ack, _retry;
   bool unattended = false;
   String? modeError, connectedUsername, windowsSession;
+  int? dxgiResult;
   String name = '', id = '', state = '', worker = '';
   String? error;
   bool online = false, allowed = false;
@@ -225,6 +226,7 @@ class LocalDevice extends ChangeNotifier {
         final nextState = _field(status, 'state');
         final nextWorker = _field(status, 'worker');
         final windows = status['windowsSession'] as String?;
+        final dxgi = status['dxgiResult'] as int?;
         final nextAllowed = status['allowed'] as bool;
         final nextOnline = status['online'] as bool;
         // Older helpers and workers that have not checked yet report no value.
@@ -252,6 +254,7 @@ class LocalDevice extends ChangeNotifier {
             unattended == nextUnattended &&
             worker == nextWorker &&
             windowsSession == windows &&
+            dxgiResult == dxgi &&
             macosScreenRecording == screen &&
             macosAccessibility == accessibility &&
             allowed == nextAllowed &&
@@ -261,6 +264,7 @@ class LocalDevice extends ChangeNotifier {
         state = nextState;
         worker = nextWorker;
         windowsSession = windows;
+        dxgiResult = dxgi;
         macosScreenRecording = screen;
         macosAccessibility = accessibility;
         online = nextOnline;
@@ -439,6 +443,7 @@ class LocalDevice extends ChangeNotifier {
     online = allowed = false;
     worker = '';
     windowsSession = null;
+    dxgiResult = null;
     macosScreenRecording = macosAccessibility = null;
     _events?.cancel().ignore();
     _events = null;

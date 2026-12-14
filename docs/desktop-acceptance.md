@@ -63,9 +63,11 @@ Mac 回环联测使用合成桌面。Windows 目标交叉检查只验证编译�
 - 用 `app/tool/test_widget_session.py` 的回环流程切换版本。按服务端、主控、合成设备端的顺序，新新新、新旧新、新新旧、旧新新、旧旧新五组均通过。检查了设备登记、仅查看、暂停、桌面切换、直连和中继。
 - 旧版生成的临时 SQLite 库由新版服务端启动迁移。逐列比对原有字段，6 条设备、4 条会话记录一致。新增的 `devices.secure_desktop_access` 和 `sessions.secure_desktop` 均为 0。
 
-2026-12-14 在 `ef3e1c7` 上重跑版本交叉。该提交让设备端拒绝未指定桌面或仅查看的安全桌面票据，并改动了主控界面。新旧组件分别由 `ef3e1c7` 和 `5a0af24` 的源码构建，主控包含 Flutter 界面、原生库和设备助手，设备端为合成桌面。新新新、新旧新、新新旧、旧新新、旧旧新五组均通过设备登记、仅查看、暂停、桌面切换和中继。服务端代码自 `a178786` 起未变，未重做数据库迁移比对。Mac 主控开发包已用 `ef3e1c7` 重新构建。
+**Mac 复测**。主控界面改动来自 `e578453`，`ef3e1c7` 收紧了设备端对安全桌面票据的校验，拒绝未指定桌面或仅查看的票据。新旧组件分别由 `ef3e1c7` 和 `5a0af24` 的源码构建，主控包含 Flutter 界面、原生库和设备助手，设备端为合成桌面。五组均通过设备登记、仅查看、暂停、桌面切换和中继。服务端代码自 `a178786` 起未变，这轮 Mac 复测沿用上轮迁移结果。Mac 主控开发包已用 `ef3e1c7` 重新构建。
 
-Windows x64 MSI 和 SHA-256 待构建机生成。第 4.1 至 4.8 节的 Windows 实机结果均待记录，尤其要验证控制台身份戳、管道关闭后的 worker 退出、断开锁屏和无显示器场景。预检没有采集真实 Windows 画面或发送键鼠输入。
+**Windows 10 x64 复测**。从 `ef3e1c7` 和 `5a0af24` 分别构建服务端、主控和合成设备端，用本轮新增的 [五组交叉测试脚本](windows-secure-desktop-acceptance.md#481-复现五组基础连接)跑完上述五种组合。每组的登记、直连、仅查看、暂停、桌面切换、中继和退出均通过。第五组结束后由 `ef3e1c7` 服务端迁移 `5a0af24` 的临时 SQLite 库。6 条设备、4 条会话的原字段逐列一致，新增的 `devices.secure_desktop_access` 和 `sessions.secure_desktop` 全部为 0。
+
+交叉测试没有采集真实 Windows 桌面或发送实体键鼠输入。另从本轮诊断代码构建了未签名的 Windows x64 开发 MSI，WiX 解包后载荷哈希比对通过。WiX 反编译时提示 `WIX1060`，将 `Wix4ServiceConfig` 按自定义表读取。安装包哈希及实机进度见[验收清单](windows-secure-desktop-acceptance.md)，仍需验证安装后的服务恢复、worker 启动、管道关闭后的退出、断开锁屏和无显示器场景。
 
 ### Windows 多桌面补充验收
 
@@ -186,7 +188,9 @@ Windows x64 MSI 和 SHA-256 待构建机生成。第 4.1 至 4.8 节的 Windows 
 
 登录后，`POST /api/client/register-device` 返回 404，客户端回退到 `POST /api/device/enroll` 并收到 200。Windows 信令先上线，随后设备状态从待审批变为已启用。手动和定时刷新 `GET /api/client/devices` 均返回 200。初次刷新可访问设备为 0 台，18:29:42 开始返回 2 台在线设备，其中 1 台 Mac。Windows 重启客户端后自动恢复登录，信令重新上线，允许远控开关恢复关闭，Mac 仍显示在线。首次尝试连接 Mac 时界面显示 `CONNECT_FAILED`，未验证跨机画面和输入。
 
-18:32:20 用独立诊断版复测。签票成功，控制端建立 WSS 并收到接受握手的响应。Windows 对 5 个 IPv4 和 3 个 IPv6 候选地址尝试直连，5 秒内未完成 QUIC 握手。签票响应的 `relayAddr` 为空，无法回退到中继。约 22 秒和 25 秒后的两次重试均收到 `DEVICE_BUSY`，符合被控端 30 秒的握手预留期。尚不能确定直连失败的原因。下一轮按[部署 UDP 回显与中继](../README.md#部署-udp-回显与中继)配置服务端，确认新票据携带可达的中继地址，再核对 UDP 回显、绑定、连接路径和首帧。
+18:32:20 用独立诊断版复测。签票成功，控制端建立 WSS 并收到接受握手的响应。Windows 对 5 个 IPv4 和 3 个 IPv6 候选地址尝试直连，5 秒内未完成 QUIC 握手。该次签票响应的 `relayAddr` 为空，无法回退到中继。约 22 秒和 25 秒后的两次重试均收到 `DEVICE_BUSY`，符合被控端 30 秒的握手预留期。尚不能确定直连失败的原因。
+
+12 月 14 日的 [Windows 到 Mac 实测](#macos-外网实测与-windows-主控复测)已观察到中继画面和鼠标反馈。后续按当次签票和实际路径判定，若缺少中继地址再核对[部署配置](../README.md#部署-udp-回显与中继)。本机 IPv6 回环失败单独跟踪，不据此判断 IPv4 或跨机中继不可用。
 
 ### Windows 免安装版升级复测（2026-12-14）
 
@@ -196,15 +200,18 @@ Windows x64 MSI 和 SHA-256 待构建机生成。第 4.1 至 4.8 节的 Windows 
 
 ### DXGI 双显卡复测
 
-在已解锁的活动控制台，从 `core/` 执行以下命令。测试只在显式指定时读取主屏，在内存中检查尺寸和 BGRA 长度，不保存或发送画面。
+在已解锁的活动控制台，从 `core/` 执行以下命令。测试只在显式指定时读取主屏，在内存中检查尺寸和 BGRA 长度，不保存或发送画面。第二条命令仅供诊断版使用，它模拟 DXGI 不受支持，在相同的会话检查下读取真实 GDI 帧。它不改变客户端的后端选择，也不能证明该显卡会自动回退。
 
 ```powershell
 cargo test --locked -p desk-capture dxgi_primary_frame -- --ignored --nocapture
+cargo test --locked -p desk-capture gdi_primary_frame_with_simulated_dxgi_error -- --ignored --nocapture
 ```
 
 修复前，NVIDIA GeForce RTX 3050 Laptop GPU 能创建 D3D11 设备，但 `DuplicateOutput` 返回 `DXGI_ERROR_UNSUPPORTED`（`0x887A0004`）。独立 C++ 探针复现了问题。仅改变适配器枚举顺序无效。导出值为 0 的 `NvOptimusEnablement` 后，主屏由 AMD Radeon Graphics 提供，桌面复制成功。参见[微软的混合显卡说明](https://learn.microsoft.com/en-us/troubleshoot/windows-client/shell-experience/error-when-dda-capable-app-is-against-gpu)。
 
 本地 MSVC 构建已加入该导出。清除临时显卡偏好后，Debug 和 Release 均取得 1920×1080 主屏帧。另在内存中重建采集器 3 次、编码并解码 9 个 VP9 关键帧，尺寸均正确。设备端回归测试检查 EXE 导出值。重新生成的开发 MSI 解包后，设备端哈希与本地 Release 一致，且包含该导出。尚未验证其他双显卡组合或安装后的服务进程。
+
+2026-12-14，Windows 10 x64（19045）上两项单帧测试均通过。默认路径使用 DXGI，模拟 `DXGI_ERROR_UNSUPPORTED`（`0x887A0004`）后使用 GDI，两项均取得 1920×1080 主屏帧。自动化测试覆盖回退原因码、旧帧隔离、暂停和停止清理，以及便携版卡片的状态更新。仍需在驱动自然触发回退的设备上复测，并取样安装后的服务。按[采集后端检查](windows-secure-desktop-acceptance.md#441-确认实际采集后端)记录连接前、共享中和断开后的 `capture` 字段，回退时附上 `dxgi_hresult`。
 
 当前控制台有用户活动，输入探针在发送前退出。未测试真实键鼠、UAC、锁屏、注销和切换用户。上述合成场景不能代替这些实测。
 
