@@ -6,6 +6,7 @@ import 'package:desk_app/desk_app.dart';
 import 'package:desk_app/desk_session.dart';
 import 'package:desk_app/local_device_card.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -522,6 +523,28 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('屏幕录制 · 已授权'), findsOneWidget);
       expect(find.text('辅助功能 · 未授权'), findsOneWidget);
+      // A missing permission opens its own pane in System Settings.
+      final opened = <Object?>[];
+      const settings = MethodChannel('desk/permissions');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(settings, (
+        call,
+      ) async {
+        expect(call.method, 'open');
+        opened.add(call.arguments);
+        return null;
+      });
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          settings,
+          null,
+        ),
+      );
+      await tester.tap(find.text('屏幕录制 · 已授权'));
+      await tester.pump();
+      expect(opened, isEmpty);
+      await tester.tap(find.text('辅助功能 · 未授权'));
+      await tester.pump();
+      expect(opened, ['accessibility']);
       helper.status(
         worker: 'REASON_PERMISSION_NOT_GRANTED',
         screen: false,
@@ -530,6 +553,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('屏幕录制 · 未授权'), findsOneWidget);
       expect(find.text('辅助功能 · 已授权'), findsOneWidget);
+      await tester.tap(find.text('屏幕录制 · 未授权'));
+      await tester.pump();
+      expect(opened, ['accessibility', 'screenRecording']);
       helper.status(worker: 'ready', screen: true, ax: true);
       await tester.pumpAndSettle();
       expect(find.text('屏幕录制 · 已授权'), findsOneWidget);

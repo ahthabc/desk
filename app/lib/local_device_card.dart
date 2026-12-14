@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'design.dart';
@@ -49,6 +50,8 @@ class LocalDeviceCard extends StatelessWidget {
           'starting' => '正在检测本机桌面…',
           'display_pending' => '暂时无法读取主显示器尺寸，正在自动重试。请检查显示器连接和显示设置。',
           'offline' || 'REASON_NO_ACTIVE_SESSION' => '正在等待本地桌面，请确认当前用户已在本机登录。',
+          'REASON_PERMISSION_NOT_GRANTED' when device.showMacPermissions =>
+            '点击上方未授权的项目，在系统设置中打开权限。如已开启，请重启客户端。',
           'REASON_PERMISSION_NOT_GRANTED' =>
             '请在「系统设置 → 隐私与安全性」中补齐权限。如已开启，请重启客户端。',
           'REASON_UNSUPPORTED_ENVIRONMENT' => '当前桌面环境不支持远程控制。',
@@ -59,13 +62,15 @@ class LocalDeviceCard extends StatelessWidget {
     }
   }
 
-  Widget _permission(String label, bool? granted) {
+  static const _settings = OptionalMethodChannel('desk/permissions');
+
+  Widget _permission(String label, bool? granted, String pane) {
     final (text, color) = switch (granted) {
       true => ('已授权', ocean),
       false => ('未授权', const Color(0xff894018)),
       null => ('未检测', muted),
     };
-    return DecoratedBox(
+    final chip = DecoratedBox(
       decoration: BoxDecoration(
         color: color.withValues(alpha: 0.08),
         borderRadius: BorderRadius.circular(6),
@@ -79,6 +84,18 @@ class LocalDeviceCard extends StatelessWidget {
             fontSize: 12,
             fontWeight: FontWeight.w500,
           ),
+        ),
+      ),
+    );
+    if (granted != false) return chip;
+    // Only the user can grant it. Take them to the exact pane.
+    return Tooltip(
+      message: '打开系统设置中的「$label」',
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          onTap: () => _settings.invokeMethod<void>('open', pane).ignore(),
+          child: chip,
         ),
       ),
     );
@@ -209,8 +226,16 @@ class LocalDeviceCard extends StatelessWidget {
                     style: const TextStyle(color: muted, fontSize: 13),
                   ),
                 if (device.showMacPermissions) ...[
-                  _permission('屏幕录制', device.macosScreenRecording),
-                  _permission('辅助功能', device.macosAccessibility),
+                  _permission(
+                    '屏幕录制',
+                    device.macosScreenRecording,
+                    'screenRecording',
+                  ),
+                  _permission(
+                    '辅助功能',
+                    device.macosAccessibility,
+                    'accessibility',
+                  ),
                 ],
               ],
             ),

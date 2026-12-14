@@ -26,6 +26,19 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
 
     RegisterGeneratedPlugins(registry: flutterViewController)
     DeskTexturePlugin.register(with: flutterViewController.registrar(forPlugin: "DeskTexture"))
+    // Only the user can grant these. Open the exact Privacy pane for them.
+    let permissions = FlutterMethodChannel(
+      name: "desk/permissions", binaryMessenger: flutterViewController.engine.binaryMessenger)
+    permissions.setMethodCallHandler { call, result in
+      let panes = ["screenRecording": "Privacy_ScreenCapture", "accessibility": "Privacy_Accessibility"]
+      guard call.method == "open", let name = call.arguments as? String, let pane = panes[name],
+        let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane)
+      else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      result(NSWorkspace.shared.open(url))
+    }
     let startup = FlutterMethodChannel(
       name: "desk/login-startup", binaryMessenger: flutterViewController.engine.binaryMessenger)
     startup.setMethodCallHandler { call, result in
