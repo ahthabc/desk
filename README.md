@@ -102,6 +102,8 @@ server/bin/desk-server serve -config /etc/desk/desk.yaml
 
 会话的授权撤销时间 `revokedAtMs` 和实际结束时间 `endedAtMs` 独立记录。后者缺失时，服务尚未得到终止时间。若 `endEstimated` 为真，时间为服务端估计值，设备补报后可修正。授权已撤销的会话不会通过重连恢复。
 
+Windows 设备在线时，为什么主控仍显示「等待 Windows 桌面」？参见 [RustDesk 与 Desk 的锁屏远控体验对照](docs/rustdesk-windows-remote-access.md)，了解连接授权、Windows 登录状态和桌面选择如何影响主控画面。
+
 ## 部署 UDP 回显与中继
 
 仅需局域网直连可保留上面的控制面配置。要在同一进程提供中继，替换 `roles` 并增加以下配置。用客户端可达的 UDP 地址替换域名，用 `openssl rand -hex 32` 的随机输出替换占位值。配置文件须保密。
