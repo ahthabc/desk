@@ -1,6 +1,7 @@
 //! Input for an authorized CONTROL worker. Authorization and epoch checks
 //! precede this API. Never release keys that this instance did not press.
 use anyhow::{Context, Result, ensure};
+use desk_capture::Scope;
 use desk_proto::v1::{InputEvent, input_event::Event};
 
 mod keys;
@@ -92,14 +93,18 @@ impl Held {
 }
 
 pub struct Input {
+    scope: Scope,
     session: u64,
     device: platform::Device,
     held: Held,
 }
 impl Input {
-    pub fn new() -> Result<Self> {
-        let session = desk_capture::active_session()?;
+    /// The keys belong to one desktop: the login worker's session, or the one secure
+    /// desktop the secure worker is attached to (secure desktop design 3.4).
+    pub fn new(scope: Scope) -> Result<Self> {
+        let session = desk_capture::active_session(scope)?;
         Ok(Self {
+            scope,
             session,
             device: platform::Device::new()?,
             held: Held::default(),
@@ -108,7 +113,7 @@ impl Input {
     pub fn apply(&mut self, event: &InputEvent) -> Result<()> {
         let action = parse(event)?;
         ensure!(
-            desk_capture::active_session()? == self.session,
+            desk_capture::active_session(self.scope)? == self.session,
             "desktop changed"
         );
         self.held
@@ -116,9 +121,10 @@ impl Input {
     }
     pub fn release_all(&mut self) {
         self.held.release(|action, held| {
-            // Never target a login screen, a secure desktop, or another user.
+            // Never release onto another desktop: a login screen, a secure desktop the
+            // login worker has no business on, or another user's session.
             ensure!(
-                desk_capture::active_session()? == self.session,
+                desk_capture::active_session(self.scope)? == self.session,
                 "desktop changed"
             );
             self.device.send(action, held)

@@ -1,10 +1,12 @@
-//! LocalSystem 只在设备启用后为选定的活动会话启动一个普通用户 worker。
+//! LocalSystem 只在设备启用后为选定的活动会话启动一个普通用户 worker。Windows 的
+//! 锁屏、登录界面和 UAC 提示位于 `Winlogon` 桌面，用户进程无法进入，设备开启安全桌面
+//! 访问且有带许可的会话时，服务另起一个 LocalSystem 的安全 worker 跟随输入桌面。
 //! 命名管道只接受本服务持有进程句柄的那个 worker，拒绝网络客户端。
 pub mod display;
 use crate::{
     bridge::{
-        Hub,
-        windows_targets::{ConsoleTarget, with_logon_screen},
+        Hub, SecureTarget,
+        windows_targets::{ConsoleTarget, Target},
     },
     storage::Store,
     supervise, worker,
@@ -210,10 +212,58 @@ pub async fn confirm() -> Result<bool> {
 }
 
 const PIPE: &str = r"\\.\pipe\DeskAgent.Worker";
-fn start_worker(sid: u32) -> Result<(u32, OwnedHandle)> {
+const SECURE_PIPE: &str = r"\\.\pipe\DeskAgent.Secure";
+
+/// The privileges the launches need: CreateProcessAsUserW asks for two of them and
+/// moving a token into the console session for SeTcbPrivilege (design 3.2). LocalSystem
+/// holds them, but a host may start them disabled, which would fail every launch.
+/// Enabling them again is harmless.
+fn may_launch() -> Result<()> {
+    let mut own = null_mut();
+    unsafe {
+        check(OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES,
+            &mut own,
+        ))?;
+    }
+    let own = unsafe { OwnedHandle::from_raw_handle(own) };
+    for name in [
+        SE_ASSIGNPRIMARYTOKEN_NAME,
+        SE_INCREASE_QUOTA_NAME,
+        SE_TCB_NAME,
+    ] {
+        let mut luid = LUID::default();
+        unsafe {
+            check(LookupPrivilegeValueW(null(), name, &mut luid))?;
+        }
+        let state = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        // A privilege the service does not hold stays off. The launch then reports it.
+        unsafe {
+            AdjustTokenPrivileges(own.as_raw_handle(), 0, &state, 0, null_mut(), null_mut());
+        }
+    }
+    Ok(())
+}
+
+/// Start this program on a desktop as the logon of `token`, with the environment block
+/// built for `environment` (the system's when none).
+fn launch(
+    token: &OwnedHandle,
+    environment: Option<HANDLE>,
+    desktop: &str,
+    command: &str,
+    quiet: bool,
+) -> Result<(u32, OwnedHandle)> {
     let exe = wide(std::env::current_exe()?);
-    let mut desktop = wide(r"winsta0\default");
-    let mut command = wide("desk-agent worker");
+    let mut desktop = wide(desktop);
+    let mut command = wide(command);
     let startup = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as _,
         lpDesktop: desktop.as_mut_ptr(),
@@ -221,19 +271,25 @@ fn start_worker(sid: u32) -> Result<(u32, OwnedHandle)> {
     };
     let mut proc = PROCESS_INFORMATION::default();
     unsafe {
-        let mut user = null_mut();
-        check(WTSQueryUserToken(sid, &mut user))?;
-        let user = OwnedHandle::from_raw_handle(user);
         let mut env = null_mut();
-        check(CreateEnvironmentBlock(&mut env, user.as_raw_handle(), 0))?;
+        check(CreateEnvironmentBlock(
+            &mut env,
+            environment.unwrap_or_default(),
+            0,
+        ))?;
+        // The secure worker serves a desktop that no console window of ours may cover.
+        let mut flags = CREATE_UNICODE_ENVIRONMENT;
+        if quiet {
+            flags |= CREATE_NO_WINDOW;
+        }
         let result = check(CreateProcessAsUserW(
-            user.as_raw_handle(),
+            token.as_raw_handle(),
             exe.as_ptr(),
             command.as_mut_ptr(),
             null(),
             null(),
             0,
-            CREATE_UNICODE_ENVIRONMENT,
+            flags,
             env,
             null(),
             &startup,
@@ -246,6 +302,115 @@ fn start_worker(sid: u32) -> Result<(u32, OwnedHandle)> {
             proc.dwProcessId,
             OwnedHandle::from_raw_handle(proc.hProcess),
         ))
+    }
+}
+
+fn start_worker(sid: u32) -> Result<(u32, OwnedHandle)> {
+    unsafe {
+        let mut user = null_mut();
+        check(WTSQueryUserToken(sid, &mut user))?;
+        let user = OwnedHandle::from_raw_handle(user);
+        launch(
+            &user,
+            Some(user.as_raw_handle()),
+            r"winsta0\default",
+            "desk-agent worker",
+            false,
+        )
+    }
+}
+
+/// Start the secure worker for the console (secure desktop design 3.2): the service's own
+/// LocalSystem token, moved into the console session and cut back to the one privilege a
+/// desktop needs. It opens on `Winlogon` and never touches `Default`.
+fn start_secure_worker(target: SecureTarget) -> Result<(u32, OwnedHandle)> {
+    may_launch()?;
+    unsafe {
+        let mut own = null_mut();
+        check(OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_DUPLICATE,
+            &mut own,
+        ))?;
+        let own = OwnedHandle::from_raw_handle(own);
+        let mut token = null_mut();
+        check(DuplicateTokenEx(
+            own.as_raw_handle(),
+            // What CreateProcessAsUserW demands of the handle, and what is changed below.
+            TOKEN_ASSIGN_PRIMARY
+                | TOKEN_DUPLICATE
+                | TOKEN_QUERY
+                | TOKEN_ADJUST_PRIVILEGES
+                | TOKEN_ADJUST_SESSIONID,
+            null(),
+            SecurityIdentification,
+            TokenPrimary,
+            &mut token,
+        ))?;
+        let token = OwnedHandle::from_raw_handle(token);
+        let session = target.number;
+        check(SetTokenInformation(
+            token.as_raw_handle(),
+            TokenSessionId,
+            (&session as *const u32).cast(),
+            size_of::<u32>() as u32,
+        ))?;
+        // Winlogon is reached by identity and by its desktop ACL, not by any privilege.
+        check(AdjustTokenPrivileges(
+            token.as_raw_handle(),
+            1,
+            null(),
+            0,
+            null_mut(),
+            null_mut(),
+        ))?;
+        let mut luid = LUID::default();
+        check(LookupPrivilegeValueW(
+            null(),
+            SE_CHANGE_NOTIFY_NAME,
+            &mut luid,
+        ))?;
+        let keep = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        check(AdjustTokenPrivileges(
+            token.as_raw_handle(),
+            0,
+            &keep,
+            0,
+            null_mut(),
+            null_mut(),
+        ))?;
+        // The process runs as this token: LocalSystem, in the console session. Without
+        // it CreateProcessAsUserW would start the worker in the service's own session.
+        launch(
+            &token,
+            None,
+            r"winsta0\Winlogon",
+            "desk-agent secure-worker",
+            true,
+        )
+    }
+}
+
+/// A protected, single-instance pipe that refuses network clients.
+fn pipe(name: &str, sddl: &str) -> Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    // Pipe ACLs must stay protected and allow-only.
+    ensure!(supervise::trustees(sddl).is_some());
+    unsafe {
+        let (_guard, mut attrs) = security(sddl)?;
+        Ok(ServerOptions::new()
+            .first_pipe_instance(true)
+            .max_instances(1)
+            .reject_remote_clients(true)
+            .create_with_security_attributes_raw(
+                name,
+                (&mut attrs as *mut SECURITY_ATTRIBUTES).cast(),
+            )?)
     }
 }
 
@@ -263,19 +428,7 @@ async fn connect(hub: &Hub) -> Result<()> {
         !target.logon_screen,
         "the logon screen needs the secure worker"
     );
-    // Pipe ACLs must stay protected and allow-only.
-    ensure!(supervise::trustees(supervise::USER_PIPE_SDDL).is_some());
-    let pipe = unsafe {
-        let (_guard, mut attrs) = security(supervise::USER_PIPE_SDDL)?;
-        ServerOptions::new()
-            .first_pipe_instance(true)
-            .max_instances(1)
-            .reject_remote_clients(true)
-            .create_with_security_attributes_raw(
-                PIPE,
-                (&mut attrs as *mut SECURITY_ATTRIBUTES).cast(),
-            )?
-    };
+    let pipe = pipe(PIPE, supervise::USER_PIPE_SDDL)?;
     let (pid, process) = start_worker(sid)?;
     let worker = Process(process);
     let result = async {
@@ -295,6 +448,31 @@ async fn connect(hub: &Hub) -> Result<()> {
     .await;
     // The pipe is closed by now. A worker that ends by itself locks the
     // workstation on its way out; one that lingers is terminated.
+    supervise::retire(&worker, Duration::from_secs(3)).await;
+    result
+}
+
+/// Bring up the secure worker for a session that holds the permission (design 3.3). The
+/// pipe accepts only that one LocalSystem process, in the console session it was started
+/// for, and only while the console attachment and the permission last.
+async fn connect_secure(hub: &Hub, target: SecureTarget) -> Result<()> {
+    let pipe = pipe(SECURE_PIPE, supervise::SECURE_PIPE_SDDL)?;
+    let (pid, process) = start_secure_worker(target)?;
+    let worker = Process(process);
+    let result = async {
+        timeout(Duration::from_secs(10), pipe.connect()).await??;
+        let expected = supervise::Peer {
+            pid,
+            session: target.number,
+            system: true,
+        };
+        supervise::accept(expected, peer(&pipe)?)?;
+        use supervise::Child;
+        hub.bridge_secure(pipe, target, || worker.running()).await
+    }
+    .await;
+    // The pipe is closed by now. A secure desktop is a lock or a logon screen already:
+    // the worker only has to leave, one that lingers is terminated.
     supervise::retire(&worker, Duration::from_secs(3)).await;
     result
 }
@@ -323,19 +501,23 @@ fn peer(pipe: &tokio::net::windows::named_pipe::NamedPipeServer) -> Result<super
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         ensure!(!process.is_null(), "cannot inspect the pipe client");
         let process = OwnedHandle::from_raw_handle(process);
+        Ok(supervise::Peer {
+            pid,
+            session,
+            system: runs_as_system(process.as_raw_handle())?,
+        })
+    }
+}
+
+/// Whether a process runs as LocalSystem.
+fn runs_as_system(process: HANDLE) -> Result<bool> {
+    unsafe {
         let mut token = null_mut();
-        check(OpenProcessToken(
-            process.as_raw_handle(),
-            TOKEN_QUERY,
-            &mut token,
-        ))?;
+        check(OpenProcessToken(process, TOKEN_QUERY, &mut token))?;
         let token = OwnedHandle::from_raw_handle(token);
         let mut size = 0;
         GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut size);
-        ensure!(
-            size > 0 && size < 1024,
-            "cannot read the pipe client identity"
-        );
+        ensure!(size > 0 && size < 1024, "cannot read the process identity");
         let mut buf = vec![0u64; (size as usize).div_ceil(8)];
         check(GetTokenInformation(
             token.as_raw_handle(),
@@ -345,11 +527,7 @@ fn peer(pipe: &tokio::net::windows::named_pipe::NamedPipeServer) -> Result<super
             &mut size,
         ))?;
         let user = &*(buf.as_ptr() as *const TOKEN_USER);
-        Ok(supervise::Peer {
-            pid,
-            session,
-            system: IsWellKnownSid(user.User.Sid, WinLocalSystemSid) != 0,
-        })
+        Ok(IsWellKnownSid(user.User.Sid, WinLocalSystemSid) != 0)
     }
 }
 
@@ -359,12 +537,13 @@ pub async fn serve(store: &Store, hub: &Hub) -> Result<()> {
             if hub.enabled() || hub.instance().is_some() {
                 let sessions = desk_capture::logins()
                     .into_iter()
-                    .map(|(login, locked)| crate::bridge::windows_targets::Target {
+                    .map(|(login, locked)| Target {
                         number: login.number,
                         transport: login.transport,
                         stamp: login.stamp(),
                         locked,
                         logon_screen: false,
+                        logon: login.logon,
                     })
                     .collect();
                 // Reread every tick so that turning the local switch off takes effect at once.
@@ -379,7 +558,7 @@ pub async fn serve(store: &Store, hub: &Hub) -> Result<()> {
                 } else {
                     None
                 };
-                hub.refresh_targets(with_logon_screen(sessions, console, secure));
+                hub.refresh_targets(sessions, console, secure);
             }
             sleep(Duration::from_millis(500)).await;
         }
@@ -396,8 +575,24 @@ pub async fn serve(store: &Store, hub: &Hub) -> Result<()> {
             sleep(delay).await;
         }
     };
-    tokio::select! { _=discover=>(), _=workers=>() }
+    // Each pipe lives as long as its worker, and each loop waits inside its own bridge.
+    let secure = tokio::spawn(secure_workers(hub.clone()));
+    tokio::select! { _=discover=>(), _=workers=>(), result=secure=>result?? }
     anyhow::bail!("Windows desktop supervisor stopped")
+}
+
+/// The secure worker exists only while a session holds the permission (design 3.2).
+async fn secure_workers(hub: Hub) -> Result<()> {
+    loop {
+        let mut delay = Duration::from_millis(100);
+        if let Some(target) = hub.secure_launch().filter(|_| hub.enabled()) {
+            let _ = connect_secure(&hub, target).await;
+            if hub.secure_launch() == Some(target) {
+                delay = Duration::from_secs(1);
+            }
+        }
+        sleep(delay).await;
+    }
 }
 
 /// Read-only diagnostic for acceptance: prints the console session, and with
@@ -423,18 +618,26 @@ pub async fn console_diagnostic(watch: bool) -> Result<()> {
 
 // Windows decides whether the configured local policy permits this request.
 // Do not change policy or route it to another user's RDP session.
-pub fn request_security_screen(target: crate::bridge::windows_targets::Target) {
-    if let Some((login, false)) = desk_capture::login(target.number) {
-        if login.transport == "console" && login.stamp() == target.stamp {
-            unsafe {
-                windows_sys::Win32::Security::Authentication::Identity::SendSAS(0);
-            }
+// `attachment` names the console the secure worker was started for. The request is then
+// bound to that attachment; without it, to the unlocked console login of a user worker.
+pub fn request_security_screen(target: Target, attachment: Option<(u32, u64)>) {
+    let current = match attachment {
+        Some((number, stamp)) => desk_capture::console_session()
+            .is_some_and(|c| (c.number, c.stamp()) == (number, stamp)),
+        None => desk_capture::login(target.number).is_some_and(|(login, locked)| {
+            login.transport == "console" && login.stamp() == target.stamp && !locked
+        }),
+    };
+    if current {
+        unsafe {
+            windows_sys::Win32::Security::Authentication::Identity::SendSAS(0);
         }
     }
 }
 
-pub async fn worker_main() -> Result<()> {
-    let pipe = ClientOptions::new().open(PIPE)?;
+/// Connect to the service's pipe and refuse anything but a server in session 0.
+async fn service_pipe(name: &str) -> Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    let pipe = ClientOptions::new().open(name)?;
     let mut session = u32::MAX;
     unsafe {
         check(GetNamedPipeServerSessionId(
@@ -443,7 +646,23 @@ pub async fn worker_main() -> Result<()> {
         ))?;
     }
     ensure!(session == 0, "未授权的本地服务");
+    Ok(pipe)
+}
+
+pub async fn worker_main() -> Result<()> {
+    let pipe = service_pipe(PIPE).await?;
     worker::run(pipe).await
+}
+
+/// The secure worker. It has no console, no local user to ask and nothing but the
+/// service's pipe to tell it which console attachment it serves.
+pub async fn secure_main() -> Result<()> {
+    ensure!(
+        unsafe { runs_as_system(GetCurrentProcess())? },
+        "安全 worker 必须以 LocalSystem 运行"
+    );
+    let pipe = service_pipe(SECURE_PIPE).await?;
+    worker::run_secure(pipe).await
 }
 
 const NAME: &str = "DeskAgent";

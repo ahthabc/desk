@@ -9,6 +9,8 @@ pub(crate) struct Target {
     pub locked: bool,
     /// Console without a user. Served only by the secure worker, never by a user worker.
     pub logon_screen: bool,
+    /// WTS logon time of the user, a FILETIME. Zero on the logon screen.
+    pub logon: i64,
 }
 
 /// The physical console as the service sees it, see desk_capture::Console.
@@ -34,6 +36,7 @@ pub(crate) fn with_logon_screen(
                 transport: "console",
                 locked: false,
                 logon_screen: true,
+                logon: 0,
             });
         }
     }
@@ -42,12 +45,15 @@ pub(crate) fn with_logon_screen(
 
 #[derive(Default)]
 pub(super) struct Directory {
-    entries: Vec<(Target, String)>,
-    selected: Option<String>,
+    pub(super) entries: Vec<(Target, String)>,
+    pub(super) selected: Option<String>,
 }
 
 impl Directory {
-    pub(super) fn advertised(&self) -> Vec<WindowsDesktop> {
+    /// `secure` is the local administrator switch (design 4.2). With it every console
+    /// desktop may ask for Ctrl+Alt+Delete: the server opens that per ticket and the Hub
+    /// checks the ticket again on each request. Without it only an unlocked console can.
+    pub(super) fn advertised(&self, secure: bool) -> Vec<WindowsDesktop> {
         self.entries
             .iter()
             .map(|(t, id)| WindowsDesktop {
@@ -55,8 +61,8 @@ impl Directory {
                 session_number: t.number,
                 transport: t.transport.to_owned(),
                 locked: t.locked,
-                // The logon screen gets Ctrl+Alt+Delete with the secure worker (step 5).
-                can_request_sas: !t.locked && !t.logon_screen && t.transport == "console",
+                can_request_sas: t.transport == "console"
+                    && (secure || !t.locked && !t.logon_screen),
                 logon_screen: t.logon_screen,
             })
             .collect()
@@ -71,16 +77,15 @@ impl Directory {
 }
 
 impl Worker {
-    pub(super) fn allow_sas(&mut self, target: Target, epoch: u32) -> bool {
+    /// This worker may send Ctrl+Alt+Delete now: a control session, a frame the loop
+    /// approved, the live epoch on an available desktop, and at most once in five seconds.
+    /// Which desktop may ask at all is the session's decision, see `State::sas`.
+    pub(super) fn allow_sas(&mut self, epoch: u32) -> bool {
         if !self.control
             || !self.approved_frame
             || self.run.is_none()
             || self.epoch != Epoch::Active(epoch)
             || !self.status.desktop_available
-            || target.transport != "console"
-            || target.locked
-            || target.logon_screen
-            || target.stamp != self.desktop.session
             || self
                 .last_sas
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
@@ -93,11 +98,19 @@ impl Worker {
 }
 
 impl Hub {
-    pub(crate) fn refresh_targets(&self, mut live: Vec<Target>) {
+    /// `console` is the attachment the service sees right now, `secure` the local switch.
+    /// Reread every tick so that turning the switch off takes effect at once.
+    pub(crate) fn refresh_targets(
+        &self,
+        live: Vec<Target>,
+        console: Option<ConsoleTarget>,
+        secure: bool,
+    ) {
         let mut s = self.0.lock().unwrap();
         if s.allowed.is_some() {
             return;
         }
+        let mut live = with_logon_screen(live, console, secure);
         live.sort_by_key(|t| (t.transport != "console", t.number));
         live.truncate(64);
         let dir = &mut s.directory;
@@ -113,15 +126,22 @@ impl Hub {
                 (t, id)
             })
             .collect();
-        if dir.current().is_none() {
+        let lost = dir.current().is_none();
+        s.holds(console, secure);
+        // A session that holds the console follows it to its next desktop. Anything else
+        // loses the selection, and with it every worker and the session.
+        if lost && !s.follows_console() {
             // A user worker can never serve the logon screen.
-            dir.selected = dir
+            let selected = s
+                .directory
                 .entries
                 .iter()
                 .find(|(t, _)| !t.logon_screen)
                 .map(|(_, key)| key.clone());
-            s.worker = None;
+            s.directory.selected = selected;
+            s.abandon();
         }
+        s.expires();
     }
 
     pub(crate) fn target(&self) -> Option<Target> {
@@ -148,51 +168,96 @@ impl Hub {
                         .ok_or(Reason::LocalSessionChanged)?,
                 )
             };
-            if let Some((t, key)) = target {
-                // No secure worker yet: never start a user worker for the logon screen.
-                if t.locked || t.logon_screen {
+            let chosen = target.map(|(t, key)| (*t, key.clone()));
+            if let Some((t, key)) = chosen {
+                let granted = s.granted();
+                // Without the secure desktop permission nothing changes: never a user
+                // worker for the logon screen or for a locked console.
+                if (t.locked || t.logon_screen) && !granted {
                     return Err(Reason::DesktopUnavailable);
                 }
-                if s.worker.as_ref().is_some_and(|w| w.run.is_some()) {
+                if s.worker
+                    .iter()
+                    .chain(s.secure.iter())
+                    .any(|w| w.run.is_some())
+                {
                     return Err(Reason::DeviceBusy);
                 }
                 let key = key.clone();
                 s.directory.selected = Some(key.clone());
-                Some(key)
+                Some((key, t, granted))
             } else {
                 None
             }
         };
-        let Some(chosen) = chosen else {
-            return self.wait_for_probe().await;
+        let Some((chosen, target, granted)) = chosen else {
+            return self.probe(Side::Login).await;
         };
-        let selected_session = || {
+        let selected = || {
             let state = self.0.lock().unwrap();
-            let dir = &state.directory;
-            if dir.selected.as_ref() != Some(&chosen) {
+            if state.directory.selected.as_ref() != Some(&chosen) {
                 return Err(Reason::LocalSessionChanged);
             }
-            let current = dir.current().ok_or(Reason::LocalSessionChanged)?;
-            if current.locked {
+            let current = state
+                .directory
+                .current()
+                .ok_or(Reason::LocalSessionChanged)?;
+            if (current.locked || current.logon_screen) && !granted {
                 return Err(Reason::DesktopUnavailable);
             }
             Ok(current.stamp)
         };
         let result = timeout(Duration::from_secs(4), async {
             loop {
-                let stamp = selected_session()?;
-                if self.instance().is_some_and(|(session, _)| session == stamp) {
-                    let d = self.wait_for_probe().await?;
-                    if d.session != selected_session()? {
-                        return Err(Reason::LocalSessionChanged);
-                    }
+                let stamp = selected()?;
+                // With the permission the secure worker serves the console's logon,
+                // lock and UAC desktops, whatever the login worker reports.
+                let served = if granted {
+                    self.secure_desktop(target)
+                } else {
+                    None
+                };
+                if let Some(d) = served {
                     return Ok(d);
+                }
+                if target.logon_screen || target.locked {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    continue;
+                }
+                if self
+                    .instance_of(Side::Login)
+                    .is_some_and(|(session, _)| session == stamp)
+                {
+                    match self.probe(Side::Login).await {
+                        Ok(d) => {
+                            if selected()? != d.session {
+                                return Err(Reason::LocalSessionChanged);
+                            }
+                            return Ok(d);
+                        }
+                        // A lock or a UAC prompt: the secure worker takes it from here.
+                        Err(Reason::DesktopUnavailable) if granted => {}
+                        Err(reason) => return Err(reason),
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         })
         .await;
-        result.unwrap_or(Err(Reason::DesktopUnavailable))
+        // The reservation tells the service which workers to run. One that failed must
+        // not keep a secure worker alive.
+        let mut s = self.0.lock().unwrap();
+        match result {
+            Ok(Ok(d)) => s.reserved(d),
+            Ok(Err(reason)) => {
+                s.forget();
+                Err(reason)
+            }
+            Err(_) => {
+                s.forget();
+                Err(Reason::DesktopUnavailable)
+            }
+        }
     }
 }
 
@@ -206,6 +271,7 @@ mod tests {
             transport: if number == 1 { "console" } else { "rdp" },
             locked: false,
             logon_screen: false,
+            logon: 0,
         }
     }
 
@@ -218,7 +284,7 @@ mod tests {
     #[test]
     fn logon_screen_is_listed_only_with_the_local_switch() {
         let users = vec![login(2, 22)];
-        // Old behaviour until the local administrator switch exists (step 3).
+        // Without the local administrator switch the list is what older agents report.
         assert_eq!(with_logon_screen(users.clone(), Some(LOGON), false), users);
         let signed_in = ConsoleTarget {
             logon_screen: false,
@@ -238,34 +304,40 @@ mod tests {
                 transport: "console",
                 locked: false,
                 logon_screen: true,
+                logon: 0,
             }
         );
     }
 
     #[tokio::test(start_paused = true)]
-    async fn logon_screen_is_advertised_but_never_served_by_a_user_worker() {
+    async fn logon_screen_needs_the_permission_and_only_the_secure_worker_serves_it() {
         let hub = Hub::default();
         hub.signal(Some(DeviceState::Active));
-        hub.refresh_targets(with_logon_screen(vec![], Some(LOGON), true));
+        // The local switch lists the logon screen and offers Ctrl+Alt+Delete on it. The
+        // server opens both per ticket, and the Hub checks the ticket again.
+        hub.refresh_targets(vec![], Some(LOGON), true);
         let status = hub.status();
         let advertised = &status.windows_desktops[0];
-        assert!(advertised.logon_screen && !advertised.can_request_sas && !advertised.locked);
-        // Only the secure worker (step 4) may serve it, and only step 3 may report support.
-        assert!(!status.supports_secure_desktop);
+        assert!(advertised.logon_screen && advertised.can_request_sas && !advertised.locked);
+        assert!(status.supports_secure_desktop);
+        // A ticket without the permission, or no reservation at all: never a login worker.
         assert_eq!(
             hub.for_target(&advertised.id).await.unwrap_err(),
             Reason::DesktopUnavailable
         );
-        assert!(hub.instance().is_none());
+        assert!(hub.instance().is_none() && hub.secure_launch().is_none());
+        hub.refresh_targets(vec![], None, false);
+        let status = hub.status();
+        assert!(status.windows_desktops.is_empty() && !status.supports_secure_desktop);
     }
 
     #[test]
     fn default_selection_skips_the_logon_screen() {
         let hub = Hub::default();
         hub.signal(Some(DeviceState::Active));
-        hub.refresh_targets(with_logon_screen(vec![login(6, 66)], Some(LOGON), true));
+        hub.refresh_targets(vec![login(6, 66)], Some(LOGON), true);
         assert_eq!(hub.target(), Some(login(6, 66)));
-        hub.refresh_targets(with_logon_screen(vec![], Some(LOGON), true));
+        hub.refresh_targets(vec![], Some(LOGON), true);
         assert_eq!(hub.target(), None);
     }
 
@@ -274,13 +346,13 @@ mod tests {
         let hub = Hub::default();
         hub.signal(Some(DeviceState::Active));
         let user = login(1, 11);
-        hub.refresh_targets(vec![user]);
+        hub.refresh_targets(vec![user], None, false);
         let old_id = hub.status().windows_desktops[0].id.clone();
         let _rx = hub.attach(user.stamp).unwrap();
         hub.receive(ready_packet()).unwrap();
         assert!(hub.instance().is_some());
         // Logout or RDP taking the console: the console returns to the logon screen.
-        hub.refresh_targets(with_logon_screen(vec![], Some(LOGON), true));
+        hub.refresh_targets(vec![], Some(LOGON), true);
         assert!(
             hub.instance().is_none(),
             "old frames and input must go with the worker"
@@ -288,7 +360,7 @@ mod tests {
         let logon_id = hub.status().windows_desktops[0].id.clone();
         assert_ne!(logon_id, old_id);
         // A new logon in the same session is a new user target with a new id.
-        hub.refresh_targets(vec![login(1, 12)]);
+        hub.refresh_targets(vec![login(1, 12)], None, false);
         let ids: Vec<_> = hub
             .status()
             .windows_desktops
@@ -299,33 +371,27 @@ mod tests {
     }
 
     #[test]
-    fn security_request_is_limited_to_approved_live_console() {
+    fn security_request_needs_control_an_approved_frame_and_the_live_epoch() {
         let hub = Hub::default();
         hub.signal(Some(DeviceState::Active));
-        let target = login(1, 11);
-        hub.refresh_targets(vec![target]);
+        hub.refresh_targets(vec![login(1, 11)], None, true);
         let _rx = hub.attach(11).unwrap();
         hub.receive(ready_packet()).unwrap();
         let mut state = hub.0.lock().unwrap();
         let w = state.worker.as_mut().unwrap();
         w.run = Some(2);
         w.epoch = Epoch::Active(3);
-        assert!(!w.allow_sas(target, 3));
+        assert!(!w.allow_sas(3));
         w.control = true;
-        assert!(!w.allow_sas(target, 3));
+        assert!(!w.allow_sas(3));
         w.approved_frame = true;
-        assert!(!w.allow_sas(login(2, 11), 3));
-        assert!(!w.allow_sas(login(1, 12), 3));
-        assert!(!w.allow_sas(
-            Target {
-                locked: true,
-                ..target
-            },
-            3
-        ));
-        assert!(!w.allow_sas(target, 2));
-        assert!(w.allow_sas(target, 3));
-        assert!(!w.allow_sas(target, 3));
+        assert!(!w.allow_sas(2), "a paused epoch cannot ask");
+        assert!(!w.allow_sas(4));
+        assert!(w.allow_sas(3));
+        assert!(!w.allow_sas(3), "at most one request in five seconds");
+        w.last_sas = None;
+        w.status.desktop_available = false;
+        assert!(!w.allow_sas(3));
     }
 
     #[tokio::test(start_paused = true)]
@@ -334,7 +400,7 @@ mod tests {
         hub.signal(Some(DeviceState::Active));
         let a = login(1, 11);
         let b = login(2, 22);
-        hub.refresh_targets(vec![a, b]);
+        hub.refresh_targets(vec![a, b], None, false);
         let id = hub.status().windows_desktops[1].id.clone();
         assert_eq!(
             hub.for_target("").await.unwrap_err(),
@@ -350,12 +416,12 @@ mod tests {
         };
         let (result, _) = tokio::join!(biased; hub.for_target(&id), change_worker);
         assert_eq!(result.unwrap().session, 22);
-        hub.refresh_targets(vec![a, Target { locked: true, ..b }]);
+        hub.refresh_targets(vec![a, Target { locked: true, ..b }], None, false);
         assert_eq!(
             hub.for_target(&id).await.unwrap_err(),
             Reason::DesktopUnavailable
         );
-        hub.refresh_targets(vec![a, login(2, 23)]);
+        hub.refresh_targets(vec![a, login(2, 23)], None, false);
         assert_eq!(
             hub.for_target(&id).await.unwrap_err(),
             Reason::LocalSessionChanged
@@ -369,11 +435,11 @@ mod tests {
         let hub = Hub::default();
         hub.signal(Some(DeviceState::Active));
         let b = login(2, 22);
-        hub.refresh_targets(vec![b]);
+        hub.refresh_targets(vec![b], None, false);
         let id = hub.status().windows_desktops[0].id.clone();
         let (result, _) = tokio::join!(biased; hub.for_target(&id), async {
-            hub.refresh_targets(vec![]);
-            hub.refresh_targets(vec![b]);
+            hub.refresh_targets(vec![], None, false);
+            hub.refresh_targets(vec![b], None, false);
             let _rx=hub.attach(b.stamp).unwrap();
             hub.receive(ready_packet()).unwrap();
         });
@@ -397,7 +463,7 @@ mod tests {
         let hub = Hub::companion();
         hub.signal(Some(DeviceState::Active));
         hub.configure(true, true, Some(5));
-        hub.refresh_targets(vec![login(1, 11), login(2, 22)]);
+        hub.refresh_targets(vec![login(1, 11), login(2, 22)], None, true);
         assert!(hub.status().windows_desktops.is_empty());
         assert_eq!(
             hub.for_target(&"a".repeat(32)).await.unwrap_err(),

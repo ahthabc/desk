@@ -8,7 +8,11 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, mpsc, watch};
 
 #[cfg(any(test, windows))]
+mod handover;
+#[cfg(any(test, windows))]
 pub(crate) mod windows_targets;
+#[cfg(any(test, windows))]
+pub(crate) use handover::SecureTarget;
 
 #[derive(Default, Clone)]
 pub struct Hub(Arc<Mutex<State>>, Arc<Notify>);
@@ -53,13 +57,118 @@ struct State {
     deleted: bool,
     state: Option<&'static str>,
     worker: Option<Worker>,
+    secure: Option<Worker>,
     #[cfg(any(windows, test))]
     directory: windows_targets::Directory,
+    /// The remote session, the console attachment and the local switch, as the service
+    /// last saw them. The desktop client has no console and keeps no session.
+    #[cfg(any(windows, test))]
+    session: Option<handover::Session>,
+    #[cfg(any(windows, test))]
+    console: Option<(u32, u64)>,
+    #[cfg(any(windows, test))]
+    secure_support: bool,
+}
+
+/// The two workers that may share one remote session on the console (design 3.1): the
+/// signed-in user's worker on `Default`, and LocalSystem's worker on every other input
+/// desktop. Elsewhere, and in the desktop client, only `Login` ever exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Side {
+    Login,
+    Secure,
+}
+impl Side {
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    fn other(self) -> Self {
+        match self {
+            Self::Login => Self::Secure,
+            Self::Secure => Self::Login,
+        }
+    }
 }
 
 impl State {
     fn can_activate(&self) -> bool {
         self.enabled && self.online && self.allowed != Some(false)
+    }
+    fn side(&self, side: Side) -> Option<&Worker> {
+        match side {
+            Side::Login => self.worker.as_ref(),
+            Side::Secure => self.secure.as_ref(),
+        }
+    }
+    fn side_mut(&mut self, side: Side) -> Option<&mut Worker> {
+        match side {
+            Side::Login => self.worker.as_mut(),
+            Side::Secure => self.secure.as_mut(),
+        }
+    }
+    fn set(&mut self, side: Side, worker: Option<Worker>) {
+        match side {
+            Side::Login => self.worker = worker,
+            Side::Secure => self.secure = worker,
+        }
+    }
+    fn workers(&mut self) -> impl Iterator<Item = &mut Worker> {
+        self.worker.iter_mut().chain(self.secure.iter_mut())
+    }
+    /// The worker whose desktop the device offers: the one the session is bound to, or
+    /// the one about to take it over. Without a session that is the login worker.
+    fn present(&self) -> Option<&Worker> {
+        #[cfg(any(windows, test))]
+        if let Some(side) = self.offered() {
+            return self.side(side);
+        }
+        self.worker.as_ref()
+    }
+    /// Whether `run` may still use `epoch`, and only on an available desktop.
+    fn live(&self, run: u64, epoch: u32) -> bool {
+        self.worker.iter().chain(self.secure.iter()).any(|w| {
+            w.epoch == Epoch::Active(epoch) && w.run == Some(run) && w.status.desktop_available
+        })
+    }
+    /// No desktop and no session: the device is disabled, offline or rejected.
+    fn release(&mut self) {
+        self.worker = None;
+        self.secure = None;
+        #[cfg(any(windows, test))]
+        self.forget();
+    }
+    /// Every worker this session ran on stops, then the session is forgotten.
+    fn stopped(&mut self) -> Result<()> {
+        // Without a session, which is everywhere but the Windows service, the login
+        // worker is the session's worker.
+        #[cfg(any(windows, test))]
+        let bound = self.bound().or(Some(Side::Login));
+        #[cfg(not(any(windows, test)))]
+        let bound = Some(Side::Login);
+        #[cfg(any(windows, test))]
+        self.forget();
+        let mut result = Ok(());
+        for side in [Side::Login, Side::Secure] {
+            let Some(w) = self.side_mut(side) else {
+                continue;
+            };
+            // A worker that never joined this session is left as it is.
+            if Some(side) != bound && w.run.is_none() && w.epoch == Epoch::Idle {
+                continue;
+            }
+            w.run = None;
+            w.connected_username = None;
+            w.last_keyframe = None;
+            w.epoch = Epoch::Idle;
+            w.frames = None;
+            #[cfg(windows)]
+            {
+                w.dxgi_result = None;
+            }
+            if w.commands.try_send(Packet::new(Kind::Stop)).is_err() {
+                self.set(side, None);
+                result = Err(anyhow::anyhow!("worker blocked"));
+            }
+        }
+        result
     }
 }
 
@@ -130,10 +239,11 @@ fn absent() -> AgentStatus {
 }
 
 impl Hub {
-    async fn wait_for_probe(&self) -> Result<Desktop, Reason> {
+    /// Wait for the first report of the worker on `side`, then return what it offers.
+    async fn probe(&self, side: Side) -> Result<Desktop, Reason> {
         let (original, mut pending) = {
             let s = self.0.lock().unwrap();
-            let w = s.worker.as_ref().ok_or(Reason::NoActiveSession)?;
+            let w = s.side(side).ok_or(Reason::NoActiveSession)?;
             let Some(report) = &w.first_probe else {
                 return w.available();
             };
@@ -141,7 +251,7 @@ impl Hub {
         };
         let _ = timeout(Duration::from_secs(1), pending.changed()).await;
         let s = self.0.lock().unwrap();
-        let w = s.worker.as_ref().ok_or(Reason::LocalSessionChanged)?;
+        let w = s.side(side).ok_or(Reason::LocalSessionChanged)?;
         if w.desktop.session != original.session || w.desktop.worker != original.worker {
             return Err(Reason::LocalSessionChanged);
         }
@@ -206,13 +316,14 @@ impl Hub {
     }
     pub fn snapshot<'a>(&self, initial: &'a str) -> Snapshot<'a> {
         let s = self.0.lock().unwrap();
-        let status = s.worker.as_ref().map_or_else(absent, |w| w.status.clone());
+        let present = s.present();
+        let status = present.map_or_else(absent, |w| w.status.clone());
         Snapshot {
             state: s.state.unwrap_or(initial),
             online: s.online,
             allowed: s.allowed.unwrap_or(false),
             unattended: s.unattended,
-            connected_username: s.worker.as_ref().and_then(|w| w.connected_username.clone()),
+            connected_username: present.and_then(|w| w.connected_username.clone()),
             request_id: s.request_id,
             macos_screen_recording: permission(status.macos_screen_recording()),
             macos_accessibility: permission(status.macos_accessibility()),
@@ -220,8 +331,8 @@ impl Hub {
             windows_session: (s.allowed == Some(true) && s.can_activate())
                 .then(desk_capture::session_state),
             #[cfg(windows)]
-            dxgi_result: s.worker.as_ref().and_then(|w| w.dxgi_result),
-            worker: match &s.worker {
+            dxgi_result: present.and_then(|w| w.dxgi_result),
+            worker: match present {
                 None => "offline",
                 Some(w) if w.status.desktop_available => "ready",
                 Some(w) if w.display_pending => "display_pending",
@@ -242,11 +353,16 @@ impl Hub {
         };
         summary
     }
+    /// The login worker, as the tests and the desktop client see it.
+    #[cfg(test)]
     fn attach(&self, session: u64) -> Result<mpsc::Receiver<Packet>> {
+        self.attach_side(Side::Login, session)
+    }
+    fn attach_side(&self, side: Side, session: u64) -> Result<mpsc::Receiver<Packet>> {
         let mut s = self.0.lock().unwrap();
-        ensure!(s.can_activate() && s.worker.is_none());
+        ensure!(s.can_activate() && s.side(side).is_none());
         let (commands, rx) = mpsc::channel(128);
-        s.worker = Some(Worker {
+        let worker = Worker {
             #[cfg(windows)]
             dxgi_result: None,
             desktop: Desktop {
@@ -274,12 +390,21 @@ impl Hub {
             force: false,
             last_keyframe: None,
             frames: None,
-        });
+        };
+        s.set(side, Some(worker));
         Ok(rx)
     }
+    #[cfg(test)]
     fn receive(&self, msg: Packet) -> Result<()> {
+        self.receive_side(Side::Login, msg)
+    }
+    fn receive_side(&self, side: Side, msg: Packet) -> Result<()> {
         let mut s = self.0.lock().unwrap();
-        let w = s.worker.as_mut().context("worker disconnected")?;
+        #[cfg(any(windows, test))]
+        if msg.kind() == Kind::Ready {
+            s.reported(side, msg.status.as_ref().context("missing status")?);
+        }
+        let w = s.side_mut(side).context("worker disconnected")?;
         match msg.kind() {
             Kind::Ready => {
                 let status = msg.status.context("missing status")?;
@@ -287,9 +412,10 @@ impl Hub {
                     status.windows_desktops.is_empty(),
                     "worker cannot advertise sessions"
                 );
+                // Only the service reports support, from the local administrator's switch.
                 ensure!(
                     !status.supports_secure_desktop,
-                    "user worker cannot advertise secure desktop support"
+                    "worker cannot advertise secure desktop support"
                 );
                 ensure!(
                     !status.windows_session_locked
@@ -360,17 +486,55 @@ impl Hub {
         Ok(())
     }
     pub fn detach(&self) {
-        self.0.lock().unwrap().worker = None;
+        self.detach_side(Side::Login);
+    }
+    fn detach_side(&self, side: Side) {
+        self.0.lock().unwrap().set(side, None);
+    }
+    /// Identity of the worker on `side`, if it is up.
+    fn instance_of(&self, side: Side) -> Option<(u64, u64)> {
+        self.0
+            .lock()
+            .unwrap()
+            .side(side)
+            .map(|w| (w.desktop.session, w.desktop.worker))
     }
 
     /// 每次只服务一个经 OS 认证的 worker。监视和读写分开，避免定时器取消半包读取。
     pub async fn bridge(
         &self,
         io: impl AsyncRead + AsyncWrite + Unpin,
+        session: impl FnMut() -> Option<u64>,
+    ) -> Result<()> {
+        self.bridge_side(Side::Login, io, session).await
+    }
+
+    /// The secure worker's pipe. It lives while the session that asked for the worker
+    /// still holds the permission on the console attachment `target` (design 3.2), and
+    /// while `running` reports the worker's process up.
+    #[cfg(any(windows, test))]
+    pub async fn bridge_secure(
+        &self,
+        io: impl AsyncRead + AsyncWrite + Unpin,
+        target: SecureTarget,
+        running: impl Fn() -> bool,
+    ) -> Result<()> {
+        self.bridge_side(Side::Secure, io, || {
+            self.secure_needed(target)
+                .then_some(target.stamp)
+                .filter(|_| running())
+        })
+        .await
+    }
+
+    async fn bridge_side(
+        &self,
+        side: Side,
+        io: impl AsyncRead + AsyncWrite + Unpin,
         mut session: impl FnMut() -> Option<u64>,
     ) -> Result<()> {
         let sid = session().context("no local session")?;
-        let mut commands = self.attach(sid)?;
+        let mut commands = self.attach_side(side, sid)?;
         let (mut r, mut w) = tokio::io::split(io);
         let ack = tokio::sync::Notify::new();
         let reader = async {
@@ -383,7 +547,7 @@ impl Hub {
                 if pkt.kind() == Kind::Ack {
                     ack.notify_one();
                 } else {
-                    self.receive(pkt)?;
+                    self.receive_side(side, pkt)?;
                 }
             }
         };
@@ -402,11 +566,7 @@ impl Hub {
                         let cmd = cmd.context("disconnected")?;
                         ensure!(!commands.is_closed(), "worker disconnected");
                         if matches!(cmd.kind(), Kind::Input | Kind::Capture) {
-                            let live = self.0.lock().unwrap().worker.as_ref().is_some_and(|w| {
-                                w.epoch == Epoch::Active(cmd.epoch)
-                                    && w.run == Some(cmd.session)
-                                    && w.status.desktop_available
-                            });
+                            let live = self.0.lock().unwrap().live(cmd.session, cmd.epoch);
                             if !live {
                                 continue;
                             }
@@ -415,7 +575,7 @@ impl Hub {
                             cmd.send(&mut w).await?;
                             timeout(Duration::from_secs(2), ack.notified()).await?;
                             if cmd.kind() == Kind::Capture {
-                                if let Some(worker) = self.0.lock().unwrap().worker.as_mut() {
+                                for worker in self.0.lock().unwrap().workers() {
                                     if worker.run == Some(cmd.session)
                                         && worker.epoch == Epoch::Active(cmd.epoch)
                                     {
@@ -431,7 +591,7 @@ impl Hub {
             }
         };
         let result: Result<()> = tokio::select! { r=reader=>r, w=writer=>w };
-        self.detach();
+        self.detach_side(side);
         result
     }
 }
@@ -449,7 +609,7 @@ impl Backend for Hub {
             s.state = Some(if s.enabled { "active" } else { "pending" });
         }
         if !s.enabled || (s.allowed.is_some() && !s.online) {
-            s.worker = None;
+            s.release();
         }
         self.1.notify_one();
     }
@@ -464,7 +624,7 @@ impl Backend for Hub {
         } else {
             "rejected"
         });
-        s.worker = None;
+        s.release();
         self.1.notify_one();
     }
     fn deleted(&self) {
@@ -479,25 +639,33 @@ impl Backend for Hub {
     }
     fn status(&self) -> AgentStatus {
         let s = self.0.lock().unwrap();
-        let mut status = s.worker.as_ref().map_or_else(absent, |w| w.status.clone());
+        let mut status = s.present().map_or_else(absent, |w| w.status.clone());
         status.remote_control_allowed = s.allowed;
         status.windows_desktops.clear();
         #[cfg(any(windows, test))]
         {
-            status.windows_desktops = s.directory.advertised();
+            // The local switch alone decides support (design 4.2). The server holds the
+            // other key and signs it into tickets.
+            status.supports_secure_desktop = s.secure_support;
+            status.windows_desktops = s.directory.advertised(s.secure_support);
         }
         status
     }
     fn instance(&self) -> Option<(u64, u64)> {
-        self.0
-            .lock()
-            .unwrap()
-            .worker
-            .as_ref()
-            .map(|w| (w.desktop.session, w.desktop.worker))
+        let s = self.0.lock().unwrap();
+        #[cfg(any(windows, test))]
+        if let Some(desktop) = s.bound_desktop() {
+            // The desktop the session reserved or started on. A worker that vanishes
+            // does not change it: the loop pauses first and only then learns its fate.
+            return Some((desktop.session, desktop.worker));
+        }
+        s.present().map(|w| (w.desktop.session, w.desktop.worker))
     }
     fn desktop(&self) -> Result<Desktop, Reason> {
         let s = self.0.lock().unwrap();
+        #[cfg(any(windows, test))]
+        return s.current();
+        #[cfg(not(any(windows, test)))]
         s.worker
             .as_ref()
             .ok_or(Reason::NoActiveSession)?
@@ -513,18 +681,66 @@ impl Backend for Hub {
             if !target.is_empty() {
                 return Err(Reason::LocalSessionChanged);
             }
-            self.wait_for_probe().await
+            self.probe(Side::Login).await
+        }
+    }
+    fn secure_grant(&self, granted: bool) {
+        #[cfg(any(windows, test))]
+        {
+            self.reserve(granted);
+        }
+        #[cfg(not(any(windows, test)))]
+        {
+            let _ = granted;
+        }
+    }
+    fn handover(&self, previous: &Desktop, next: &Desktop) -> bool {
+        #[cfg(any(windows, test))]
+        {
+            self.0.lock().unwrap().handover(previous, next)
+        }
+        #[cfg(not(any(windows, test)))]
+        {
+            let _ = (previous, next);
+            false
+        }
+    }
+    fn secure(&self) -> bool {
+        #[cfg(any(windows, test))]
+        {
+            return self.0.lock().unwrap().secure();
+        }
+        #[cfg(not(any(windows, test)))]
+        {
+            false
         }
     }
     fn command(&self, cmd: Command) -> Result<()> {
         let mut s = self.0.lock().unwrap();
+        if let Command::Stop = cmd {
+            return s.stopped();
+        }
+        #[cfg(any(windows, test))]
+        if let Command::Pause = cmd {
+            // The loop paused on the bound worker. The session may move to the other one.
+            s.paused();
+        }
         #[cfg(windows)]
         let console = if s.allowed.is_none() && s.can_activate() {
             s.directory.current()
         } else {
             None
         };
-        let w = s.worker.as_mut().context("worker disconnected")?;
+        #[cfg(any(windows, test))]
+        let side = s.route(&cmd).context("worker disconnected")?;
+        #[cfg(not(any(windows, test)))]
+        let side = Side::Login;
+        #[cfg(any(windows, test))]
+        let consented = match &cmd {
+            Command::Start { desktop, epoch, .. } => s.takeover(side, desktop, *epoch)?,
+            _ => false,
+        };
+        let w = s.side_mut(side).context("worker disconnected")?;
         let mut pkt = match cmd {
             Command::Start {
                 desktop,
@@ -557,6 +773,8 @@ impl Backend for Hub {
                     control,
                     width: desktop.width,
                     height: desktop.height,
+                    #[cfg(any(windows, test))]
+                    consented,
                     ..Packet::new(Kind::Start)
                 }
             }
@@ -596,10 +814,14 @@ impl Backend for Hub {
                 }
                 if let Some(desk_proto::v1::input_event::Event::RequestSas(request)) = event.event {
                     #[cfg(windows)]
-                    if let Some(target) =
-                        console.filter(|t| request && w.allow_sas(*t, event.desktop_epoch))
-                    {
-                        crate::windows::request_security_screen(target);
+                    if request {
+                        // Windows decides whether local policy permits it. Policy is never changed.
+                        if let Some(target) =
+                            console.filter(|t| s.sas(side, *t, event.desktop_epoch))
+                        {
+                            let attachment = (side == Side::Secure).then_some(s.console).flatten();
+                            crate::windows::request_security_screen(target, attachment);
+                        }
                     }
                     #[cfg(not(windows))]
                     let _ = request;
@@ -620,14 +842,7 @@ impl Backend for Hub {
                 }
                 Packet::new(Kind::Pause)
             }
-            Command::Stop => {
-                w.run = None;
-                w.connected_username = None;
-                w.last_keyframe = None;
-                w.epoch = Epoch::Idle;
-                w.frames = None;
-                Packet::new(Kind::Stop)
-            }
+            Command::Stop => unreachable!("stopped before a worker was chosen"),
         };
         #[cfg(windows)]
         if matches!(pkt.kind(), Kind::Start | Kind::Pause | Kind::Stop) {
@@ -635,19 +850,33 @@ impl Backend for Hub {
         }
         pkt.session = w.run.unwrap_or_default();
         pkt.epoch = w.epoch.active().unwrap_or_default();
+        #[cfg(any(windows, test))]
+        let started = (pkt.kind(), w.desktop, pkt.epoch);
         // 始终保留 Pause/Stop 的位置。拥塞时让会话结束并清理原生资源。
         if matches!(pkt.kind(), Kind::Input | Kind::Capture) && w.commands.capacity() <= 2 {
             anyhow::bail!("worker queue saturated")
         }
         if w.commands.try_send(pkt).is_err() {
-            s.worker = None;
+            s.set(side, None);
             anyhow::bail!("worker blocked")
+        }
+        #[cfg(any(windows, test))]
+        match started {
+            (Kind::Start, desktop, epoch) => s.arrived(side, desktop, epoch),
+            (Kind::Input, ..) => s.typed(side),
+            _ => {}
         }
         Ok(())
     }
     fn subscribe(&self) -> mpsc::Receiver<(u32, Encoded)> {
         let (tx, rx) = mpsc::channel(2);
-        if let Some(w) = &mut self.0.lock().unwrap().worker {
+        let mut s = self.0.lock().unwrap();
+        // The session's worker, which is the login worker wherever nothing moves.
+        #[cfg(any(windows, test))]
+        let side = s.bound().unwrap_or(Side::Login);
+        #[cfg(not(any(windows, test)))]
+        let side = Side::Login;
+        if let Some(w) = s.side_mut(side) {
             w.frames = Some(tx)
         }
         rx

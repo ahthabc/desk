@@ -118,7 +118,9 @@ pub(crate) async fn serve<B: Backend>(
                     {
                         return Err(Reason::LocalSessionChanged);
                     }
-                    let change = gate.observe(desktop, now)?;
+                    let change = gate.observe(desktop, now, |previous, next| {
+                        backend.handover(previous, next)
+                    })?;
                     if change != Change::None {
                         match change {
                             Change::Pause => {
@@ -137,8 +139,7 @@ pub(crate) async fn serve<B: Backend>(
                         let msg = DesktopState {
                             available,
                             desktop_epoch: gate.epoch,
-                            // 第 5 步由安全 worker 的状态填写。
-                            secure: false,
+                            secure: available && backend.secure(),
                             reason: if available {
                                 0
                             } else {

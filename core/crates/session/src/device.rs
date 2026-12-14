@@ -132,7 +132,11 @@ impl<B: Backend + 'static> Runtime<B> {
         }
         let received = Instant::now();
         let initial = match self.device.verified_target(&req) {
-            Ok(target) => self.backend.initial_desktop(&target).await,
+            Ok(target) => {
+                // The signed permission reaches the local backend before it reserves anything.
+                self.backend.secure_grant(target.secure_desktop);
+                self.backend.initial_desktop(&target.desktop_id).await
+            }
             Err(reason) => Err(reason),
         };
         let desktop = || match (initial, self.backend.desktop()) {

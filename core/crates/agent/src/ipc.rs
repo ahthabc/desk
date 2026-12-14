@@ -53,6 +53,10 @@ pub struct Packet {
     // Windows only, local diagnostics. Missing on old workers or non-frame packets.
     #[prost(uint32, optional, tag = "14")]
     pub dxgi_result: Option<u32>,
+    // Service to worker, Start only. The service already vouches for this session: a
+    // login that followed the remote's own sign-in on the logon screen (design 4.4).
+    #[prost(bool, tag = "15")]
+    pub consented: bool,
 }
 
 impl Packet {

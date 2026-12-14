@@ -6,7 +6,7 @@ use crate::{
     platform,
 };
 use anyhow::{Context, Result, ensure};
-use desk_capture::Capture;
+use desk_capture::{Capture, Scope};
 use desk_codec::Vp9Encoder;
 use desk_input::Input;
 use desk_proto::v1::Reason;
@@ -45,6 +45,7 @@ impl Drop for LockOnEnd {
 
 #[derive(Default)]
 struct Worker {
+    scope: Scope,
     gate: Gate,
     size: (u32, u32),
     video: Option<Video>,
@@ -75,8 +76,52 @@ fn fresh_permissions() -> std::io::Result<std::process::Child> {
 impl Worker {
     #[cfg(any(windows, test))]
     fn arm_lock(&mut self, sid: u64, run: u64, epoch: u32, control: bool) {
-        if control && self.gate.allows(run, epoch) {
+        // A secure desktop is a lock, a logon screen or a consent prompt already.
+        if control && self.scope == Scope::Login && self.gate.allows(run, epoch) {
             self.lock_on_end.get_or_insert(LockOnEnd(sid));
+        }
+    }
+
+    /// The desktop this worker serves is still the one the service activated. The secure
+    /// worker must be attached to a secure desktop of the console that was named for it.
+    fn live(&self, sid: u64) -> bool {
+        if self.scope == Scope::Secure {
+            console_is(sid) && desk_capture::active_session(Scope::Secure).is_ok()
+        } else {
+            desk_capture::active_session(Scope::Login).ok() == Some(sid)
+        }
+    }
+
+    /// Check the desktop underneath before reporting on it, capturing it or typing into
+    /// it. The login worker cannot move. The secure worker follows the console's input
+    /// desktop: it releases everything on the desktop it leaves, attaches to the next
+    /// secure one, and never touches `Default` (design 3.4).
+    #[cfg(windows)]
+    fn follow(&mut self) {
+        if self.scope == Scope::Login {
+            return;
+        }
+        let next = match desk_capture::follow_secure() {
+            desk_capture::Follow::Stay => return,
+            desk_capture::Follow::Switch(name) => Some(name),
+            _ => None,
+        };
+        // Hold the report until the service's Pause has closed the old epoch, even when
+        // the next desktop is ready at once. Attach last: a failed attach leaves the
+        // worker unavailable on purpose, it never falls back to another desktop.
+        self.interrupt();
+        if let Some(name) = next {
+            let _ = desk_capture::attach_secure(&name);
+        }
+    }
+    #[cfg(not(windows))]
+    fn follow(&mut self) {}
+
+    #[cfg(windows)]
+    fn interrupt(&mut self) {
+        if self.started {
+            self.pause();
+            self.waiting_for_pause = true;
         }
     }
 
@@ -99,8 +144,9 @@ impl Worker {
     }
 
     fn report(&mut self, prompt: bool) -> Packet {
+        self.follow();
         #[allow(unused_mut)]
-        let mut status = desk_capture::status(prompt);
+        let mut status = desk_capture::status(self.scope, prompt);
         #[cfg(target_os = "macos")]
         if status.macos_accessibility() == desk_proto::v1::MacosPermissionStatus::Denied
             && self
@@ -108,7 +154,7 @@ impl Worker {
                 .poll(std::time::Instant::now(), fresh_permissions)
         {
             desk_capture::accessibility_granted_late();
-            status = desk_capture::status(false);
+            status = desk_capture::status(self.scope, false);
         }
         self.report_with(status, desk_capture::dimensions)
     }
@@ -156,7 +202,8 @@ impl Worker {
         if !self.gate.allows(msg.session, msg.epoch) {
             return Ok(None);
         }
-        if desk_capture::active_session().ok() != Some(sid) {
+        self.follow();
+        if !self.gate.allows(msg.session, msg.epoch) || !self.live(sid) {
             return Ok(Some(self.report(false)));
         }
         #[cfg(any(windows, test))]
@@ -168,7 +215,7 @@ impl Worker {
             let event = msg.input.context("missing input")?;
             if event.desktop_epoch == msg.epoch {
                 if self.input.is_none() {
-                    self.input = Some(Input::new()?);
+                    self.input = Some(Input::new(self.scope)?);
                 }
                 self.input.as_mut().unwrap().apply(&event)?;
             }
@@ -176,7 +223,7 @@ impl Worker {
         }
         if self.video.is_none() {
             self.video = Some(Video {
-                capture: Capture::new()?,
+                capture: Capture::new(self.scope)?,
                 encoder: Vp9Encoder::new(self.size.0, self.size.1)?,
                 first: true,
             });
@@ -188,11 +235,13 @@ impl Worker {
         };
         let frame = video.encoder.encode(&pixels, force, msg.bitrate, msg.fps)?;
         video.first = false;
+        #[cfg(windows)]
+        let dxgi_result = Some(video.capture.dxgi_result());
         #[cfg(any(windows, test))]
         {
             self.output_reset = false;
         }
-        if desk_capture::active_session().ok() != Some(sid) {
+        if !self.live(sid) {
             return Ok(Some(self.report(false)));
         }
         Ok(Some(Packet {
@@ -201,29 +250,61 @@ impl Worker {
             keyframe: frame.keyframe,
             video: frame.data,
             #[cfg(windows)]
-            dxgi_result: Some(video.capture.dxgi_result()),
+            dxgi_result,
             ..Packet::new(Kind::Frame)
         }))
     }
 }
 
+/// The console attachment the service named. Only Windows has a secure desktop; the
+/// attachment changes on fast user switching and when RDP takes the console.
+#[cfg(windows)]
+fn console_is(sid: u64) -> bool {
+    sid != 0 && desk_capture::console_session().is_some_and(|c| c.stamp() == sid)
+}
+#[cfg(not(windows))]
+fn console_is(_sid: u64) -> bool {
+    false
+}
+
 pub async fn run(io: impl AsyncRead + AsyncWrite + Unpin) -> Result<()> {
-    run_with_policy(io, None).await
+    run_scoped(io, Scope::Login, None).await
+}
+
+/// The secure worker: LocalSystem on the console's secure desktops, started and
+/// identified by the service. It never asks anyone for consent (design 4.4).
+pub async fn run_secure(io: impl AsyncRead + AsyncWrite + Unpin) -> Result<()> {
+    run_scoped(io, Scope::Secure, None).await
 }
 
 pub async fn run_with_policy(
+    io: impl AsyncRead + AsyncWrite + Unpin,
+    local: Option<&crate::bridge::Hub>,
+) -> Result<()> {
+    run_scoped(io, Scope::Login, local).await
+}
+
+async fn run_scoped(
     mut io: impl AsyncRead + AsyncWrite + Unpin,
+    scope: Scope,
     local: Option<&crate::bridge::Hub>,
 ) -> Result<()> {
     let activation = Packet::read(&mut io, 4096).await?;
     ensure!(activation.kind() == Kind::Activate);
     let sid = activation.session;
-    ensure!(
-        desk_capture::session_id() == Some(sid),
-        "wrong desktop session"
-    );
+    if scope == Scope::Secure {
+        ensure!(console_is(sid), "wrong console attachment");
+    } else {
+        ensure!(
+            desk_capture::session_id() == Some(sid),
+            "wrong desktop session"
+        );
+    }
     let (mut reader, mut writer) = tokio::io::split(io);
-    let mut worker = Worker::default();
+    let mut worker = Worker {
+        scope,
+        ..Default::default()
+    };
     worker.report(true).send(&mut writer).await?;
     let mut heartbeat = interval(Duration::from_millis(250));
     let mut approval = None;
@@ -235,7 +316,11 @@ pub async fn run_with_policy(
             tokio::select! {
                 msg=&mut reading=>break msg?,
                 _=heartbeat.tick()=>{
-                    ensure!(desk_capture::session_id()==Some(sid),"desktop session changed");
+                    if scope == Scope::Secure {
+                        ensure!(console_is(sid), "console attachment changed");
+                    } else {
+                        ensure!(desk_capture::session_id()==Some(sid),"desktop session changed");
+                    }
                     worker.report(false).send(&mut writer).await?;
                 }
                 result=async {
@@ -256,7 +341,13 @@ pub async fn run_with_policy(
                 worker.started = true;
                 worker.control = msg.control;
                 if worker.gate.start(msg.session, msg.epoch) {
-                    if local.is_some_and(|hub| hub.preapproved(msg.session)) {
+                    // A login worker skips the question only when the service that
+                    // started it vouches for the session over the verified pipe, or
+                    // when the in-process client already approved it.
+                    let consented = worker.scope == Scope::Secure
+                        || (local.is_none() && msg.consented)
+                        || local.is_some_and(|hub| hub.preapproved(msg.session));
+                    if consented {
                         approval = None;
                         worker.gate.consent(msg.session);
                     } else {

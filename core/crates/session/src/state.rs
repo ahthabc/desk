@@ -63,6 +63,7 @@ impl Gate {
         &mut self,
         desktop: Result<Desktop, Reason>,
         now: Instant,
+        handover: impl FnOnce(&Desktop, &Desktop) -> bool,
     ) -> Result<Change, Reason> {
         self.check(now)?;
         match desktop {
@@ -74,18 +75,26 @@ impl Gate {
             Err(Reason::NoActiveSession) => Err(Reason::LocalSessionChanged),
             Err(reason) => Err(reason),
             Ok(d) if d.session != self.desktop.session || d.worker != self.desktop.worker => {
-                Err(Reason::LocalSessionChanged)
+                // Another desktop can only continue a session that is already paused,
+                // and only when the local backend vouches for it (secure desktop design 6.1).
+                if !self.paused.is_some_and(|_| handover(&self.desktop, &d)) {
+                    return Err(Reason::LocalSessionChanged);
+                }
+                self.desktop = d;
+                self.resume()
             }
-            Ok(_) if self.paused.is_some() => {
-                self.epoch = self
-                    .epoch
-                    .checked_add(1)
-                    .ok_or(Reason::DesktopUnavailable)?;
-                self.paused = None;
-                Ok(Change::Resume)
-            }
+            Ok(_) if self.paused.is_some() => self.resume(),
             Ok(_) => Ok(Change::None),
         }
+    }
+
+    fn resume(&mut self) -> Result<Change, Reason> {
+        self.epoch = self
+            .epoch
+            .checked_add(1)
+            .ok_or(Reason::DesktopUnavailable)?;
+        self.paused = None;
+        Ok(Change::Resume)
     }
 }
 
@@ -152,11 +161,14 @@ mod tests {
         let mut control = Gate::new(desktop(), Permission::Control, now);
         assert!(control.input(1));
         assert_eq!(
-            control.observe(Err(Reason::DesktopUnavailable), now),
+            control.observe(Err(Reason::DesktopUnavailable), now, |_, _| false),
             Ok(Change::Pause)
         );
         assert!(!control.input(1));
-        assert_eq!(control.observe(Ok(desktop()), now), Ok(Change::Resume));
+        assert_eq!(
+            control.observe(Ok(desktop()), now, |_, _| false),
+            Ok(Change::Resume)
+        );
         assert!(!control.input(1));
         assert!(control.input(2));
         for d in [
@@ -169,12 +181,58 @@ mod tests {
                 ..desktop()
             },
         ] {
-            assert_eq!(g.observe(Ok(d), now), Err(Reason::LocalSessionChanged));
+            assert_eq!(
+                g.observe(Ok(d), now, |_, _| false),
+                Err(Reason::LocalSessionChanged)
+            );
         }
         assert_eq!(
-            g.observe(Err(Reason::PermissionNotGranted), now),
+            g.observe(Err(Reason::PermissionNotGranted), now, |_, _| false),
             Err(Reason::PermissionNotGranted)
         );
+    }
+
+    #[test]
+    fn only_a_paused_session_moves_to_a_desktop_the_backend_vouches_for() {
+        let now = Instant::now();
+        let lock = Desktop {
+            worker: 7,
+            ..desktop()
+        };
+        let mut g = Gate::new(desktop(), Permission::Control, now);
+        // Running: another desktop is always a session change, whoever vouches for it.
+        assert_eq!(
+            g.observe(Ok(lock), now, |_, _| true),
+            Err(Reason::LocalSessionChanged)
+        );
+        g.observe(Err(Reason::DesktopUnavailable), now, |_, _| false)
+            .unwrap();
+        assert_eq!(
+            g.observe(Ok(lock), now, |_, _| false),
+            Err(Reason::LocalSessionChanged)
+        );
+        assert_eq!(
+            g.observe(Ok(lock), now, |previous, next| {
+                previous.worker == 1 && next.worker == 7
+            }),
+            Ok(Change::Resume)
+        );
+        assert!(g.input(2));
+        assert_eq!(g.desktop.worker, 7);
+        // Back on the first desktop needs its own voucher and another epoch.
+        assert_eq!(
+            g.observe(Err(Reason::DesktopUnavailable), now, |_, _| true),
+            Ok(Change::Pause)
+        );
+        assert_eq!(
+            g.observe(Ok(desktop()), now, |_, _| false),
+            Err(Reason::LocalSessionChanged)
+        );
+        assert_eq!(
+            g.observe(Ok(desktop()), now, |_, _| true),
+            Ok(Change::Resume)
+        );
+        assert!(g.input(3));
     }
 
     #[tokio::test(start_paused = true)]
@@ -196,17 +254,19 @@ mod tests {
         let start = Instant::now();
         let mut a = Gate::new(desktop(), Permission::Control, start);
         let mut b = Gate::new(desktop(), Permission::Control, start);
-        b.observe(Err(Reason::DesktopUnavailable), start).unwrap();
+        b.observe(Err(Reason::DesktopUnavailable), start, |_, _| false)
+            .unwrap();
         tokio::time::advance(Duration::from_secs(119)).await;
         let now = Instant::now();
-        a.observe(Err(Reason::DesktopUnavailable), now).unwrap();
+        a.observe(Err(Reason::DesktopUnavailable), now, |_, _| false)
+            .unwrap();
         b.confirm(now).unwrap();
         assert!(a.check(now).is_ok());
         tokio::time::advance(Duration::from_secs(1)).await;
         let now = Instant::now();
         assert_eq!(a.confirm(now), Err(Reason::AuthConfirmTimeout));
         assert_eq!(
-            b.observe(Ok(desktop()), now),
+            b.observe(Ok(desktop()), now, |_, _| false),
             Err(Reason::DesktopUnavailable)
         );
     }

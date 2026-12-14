@@ -26,19 +26,33 @@ fn unsupported() -> AgentStatus {
     }
 }
 
-/// Only the activation path may pass true.
-pub fn status(prompt: bool) -> AgentStatus {
-    platform::check(prompt).1
+/// The desktop a worker may touch. A login worker stays inside its own session. The secure
+/// worker follows the console's input desktop wherever it is not `Default`, on one thread
+/// that owns no window. Secure desktop design 3.1 and 3.4.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Scope {
+    #[default]
+    Login,
+    Secure,
 }
 
-pub fn active_session() -> Result<u64> {
-    let (id, status) = platform::check(false);
+/// Only the activation path may pass true.
+pub fn status(scope: Scope, prompt: bool) -> AgentStatus {
+    platform::check(scope, prompt).1
+}
+
+pub fn active_session(scope: Scope) -> Result<u64> {
+    let (id, status) = platform::check(scope, false);
     ensure!(
         status.desktop_available,
         "desktop unavailable: {:?}",
         status.unavailable_reason()
     );
-    id.context("no active session")
+    id.context(if scope == Scope::Secure {
+        "no secure desktop"
+    } else {
+        "no active session"
+    })
 }
 
 fn pixel_bytes(w: u32, h: u32) -> Result<usize> {
@@ -50,21 +64,30 @@ fn pixel_bytes(w: u32, h: u32) -> Result<usize> {
 }
 
 pub struct Capture {
+    scope: Scope,
     source: platform::Source,
     frames: guard::Frames,
 }
 impl Capture {
-    pub fn new() -> Result<Self> {
-        let session = active_session()?;
+    pub fn new(scope: Scope) -> Result<Self> {
+        let session = active_session(scope)?;
+        // Only Windows has a secure desktop; the check above refused the scope elsewhere.
+        #[cfg(windows)]
+        let source = platform::Source::for_scope(scope)?;
+        #[cfg(not(windows))]
         let source = platform::Source::new()?;
         Ok(Self {
+            scope,
             source,
             frames: guard::Frames::new(session),
         })
     }
     pub fn capture(&mut self, force: bool) -> Result<Option<Pixels>> {
-        self.frames
-            .capture(force, || active_session().ok(), || self.source.read(force))
+        self.frames.capture(
+            force,
+            || active_session(self.scope).ok(),
+            || self.source.read(force),
+        )
     }
 }
 #[cfg(any(target_os = "linux", windows, test))]
@@ -81,6 +104,11 @@ mod windows_session;
 #[cfg(windows)]
 pub use platform::console_session;
 #[cfg(windows)]
-pub use platform::{current_login, login, logins, output_changed, session_state};
+pub use platform::{
+    attach_secure, current_login, filetime, follow_secure, login, logins, output_changed,
+    session_state,
+};
 #[cfg(windows)]
-pub use windows_session::{Console, ConsoleEvent, ConsoleState, Login, describe, transition};
+pub use windows_session::{
+    Console, ConsoleEvent, ConsoleState, Follow, Login, describe, transition,
+};

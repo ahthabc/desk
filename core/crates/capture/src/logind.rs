@@ -125,7 +125,10 @@ pub fn session_id() -> Option<u64> {
     Some(local(0, unsafe { libc::geteuid() })?.0)
 }
 
-pub(crate) fn check(_prompt: bool) -> (Option<u64>, AgentStatus) {
+pub(crate) fn check(scope: Scope, _prompt: bool) -> (Option<u64>, AgentStatus) {
+    if scope == Scope::Secure {
+        return (None, unsupported());
+    }
     let Some((number, id)) = local(0, unsafe { libc::geteuid() }) else {
         return (None, guard::probe(None, None, None));
     };

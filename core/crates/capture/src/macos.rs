@@ -48,7 +48,10 @@ pub fn peer_session(asid: u32, uid: u32) -> Option<u64> {
     }
     console(asid, uid).0
 }
-pub(crate) fn check(prompt: bool) -> (Option<u64>, AgentStatus) {
+pub(crate) fn check(scope: Scope, prompt: bool) -> (Option<u64>, AgentStatus) {
+    if scope == Scope::Secure {
+        return (None, unsupported());
+    }
     let (id, locked) = console(0, 0);
     if id.is_none() {
         return (None, guard::probe(id, locked, None));

@@ -106,7 +106,7 @@ async fn service() -> Result<()> {
     }
 }
 
-const HELP: &str = "desk-agent enroll --server https://HOST [--token TOKEN] [--ca FILE.pem]\ndesk-agent config secure-desktop on|off\ndesk-agent console [--watch]  (Windows, read-only)\ndesk-agent status | unenroll | service | worker | desktop";
+const HELP: &str = "desk-agent enroll --server https://HOST [--token TOKEN] [--ca FILE.pem]\ndesk-agent config secure-desktop on|off\ndesk-agent console [--watch]  (Windows, read-only)\ndesk-agent status | unenroll | service | worker | secure-worker | desktop";
 
 /// Local administrator switch for the Windows secure desktop, design 4.2.
 /// The running service rereads it within half a second.
@@ -148,6 +148,9 @@ fn main() -> Result<()> {
         #[cfg(target_os = "macos")]
         Some("permissions") if args.len() == 1 => std::process::exit(desk_capture::permissions()),
         Some("worker") if args.len() == 1 => runtime()?.block_on(platform::worker_main())?,
+        // Started by the service as LocalSystem on the console's Winlogon desktop.
+        #[cfg(windows)]
+        Some("secure-worker") if args.len() == 1 => runtime()?.block_on(windows::secure_main())?,
         Some("service") if args.len() == 1 => {
             #[cfg(unix)]
             runtime()?.block_on(service())?;

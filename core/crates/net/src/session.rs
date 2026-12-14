@@ -108,6 +108,15 @@ impl Network {
     }
 }
 
+/// What a verified ticket names, before the reservation consumes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TicketTarget {
+    pub desktop_id: String,
+    /// Signed permission to operate the console's secure desktops, design 5.2.
+    /// Only a control ticket bound to a desktop can carry it.
+    pub secure_desktop: bool,
+}
+
 pub struct Device {
     network: Network,
     key: DeviceKey,
@@ -185,13 +194,16 @@ impl Device {
     }
 
     /// Verify before choosing a local worker. Reservation rechecks time and consumes the ticket.
-    pub fn verified_target(&self, req: &ConnectRequest) -> Result<String, Reason> {
+    pub fn verified_target(&self, req: &ConnectRequest) -> Result<TicketTarget, Reason> {
         let (base, at) = self.clock.ok_or(Reason::TicketInvalid)?;
         let now = base.saturating_add(at.elapsed().as_millis() as i64);
         self.slots
             .verifier
             .check(req.ticket.as_ref().ok_or(Reason::TicketInvalid)?, now)
-            .map(|ticket| ticket.desktop_id)
+            .map(|ticket| TicketTarget {
+                desktop_id: ticket.desktop_id,
+                secure_desktop: ticket.secure_desktop,
+            })
             .map_err(|_| Reason::TicketInvalid)
     }
 

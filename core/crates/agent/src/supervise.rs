@@ -1,12 +1,12 @@
-//! Local process supervision shared by the user worker and, later, the secure
-//! worker: pipe peer identity, pipe ACLs, retiring a child and the local switch.
+//! Local process supervision shared by the user worker and the secure worker: pipe peer
+//! identity, pipe ACLs, retiring a child and the local switch.
 
 use anyhow::{Result, ensure};
 use tokio::time::{Duration, Instant, sleep};
 
-/// The secure worker (design step 4) does not exist yet. Until it does, the local
-/// switch is stored and audited but never lists the logon screen or reports support.
-pub const SECURE_WORKER_READY: bool = false;
+/// Whether the secure worker (design step 4) exists. Until it does, the local switch is
+/// stored and audited but never lists the logon screen or reports support.
+pub const SECURE_WORKER_READY: bool = true;
 
 pub fn effective(switch: crate::storage::Switch, worker_ready: bool) -> bool {
     switch.enabled() && worker_ready
@@ -38,8 +38,8 @@ pub fn accept(expected: Peer, actual: Peer) -> Result<()> {
 
 /// User worker pipe: SYSTEM full access, the interactive user read and write.
 pub const USER_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GRGW;;;IU)";
-/// Secure worker pipe: SYSTEM only. Created by the secure worker in step 4.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Secure worker pipe: SYSTEM only. The service creates it for the secure worker.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub const SECURE_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)";
 
 /// Parse a protected DACL made only of plain allow entries, as (rights, trustee).
@@ -164,13 +164,18 @@ mod tests {
     }
 
     #[test]
-    fn the_local_switch_has_no_effect_before_the_secure_worker_exists() {
+    fn the_local_switch_only_counts_with_the_secure_worker_in_place() {
         use crate::storage::Switch;
         assert!(!effective(Switch::On, false));
         assert!(!effective(Switch::Off, true));
         assert!(!effective(Switch::Invalid("malformed"), true));
         assert!(effective(Switch::On, true));
-        // Step 3 keeps the switch inert: no logon screen and no reported support.
-        assert!(!effective(Switch::On, SECURE_WORKER_READY));
+        // With the secure worker in place the local switch is the device's half of the key.
+        assert!(effective(Switch::On, SECURE_WORKER_READY));
+        assert!(!effective(
+            Switch::Invalid("malformed"),
+            SECURE_WORKER_READY
+        ));
+        assert!(!effective(Switch::Off, SECURE_WORKER_READY));
     }
 }

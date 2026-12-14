@@ -113,6 +113,31 @@ pub fn console(
     })
 }
 
+/// What the secure worker does with the desktop that receives input now. Design 3.4.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Follow {
+    /// The attached desktop still receives input.
+    Stay,
+    /// A user desktop. The secure worker never captures or types there.
+    Leave,
+    /// Another secure desktop: release everything and attach to it.
+    Switch(String),
+    /// The input desktop cannot be opened, or this thread's own desktop is unknown.
+    Denied,
+}
+
+/// `input` is the desktop receiving input in this session, `thread` the one the secure
+/// worker is attached to. It serves a desktop only while that desktop is neither
+/// `Default` nor out of reach.
+pub fn follow(input: Option<&str>, thread: Option<&str>) -> Follow {
+    match (input, thread) {
+        (Some(name), _) if name.eq_ignore_ascii_case("Default") => Follow::Leave,
+        (None, _) | (Some(_), None) => Follow::Denied,
+        (Some(name), Some(current)) if name.eq_ignore_ascii_case(current) => Follow::Stay,
+        (Some(name), Some(_)) => Follow::Switch(name.to_owned()),
+    }
+}
+
 /// One line for `desk-agent console`. Never includes the user name.
 pub fn describe(console: Option<&Console>) -> String {
     let Some(c) = console else {
@@ -298,6 +323,36 @@ mod tests {
         assert!(describe(Some(&locked)).contains("state=locked logon=10"));
         let open = console(1, 1, Active, 20, Some((user(1, 10), false))).unwrap();
         assert!(describe(Some(&open)).contains("state=unlocked logon=10"));
+    }
+
+    #[test]
+    fn secure_worker_leaves_the_user_desktop_and_follows_only_secure_ones() {
+        use Follow::*;
+        // Whatever the worker is attached to, a user desktop is never served.
+        for thread in [
+            None,
+            Some("Winlogon"),
+            Some("Default"),
+            Some("Screen-saver"),
+        ] {
+            assert_eq!(follow(Some("Default"), thread), Leave);
+            assert_eq!(follow(Some("default"), thread), Leave);
+            // Nor is a desktop Windows does not let it open.
+            assert_eq!(follow(None, thread), Denied);
+        }
+        assert_eq!(follow(Some("Winlogon"), None), Denied);
+        assert_eq!(follow(Some("Winlogon"), Some("Winlogon")), Stay);
+        assert_eq!(follow(Some("Winlogon"), Some("winlogon")), Stay);
+        // Logon, lock and UAC all share `Winlogon`. A screen saver is another desktop
+        // with the same rule: release, attach, and wait for a new desktop epoch.
+        assert_eq!(
+            follow(Some("Screen-saver"), Some("Winlogon")),
+            Switch("Screen-saver".into())
+        );
+        assert_eq!(
+            follow(Some("Winlogon"), Some("Screen-saver")),
+            Switch("Winlogon".into())
+        );
     }
 
     #[test]

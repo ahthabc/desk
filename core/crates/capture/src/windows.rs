@@ -1,4 +1,5 @@
 use super::*;
+use windows::core::PCWSTR;
 use windows::{
     Win32::{
         Foundation::{HANDLE, HMODULE},
@@ -7,13 +8,19 @@ use windows::{
             Direct3D11::*,
             Dxgi::{Common::*, *},
         },
-        System::{RemoteDesktop::*, StationsAndDesktops::*, Threading::GetCurrentThreadId},
+        System::{
+            RemoteDesktop::*, StationsAndDesktops::*, SystemInformation::GetSystemTimeAsFileTime,
+            Threading::GetCurrentThreadId,
+        },
     },
     core::Interface,
 };
 
 #[path = "windows_gdi.rs"]
 mod gdi;
+#[path = "windows_secure.rs"]
+mod secure;
+pub use secure::{attach_secure, filetime, follow_secure};
 
 // Optimus chooses the GPU before DXGI enumerates outputs. On hybrid laptops
 // the discrete adapter can advertise the primary display but fail duplication.
@@ -171,7 +178,7 @@ fn enumerate_logins() -> Vec<(Login, bool)> {
 pub fn session_id() -> Option<u64> {
     current_login().map(|(login, _)| login.stamp())
 }
-fn is_default(desktop: HDESK) -> Option<bool> {
+fn desktop_name(desktop: HDESK) -> Option<String> {
     let mut name = [0u16; 128];
     unsafe {
         GetUserObjectInformationW(
@@ -184,11 +191,10 @@ fn is_default(desktop: HDESK) -> Option<bool> {
     }
     .ok()?;
     let end = name.iter().position(|&v| v == 0)?;
-    Some(
-        String::from_utf16(&name[..end])
-            .ok()?
-            .eq_ignore_ascii_case("Default"),
-    )
+    String::from_utf16(&name[..end]).ok()
+}
+fn is_default(desktop: HDESK) -> Option<bool> {
+    Some(desktop_name(desktop)?.eq_ignore_ascii_case("Default"))
 }
 fn unlocked() -> Option<bool> {
     unsafe {
@@ -212,7 +218,10 @@ fn unlocked() -> Option<bool> {
         result
     }
 }
-pub(crate) fn check(_prompt: bool) -> (Option<u64>, AgentStatus) {
+pub(crate) fn check(scope: Scope, _prompt: bool) -> (Option<u64>, AgentStatus) {
+    if scope == Scope::Secure {
+        return secure::check();
+    }
     let data = process_session().and_then(info);
     let sid = data.and_then(identify).map(|(login, _)| login.stamp());
     let flags = data.map(|d| d.SessionFlags as u32);
@@ -278,14 +287,17 @@ pub fn output_changed(error: &anyhow::Error) -> bool {
         .is_some_and(|e| e.code() == DXGI_ERROR_ACCESS_LOST)
 }
 
-fn gdi_fallback(err: &anyhow::Error) -> Option<u32> {
-    use windows::Win32::Foundation::E_NOINTERFACE;
+fn gdi_fallback(err: &anyhow::Error, secure: bool) -> Option<u32> {
+    use windows::Win32::Foundation::{E_ACCESSDENIED, E_NOINTERFACE};
     let code = err.downcast_ref::<windows::core::Error>()?.code();
-    matches!(
+    let missing = matches!(
         code,
         DXGI_ERROR_NOT_FOUND | DXGI_ERROR_UNSUPPORTED | E_NOINTERFACE
-    )
-    .then_some(code.0 as u32)
+    );
+    // A secure desktop may simply not offer duplication. The worker is already on it
+    // by its own right, so this denial is not a reason to stop (design 3.4).
+    let denied = secure && matches!(code, E_ACCESSDENIED | DXGI_ERROR_ACCESS_DENIED);
+    (missing || denied).then_some(code.0 as u32)
 }
 
 pub(crate) enum Source {
@@ -294,12 +306,12 @@ pub(crate) enum Source {
 }
 
 impl Source {
-    pub fn new() -> Result<Self> {
+    pub fn for_scope(scope: Scope) -> Result<Self> {
         match DxgiSource::new() {
             Ok(source) => Ok(Self::Dxgi(Box::new(source))),
             // Never retry a denial, session change or lost access with another API.
             Err(e) => {
-                let Some(reason) = gdi_fallback(&e) else {
+                let Some(reason) = gdi_fallback(&e, scope == Scope::Secure) else {
                     return Err(e);
                 };
                 gdi::dimensions()?;
@@ -547,7 +559,7 @@ mod tests {
         for code in [DXGI_ERROR_NOT_FOUND, DXGI_ERROR_UNSUPPORTED, E_NOINTERFACE] {
             let error =
                 anyhow::Error::new(windows::core::Error::from_hresult(code)).context("DXGI");
-            let source = Source::Gdi(gdi_fallback(&error).unwrap());
+            let source = Source::Gdi(gdi_fallback(&error, false).unwrap());
             assert_eq!(source.dxgi_result(), code.0 as u32);
         }
         for code in [
@@ -557,18 +569,27 @@ mod tests {
             DXGI_ERROR_SESSION_DISCONNECTED,
             DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
         ] {
-            assert!(gdi_fallback(&windows::core::Error::from_hresult(code).into()).is_none());
+            let error = anyhow::Error::new(windows::core::Error::from_hresult(code));
+            assert!(gdi_fallback(&error, false).is_none());
+            // Only a secure worker may read the same screen with GDI after a denial.
+            assert_eq!(
+                gdi_fallback(&error, true).is_some(),
+                matches!(code, E_ACCESSDENIED | DXGI_ERROR_ACCESS_DENIED)
+            );
         }
-        assert!(gdi_fallback(&anyhow::anyhow!("unknown error")).is_none());
+        assert!(gdi_fallback(&anyhow::anyhow!("unknown error"), true).is_none());
     }
 
     #[test]
     #[ignore = "reads the primary display of the active Windows console"]
     fn gdi_primary_frame_with_simulated_dxgi_error() -> Result<()> {
-        let session = active_session()?;
+        let session = active_session(Scope::Login)?;
         let error = windows::core::Error::from_hresult(DXGI_ERROR_UNSUPPORTED);
         let mut source = Capture {
-            source: Source::Gdi(gdi_fallback(&error.into()).context("expected GDI fallback")?),
+            scope: Scope::Login,
+            source: Source::Gdi(
+                gdi_fallback(&error.into(), false).context("expected GDI fallback")?,
+            ),
             frames: guard::Frames::new(session),
         };
         let (width, height) = gdi::dimensions()?;
@@ -584,7 +605,7 @@ mod tests {
     #[ignore = "reads the primary display of the active Windows console"]
     fn dxgi_primary_frame() -> Result<()> {
         let (width, height) = dimensions()?;
-        let mut source = Capture::new()?;
+        let mut source = Capture::new(Scope::Login)?;
         assert_eq!(source.dxgi_result(), 0);
         ensure!(matches!(source.source, Source::Dxgi(_)), "fell back to GDI");
         for _ in 0..20 {

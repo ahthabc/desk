@@ -44,6 +44,18 @@ pub trait Backend: Send + Sync {
     fn instance(&self) -> Option<(u64, u64)> {
         self.desktop().ok().map(|d| (d.session, d.worker))
     }
+    /// The verified ticket names a desktop and carries, or does not carry, the Windows
+    /// secure desktop permission. Sent once before each reservation (design 4.4).
+    fn secure_grant(&self, _granted: bool) {}
+    /// Windows moves a paused session between the console's login worker and its secure
+    /// worker. The session loop resumes on the next desktop only when this accepts the move.
+    fn handover(&self, _previous: &Desktop, _next: &Desktop) -> bool {
+        false
+    }
+    /// The session is bound to a Windows secure desktop: logon, lock or UAC.
+    fn secure(&self) -> bool {
+        false
+    }
     fn command(&self, cmd: Command) -> Result<()>;
     fn subscribe(&self) -> mpsc::Receiver<(u32, Encoded)>;
     fn signal(&self, _state: Option<DeviceState>) {}
