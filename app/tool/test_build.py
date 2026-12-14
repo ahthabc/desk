@@ -1,6 +1,8 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import build
 
@@ -12,6 +14,17 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(build.product_path("windows", "AMD64"), build.APP / "build/windows/x64/runner/Release")
         with self.assertRaises(ValueError):
             build.product_path("linux", "armv7l")
+
+    def test_macos_signing_identity_defaults_to_ad_hoc(self):
+        # An ad-hoc signature changes with every build, so macOS asks again for
+        # screen recording, accessibility and keychain access. A fixed identity
+        # keeps those grants across local updates.
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(build.signing_identity(), "-")
+        with patch.dict(os.environ, {"DESK_CODESIGN_IDENTITY": " "}, clear=True):
+            self.assertEqual(build.signing_identity(), "-")
+        with patch.dict(os.environ, {"DESK_CODESIGN_IDENTITY": "ABCDEF0123"}, clear=True):
+            self.assertEqual(build.signing_identity(), "ABCDEF0123")
 
     def test_linux_bundle_receives_ffi_and_icon(self):
         with tempfile.TemporaryDirectory() as temp:

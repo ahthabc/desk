@@ -36,7 +36,15 @@ def vpx_path(links):
     return Path(matches[0])
 
 
+def signing_identity():
+    # "-" is ad-hoc. macOS then identifies the app by its exact code hash and
+    # asks for every permission again after each build. Set a certificate
+    # name or hash to keep the grants across local updates.
+    return os.environ.get("DESK_CODESIGN_IDENTITY", "").strip() or "-"
+
+
 def embed(target, bundle, rust):
+    identity = signing_identity()
     if target == "macos":
         frameworks = bundle / "Contents/Frameworks"
         ffi = frameworks / "libdesk_ffi.dylib"
@@ -49,16 +57,16 @@ def embed(target, bundle, rust):
         shutil.copy(rust / agent.name, agent)
         agent.chmod(0o755)
         run("install_name_tool", "-change", vpx, "@loader_path/../Frameworks/" + library.name, agent)
-        run("codesign", "--force", "--sign", "-", "--identifier", "com.desk.agent", agent)
+        run("codesign", "--force", "--sign", identity, "--identifier", "com.desk.agent", agent)
         for path in (ffi, library):
             path.chmod(0o755)
             run("install_name_tool", "-id", "@rpath/" + path.name, path)
         run("install_name_tool", "-change", vpx, "@loader_path/" + library.name, ffi)
         notices = bundle / "Contents/Resources"
         for path in (library, ffi):
-            run("codesign", "--force", "--sign", "-", path)
+            run("codesign", "--force", "--sign", identity, path)
         shutil.copy(APP / "licenses/libvpx.txt", notices)
-        run("codesign", "--force", "--sign", "-", "--entitlements",
+        run("codesign", "--force", "--sign", identity, "--entitlements",
             APP / "macos/Runner/Release.entitlements", bundle)
         run("codesign", "--verify", "--strict", "--deep", bundle)
     elif target == "linux":

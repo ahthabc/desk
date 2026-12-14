@@ -82,6 +82,8 @@ make package-client
 
 第一条命令编译主控、动态库和独立的设备端程序，并把动态库放入应用目录。单独运行 `flutter build` 会缺少 Rust 库。第二条命令包含第一条的工作，另将应用和设备端打包到 `app/build/installers/`，不会安装或注册服务。版本取自 [pubspec.yaml](pubspec.yaml)。打包工具、服务目录、签名与公证步骤见[安装包手册](../packaging/README.md)。
 
+macOS 本地构建默认使用临时签名。系统按代码哈希识别这类应用，每次重新构建后都会重新询问屏幕录制、辅助功能和钥匙串授权。需要在本机反复更新测试时，构建前设置 `DESK_CODESIGN_IDENTITY` 为钥匙串中的签名证书名称或哈希（`security find-identity -v -p codesigning` 可列出），授权会在同一证书签名的各次构建之间保留。应用名称和 Bundle ID 也要保持不变。
+
 ## 连接设备
 
 1. 输入服务器 HTTPS 地址，例如 `https://desk.example.org:8443`，不要填写 API 路径。证书必须受信任，信令服务需支持 TLS 1.3。按服务器要求首次扫描二维码或手工绑定验证器，再输入动态验证码。
