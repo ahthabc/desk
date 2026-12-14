@@ -6,7 +6,7 @@ use crate::{
     platform,
 };
 use anyhow::{Context, Result, ensure};
-use desk_capture::Capture;
+use desk_capture::{Access, Capture};
 use desk_codec::Vp9Encoder;
 use desk_input::Input;
 use desk_proto::v1::Reason;
@@ -23,9 +23,9 @@ struct Video {
 
 // Owned by the interactive worker. Dropping the task on a broken pipe or
 // a local revocation must have the same effect as a clean Stop.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 struct LockOnEnd(u64);
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 impl LockOnEnd {
     fn matches(&self, current: Option<u64>) -> bool {
         current == Some(self.0)
@@ -42,6 +42,16 @@ impl Drop for LockOnEnd {
         }
     }
 }
+// Armed only after a lock screen epoch: a remote unlock must not leave the
+// desktop open once the session ends.
+#[cfg(all(target_os = "macos", not(test)))]
+impl Drop for LockOnEnd {
+    fn drop(&mut self) {
+        if self.matches(desk_capture::session_id()) && !desk_capture::lock_screen_now() {
+            eprintln!("Desk: macOS could not lock the screen");
+        }
+    }
+}
 
 #[derive(Default)]
 struct Worker {
@@ -52,7 +62,12 @@ struct Worker {
     waiting_for_pause: bool,
     started: bool,
     control: bool,
-    #[cfg(any(windows, test))]
+    // What the current epoch may operate, from the service's Start.
+    access: Access,
+    // This run has served the lock screen at least once.
+    #[cfg(any(windows, target_os = "macos", test))]
+    lock_used: bool,
+    #[cfg(any(windows, target_os = "macos", test))]
     lock_on_end: Option<LockOnEnd>,
     #[cfg(any(windows, test))]
     output_reset: bool,
@@ -73,9 +88,16 @@ fn fresh_permissions() -> std::io::Result<std::process::Child> {
 }
 
 impl Worker {
-    #[cfg(any(windows, test))]
-    fn arm_lock(&mut self, sid: u64, run: u64, epoch: u32, control: bool) {
-        if control && self.gate.allows(run, epoch) {
+    /// Windows locks after every CONTROL session, macOS only after one that
+    /// unlocked the screen.
+    #[cfg(any(windows, target_os = "macos", test))]
+    fn locks_on_end(&self) -> bool {
+        self.control && (cfg!(windows) || self.lock_used)
+    }
+
+    #[cfg(any(windows, target_os = "macos", test))]
+    fn arm_lock(&mut self, sid: u64, run: u64, epoch: u32, lock: bool) {
+        if lock && self.gate.allows(run, epoch) {
             self.lock_on_end.get_or_insert(LockOnEnd(sid));
         }
     }
@@ -121,12 +143,14 @@ impl Worker {
         // 显示器重配期间可能暂时没有有效尺寸。保留当前 worker 和会话身份，
         // 由下一次心跳重新探测，已开始的会话仍须经过正常的暂停握手。
         let mut display_pending = false;
-        let (width, height) = if status.desktop_available && !self.waiting_for_pause {
+        let ready = status.desktop_available || status.macos_lock_screen_ready;
+        let (width, height) = if ready && !self.waiting_for_pause {
             match dimensions() {
                 Ok((w, h)) if w > 0 && h > 0 => desk_codec::dimensions(w, h),
                 _ => {
                     display_pending = true;
                     status.desktop_available = false;
+                    status.macos_lock_screen_ready = false;
                     status.unavailable_reason = Reason::DesktopUnavailable as _;
                     (0, 0)
                 }
@@ -134,13 +158,15 @@ impl Worker {
         } else {
             (0, 0)
         };
-        if !status.desktop_available && self.started {
+        // 锁屏代次只在锁屏时有效，普通代次只在解锁时有效。
+        if !self.access.allowed(&status) && self.started {
             self.pause();
             // 防止瞬间锁屏又解锁，服务尚未收到锁屏消息就恢复旧代次。
             self.waiting_for_pause = true;
         }
-        if self.waiting_for_pause && status.desktop_available {
+        if self.waiting_for_pause {
             status.desktop_available = false;
+            status.macos_lock_screen_ready = false;
             status.unavailable_reason = Reason::DesktopUnavailable as _;
         }
         Packet {
@@ -156,11 +182,11 @@ impl Worker {
         if !self.gate.allows(msg.session, msg.epoch) {
             return Ok(None);
         }
-        if desk_capture::active_session().ok() != Some(sid) {
+        if desk_capture::session_for(self.access).ok() != Some(sid) {
             return Ok(Some(self.report(false)));
         }
-        #[cfg(any(windows, test))]
-        self.arm_lock(sid, msg.session, msg.epoch, self.control);
+        #[cfg(any(windows, target_os = "macos", test))]
+        self.arm_lock(sid, msg.session, msg.epoch, self.locks_on_end());
         if msg.kind() == Kind::Input {
             if !self.control {
                 return Ok(None);
@@ -168,7 +194,7 @@ impl Worker {
             let event = msg.input.context("missing input")?;
             if event.desktop_epoch == msg.epoch {
                 if self.input.is_none() {
-                    self.input = Some(Input::new()?);
+                    self.input = Some(Input::new(self.access)?);
                 }
                 self.input.as_mut().unwrap().apply(&event)?;
             }
@@ -176,7 +202,7 @@ impl Worker {
         }
         if self.video.is_none() {
             self.video = Some(Video {
-                capture: Capture::new()?,
+                capture: Capture::new(self.access)?,
                 encoder: Vp9Encoder::new(self.size.0, self.size.1)?,
                 first: true,
             });
@@ -192,7 +218,7 @@ impl Worker {
         {
             self.output_reset = false;
         }
-        if desk_capture::active_session().ok() != Some(sid) {
+        if desk_capture::session_for(self.access).ok() != Some(sid) {
             return Ok(Some(self.report(false)));
         }
         Ok(Some(Packet {
@@ -255,8 +281,22 @@ pub async fn run_with_policy(
                 worker.size = (msg.width, msg.height);
                 worker.started = true;
                 worker.control = msg.control;
+                worker.access = if msg.lock_screen {
+                    Access::LockScreen
+                } else {
+                    Access::Desktop
+                };
+                #[cfg(any(windows, target_os = "macos", test))]
+                {
+                    worker.lock_used |= msg.lock_screen;
+                }
                 if worker.gate.start(msg.session, msg.epoch) {
-                    if local.is_some_and(|hub| hub.preapproved(msg.session)) {
+                    // Nobody at a locked Mac can answer a dialog. The service grants
+                    // a lock screen epoch only under a secure ticket and the local key;
+                    // check here that the screen really is locked before skipping it.
+                    let locked = msg.lock_screen
+                        && desk_capture::session_for(Access::LockScreen).ok() == Some(sid);
+                    if locked || local.is_some_and(|hub| hub.preapproved(msg.session)) {
                         approval = None;
                         worker.gate.consent(msg.session);
                     } else {
@@ -274,10 +314,15 @@ pub async fn run_with_policy(
                     approval = None;
                     worker.gate.stop();
                     worker.control = false;
+                    worker.access = Access::Desktop;
+                    #[cfg(any(windows, target_os = "macos", test))]
+                    {
+                        worker.lock_on_end = None;
+                        worker.lock_used = false;
+                    }
                     #[cfg(any(windows, test))]
                     {
                         worker.output_reset = false;
-                        worker.lock_on_end = None;
                     }
                 }
             }
@@ -330,6 +375,55 @@ mod tests {
         assert!(!guard.matches(Some(7)));
         assert!(guard.matches(Some(6)));
         assert!(worker.lock_on_end.is_none());
+    }
+
+    #[test]
+    fn an_epoch_pauses_when_the_screen_leaves_its_lock_state() {
+        let locked = desk_proto::v1::AgentStatus {
+            macos_lock_screen_ready: true,
+            unavailable_reason: Reason::DesktopUnavailable as _,
+            ..Default::default()
+        };
+        let unlocked = desk_proto::v1::AgentStatus {
+            desktop_available: true,
+            ..Default::default()
+        };
+        for (access, same, other) in [
+            (Access::LockScreen, &locked, &unlocked),
+            (Access::Desktop, &unlocked, &locked),
+        ] {
+            let mut worker = Worker {
+                started: true,
+                access,
+                ..Default::default()
+            };
+            let kept = worker.report_with(same.clone(), || Ok((1280, 800)));
+            assert!(worker.started && !worker.waiting_for_pause);
+            assert_eq!((kept.width, kept.height), (1280, 800));
+            let moved = worker.report_with(other.clone(), || Ok((1280, 800)));
+            assert!(!worker.started && worker.waiting_for_pause);
+            let status = moved.status.unwrap();
+            // Neither state may be offered again until the service pauses this epoch.
+            assert!(!status.desktop_available && !status.macos_lock_screen_ready);
+            let held = worker
+                .report_with(same.clone(), || Ok((1280, 800)))
+                .status
+                .unwrap();
+            assert!(!held.desktop_available && !held.macos_lock_screen_ready);
+        }
+    }
+
+    #[test]
+    fn macos_locks_on_end_only_after_serving_the_lock_screen() {
+        let mut worker = Worker {
+            control: true,
+            ..Default::default()
+        };
+        assert_eq!(worker.locks_on_end(), cfg!(windows));
+        worker.lock_used = true;
+        assert!(worker.locks_on_end());
+        worker.control = false;
+        assert!(!worker.locks_on_end());
     }
 
     #[test]

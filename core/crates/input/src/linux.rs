@@ -10,7 +10,7 @@ pub(super) struct Device {
     root: u32,
 }
 impl Device {
-    pub fn new() -> Result<Self> {
+    pub fn new(_access: Access) -> Result<Self> {
         let (conn, screen) = x11rb::connect(None)?;
         let root = conn.setup().roots[screen].root;
         conn.xtest_get_version(2, 2)?.reply()?;
@@ -98,7 +98,7 @@ fn xvfb_moves_and_releases_keys() -> Result<()> {
         std::env::var("DESK_TEST_XVFB")? == "1" && std::env::var("DISPLAY")? == ":99",
         "isolated Xvfb required"
     );
-    let mut device = Device::new()?;
+    let mut device = Device::new(Access::Desktop)?;
     device.send(Action::Move(1., 0.), &[])?;
     let pointer = device.conn.query_pointer(device.root)?.reply()?;
     assert_eq!((pointer.root_x, pointer.root_y), (799, 0));

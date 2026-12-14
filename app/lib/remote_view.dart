@@ -555,9 +555,11 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
                             style: const TextStyle(color: Color(0xff6ae1bd)),
                           ),
                           if (_info.secure)
-                            const Text(
-                              'Windows 安全桌面',
-                              style: TextStyle(color: Color(0xfff5c26b)),
+                            Text(
+                              widget.device.os == 'macOS'
+                                  ? 'Mac 锁屏'
+                                  : 'Windows 安全桌面',
+                              style: const TextStyle(color: Color(0xfff5c26b)),
                             ),
                           if (widget.rdpHost != null)
                             const Text('RDP · TLS')

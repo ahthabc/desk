@@ -27,6 +27,7 @@ import {
   missingPermissions,
   remoteControlLabel,
   secureDesktopCapable,
+  secureDesktopImpact,
   secureDesktopLabel,
   stateAction,
 } from './devices-admin';
@@ -323,7 +324,7 @@ function submit() {
       <Alert
         show-icon
         :type="action === 'delete' || action === 'disable' || action === 'secureOn' ? 'warning' : 'info'"
-        :message="impact[action]"
+        :message="action === 'secureOn' ? secureDesktopImpact(selected) : impact[action]"
       />
     </template>
     <Alert v-if="formError" type="error" show-icon :message="formError" />

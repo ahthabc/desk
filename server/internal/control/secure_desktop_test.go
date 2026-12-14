@@ -66,15 +66,21 @@ func TestSecureDesktopToggleIsAdminOnlyAndAudited(t *testing.T) {
 	setSecureDesktop(t, s, admin, randomID(), true, 404)
 }
 
-func TestSecureDesktopOnlyForWindowsServiceDevices(t *testing.T) {
+func TestSecureDesktopOnlyForWindowsServiceAndMacDevices(t *testing.T) {
 	s := testServer(t)
 	_, d, _, _ := secureFixture(t, s, &deskv1.AgentStatus{})
 	admin := accessFor(t, s, seedUser(t, s, "admin", "admin"))
-	for _, change := range []map[string]any{{"os": "macOS", "method": "token"}, {"os": "windows", "method": "desktop"}} {
+	for _, change := range []map[string]any{{"os": "linux", "method": "token"}, {"os": "windows", "method": "desktop"}} {
 		if err := s.DB.Model(&Device{}).Where("id = ?", d.ID).Updates(change).Error; err != nil {
 			t.Fatal(err)
 		}
 		setSecureDesktop(t, s, admin, d.ID, true, 409)
+	}
+	for _, change := range []map[string]any{{"os": "macos", "method": "token"}, {"os": "darwin", "method": "desktop"}} {
+		if err := s.DB.Model(&Device{}).Where("id = ?", d.ID).Updates(change).Error; err != nil {
+			t.Fatal(err)
+		}
+		setSecureDesktop(t, s, admin, d.ID, true, 200)
 	}
 	if err := s.DB.Model(&Device{}).Where("id = ?", d.ID).Updates(map[string]any{"os": "windows", "method": "approval"}).Error; err != nil {
 		t.Fatal(err)
@@ -120,6 +126,41 @@ func TestSecureDesktopTicketNeedsBothKeysControlAndConsole(t *testing.T) {
 			var row Session
 			if err := s.DB.Take(&row, "id = ?", claims.SessionId).Error; err != nil || row.SecureDesktop != tc.want {
 				t.Fatal("session row must record the signed grant", err)
+			}
+		})
+	}
+}
+
+// macOS 没有桌面选择，许可不带 desktop_id，同样需要两把钥匙和完全控制。
+func TestMacLockScreenTicketNeedsBothKeysAndControl(t *testing.T) {
+	cases := []struct {
+		name       string
+		method     string
+		server     bool
+		agent      bool
+		permission string
+		want       bool
+	}{
+		{"service, both keys, control", "token", true, true, "control", true},
+		{"desktop client, both keys, control", "desktop", true, true, "control", true},
+		{"server key off", "token", false, true, "control", false},
+		{"agent key off or old agent", "desktop", true, false, "control", false},
+		{"view only", "token", true, true, "view", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testServer(t)
+			_, d, p, token := secureFixture(t, s, &deskv1.AgentStatus{SupportsSecureDesktop: tc.agent})
+			if err := s.DB.Model(&d).Updates(map[string]any{"os": "macos", "method": tc.method, "secure_desktop_access": tc.server}).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := s.DB.Model(&p).Update("permission", tc.permission).Error; err != nil {
+				t.Fatal(err)
+			}
+			claims := issueClaims(t, s, token, map[string]string{"deviceId": d.ID, "permission": tc.permission,
+				"controllerPubkey": testDevicePublicKey(t)})
+			if claims.SecureDesktop != tc.want || claims.DesktopId != "" {
+				t.Fatalf("secure_desktop = %v desktop = %q, want %v", claims.SecureDesktop, claims.DesktopId, tc.want)
 			}
 		})
 	}

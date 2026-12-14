@@ -131,11 +131,17 @@ impl<B: Backend + 'static> Runtime<B> {
             return Ok(());
         }
         let received = Instant::now();
-        let initial = match self.device.verified_target(&req) {
-            Ok(target) => self.backend.initial_desktop(&target).await,
-            Err(reason) => Err(reason),
+        let (initial, secure) = match self.device.verified_target(&req) {
+            Ok((target, secure)) => match self.backend.initial_desktop(&target).await {
+                Err(Reason::DesktopUnavailable) if secure => (self.backend.lock_screen(), true),
+                initial => (initial, secure),
+            },
+            Err(reason) => (Err(reason), false),
         };
-        let desktop = || match (initial, self.backend.desktop()) {
+        let desktop = || match (
+            initial,
+            crate::current(&*self.backend, secure).map(|(d, _)| d),
+        ) {
             (Err(e), _) => Err(e),
             (Ok(a), Ok(b)) if a.worker != b.worker || a.session != b.session => {
                 Err(Reason::LocalSessionChanged)
@@ -213,7 +219,8 @@ impl<B: Backend + 'static> Runtime<B> {
             },
             link.channel.ack.permission(),
             confirmed,
-        );
+        )
+        .with_secure(secure);
         self.media
             .spawn(stream::serve(link, username, backend, gate, rx));
         self.active = Some(live);

@@ -19,6 +19,8 @@ pub(crate) struct Gate {
     pub desktop: Desktop,
     pub epoch: u32,
     permission: Permission,
+    /// The ticket grants secure desktop access; only CONTROL tickets carry it.
+    pub secure: bool,
     confirmed: Instant,
     paused: Option<Instant>,
 }
@@ -28,10 +30,15 @@ impl Gate {
         Self {
             desktop,
             permission,
+            secure: false,
             confirmed,
             paused: None,
             epoch: 1,
         }
+    }
+    pub fn with_secure(mut self, secure: bool) -> Self {
+        self.secure = secure && self.permission == Permission::Control;
+        self
     }
     pub fn input(&self, epoch: u32) -> bool {
         self.permission == Permission::Control && self.running() && epoch == self.epoch

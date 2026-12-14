@@ -53,6 +53,9 @@ pub struct Packet {
     // Windows only, local diagnostics. Missing on old workers or non-frame packets.
     #[prost(uint32, optional, tag = "14")]
     pub dxgi_result: Option<u32>,
+    // Start only. The epoch serves the macOS lock screen under a secure ticket.
+    #[prost(bool, tag = "15")]
+    pub lock_screen: bool,
 }
 
 impl Packet {

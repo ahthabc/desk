@@ -568,6 +568,7 @@ mod tests {
         let session = active_session()?;
         let error = windows::core::Error::from_hresult(DXGI_ERROR_UNSUPPORTED);
         let mut source = Capture {
+            access: Access::Desktop,
             source: Source::Gdi(gdi_fallback(&error.into()).context("expected GDI fallback")?),
             frames: guard::Frames::new(session),
         };
@@ -584,7 +585,7 @@ mod tests {
     #[ignore = "reads the primary display of the active Windows console"]
     fn dxgi_primary_frame() -> Result<()> {
         let (width, height) = dimensions()?;
-        let mut source = Capture::new()?;
+        let mut source = Capture::new(Access::Desktop)?;
         assert_eq!(source.dxgi_result(), 0);
         ensure!(matches!(source.source, Source::Dxgi(_)), "fell back to GDI");
         for _ in 0..20 {

@@ -97,6 +97,7 @@ pub(crate) async fn serve<B: Backend>(
                 desktop: gate.desktop,
                 username: username.clone(),
                 control: gate.input(gate.epoch),
+                secure: gate.secure,
             })
         };
         begin(&gate)?;
@@ -110,7 +111,9 @@ pub(crate) async fn serve<B: Backend>(
                     gate.confirm((*lease.borrow_and_update())?)?;
                 }
                 _ = clock.tick() => {
-                    let desktop = backend.desktop();
+                    let reached = crate::current(&*backend, gate.secure);
+                    let lock_screen = matches!(reached, Ok((_, true)));
+                    let desktop = reached.map(|(d, _)| d);
                     let now = Instant::now();
                     if matches!(desktop, Err(Reason::DesktopUnavailable))
                         && backend.instance()
@@ -137,8 +140,8 @@ pub(crate) async fn serve<B: Backend>(
                         let msg = DesktopState {
                             available,
                             desktop_epoch: gate.epoch,
-                            // 第 5 步由安全 worker 的状态填写。
-                            secure: false,
+                            // Windows 的第 5 步由安全 worker 的状态填写。
+                            secure: available && lock_screen,
                             reason: if available {
                                 0
                             } else {

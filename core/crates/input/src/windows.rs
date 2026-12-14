@@ -17,7 +17,7 @@ fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: i32) -> INPUT {
 }
 pub(super) struct Device;
 impl Device {
-    pub fn new() -> Result<Self> {
+    pub fn new(_access: Access) -> Result<Self> {
         Ok(Self)
     }
     pub fn send(&mut self, action: Action, _held: &[Control]) -> Result<()> {

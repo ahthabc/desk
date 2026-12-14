@@ -204,6 +204,9 @@ message AgentStatus {
   // Windows 已明确报告当前用户会话锁定。仅用于显示，不授予访问权限。
   // 未知、UAC 或显示器不可用时不设置，旧版仍按 unavailable_reason 处理。
   bool windows_session_locked = 8;
+  // macOS 控制台用户已锁屏，且 worker 可在锁屏界面上采集和输入。desktop_available
+  // 仍为 false，只有带安全桌面许可的票据才能使用。旧版不发送。
+  bool macos_lock_screen_ready = 9;
 }
 
 message WindowsDesktop {

@@ -106,9 +106,10 @@ async fn service() -> Result<()> {
     }
 }
 
-const HELP: &str = "desk-agent enroll --server https://HOST [--token TOKEN] [--ca FILE.pem]\ndesk-agent config secure-desktop on|off\ndesk-agent console [--watch]  (Windows, read-only)\ndesk-agent status | unenroll | service | worker | desktop";
+const HELP: &str = "desk-agent enroll --server https://HOST [--token TOKEN] [--ca FILE.pem]\ndesk-agent config secure-desktop on|off  (Windows, macOS)\ndesk-agent console [--watch]  (Windows, read-only)\ndesk-agent status | unenroll | service | worker | desktop";
 
-/// Local administrator switch for the Windows secure desktop, design 4.2.
+/// Local administrator switch for the Windows secure desktop (design 4.2) and
+/// the macOS lock screen.
 /// The running service rereads it within half a second.
 fn configure_secure_desktop(store: &Store, value: &str) -> Result<String> {
     let enabled = match value {
@@ -116,10 +117,14 @@ fn configure_secure_desktop(store: &Store, value: &str) -> Result<String> {
         "off" => false,
         _ => bail!(HELP),
     };
-    if !cfg!(windows) {
-        bail!("安全桌面访问仅支持 Windows 独立服务");
+    if !cfg!(any(windows, target_os = "macos")) {
+        bail!("安全桌面访问仅支持 Windows 和 macOS 独立服务");
     }
-    let actor = std::env::var("USERNAME").unwrap_or_else(|_| "unknown".into());
+    // sudo keeps the administrator's own name in SUDO_USER.
+    let actor = ["USERNAME", "SUDO_USER", "USER"]
+        .into_iter()
+        .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| "unknown".into());
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis()
@@ -186,13 +191,23 @@ mod config_tests {
     use super::*;
 
     #[test]
-    fn secure_desktop_switch_is_windows_only_and_takes_only_on_or_off() -> Result<()> {
+    fn secure_desktop_switch_takes_only_on_or_off_and_skips_linux() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store(dir.path().to_owned());
         assert!(configure_secure_desktop(&store, "yes").is_err());
-        assert!(configure_secure_desktop(&store, "on").is_err());
         assert_eq!(store.secure_switch(), storage::Switch::Off);
         assert!(!dir.path().join("audit.log").exists());
+        if cfg!(target_os = "macos") {
+            assert_eq!(configure_secure_desktop(&store, "on")?, "secure_desktop=on");
+            assert_eq!(
+                configure_secure_desktop(&store, "off")?,
+                "secure_desktop=off"
+            );
+            assert!(dir.path().join("audit.log").exists());
+        } else {
+            assert!(configure_secure_desktop(&store, "on").is_err());
+            assert_eq!(store.secure_switch(), storage::Switch::Off);
+        }
         Ok(())
     }
 }

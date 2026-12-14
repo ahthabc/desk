@@ -3,6 +3,7 @@
 #import <IOKit/IOKitLib.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #include <bsm/audit.h>
+#include <dlfcn.h>
 #include <unistd.h>
 
 // The LaunchDaemon has no Quartz session. Match kernel audit credentials to
@@ -40,6 +41,19 @@ uint32_t desk_console(uint32_t peer_asid, uint32_t uid, int *locked) {
         }
         return 0;
     }
+}
+
+// macOS has no public call to lock the screen at once. Resolve the private
+// entry point at run time so that a system without it fails gracefully.
+int desk_lock_screen(void) {
+    static int (*lock)(void) = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *login = dlopen("/System/Library/PrivateFrameworks/login.framework/login",
+                             RTLD_LAZY | RTLD_LOCAL);
+        if (login) lock = (int (*)(void))dlsym(login, "SACLockScreenImmediate");
+    });
+    return lock && lock() == 0;
 }
 
 int desk_permissions(int prompt) {

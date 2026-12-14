@@ -185,14 +185,22 @@ impl Device {
     }
 
     /// Verify before choosing a local worker. Reservation rechecks time and consumes the ticket.
-    pub fn verified_target(&self, req: &ConnectRequest) -> Result<String, Reason> {
+    /// Returns the selected desktop, empty for the default one, and the secure desktop grant.
+    pub fn verified_target(&self, req: &ConnectRequest) -> Result<(String, bool), Reason> {
         let (base, at) = self.clock.ok_or(Reason::TicketInvalid)?;
         let now = base.saturating_add(at.elapsed().as_millis() as i64);
         self.slots
             .verifier
             .check(req.ticket.as_ref().ok_or(Reason::TicketInvalid)?, now)
-            .map(|ticket| ticket.desktop_id)
             .map_err(|_| Reason::TicketInvalid)
+            .and_then(|ticket| {
+                // A Windows grant names the console it was issued for and never
+                // follows the default desktop.
+                if cfg!(windows) && ticket.secure_desktop && ticket.desktop_id.is_empty() {
+                    return Err(Reason::TicketInvalid);
+                }
+                Ok((ticket.desktop_id, ticket.secure_desktop))
+            })
     }
 
     pub fn end(&mut self, reason: Reason) {

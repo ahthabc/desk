@@ -202,10 +202,9 @@ impl TicketVerifier {
         {
             return Err(TicketError::BadField("desktop_id"));
         }
-        // 安全桌面授权不能用于仅查看票据，也不能随默认桌面改变目标。
-        if ticket.secure_desktop
-            && (ticket.permission() != Permission::Control || ticket.desktop_id.is_empty())
-        {
+        // 安全桌面授权不能用于仅查看票据。Windows 还要求指定桌面，由设备端检查；
+        // macOS 没有桌面选择，绑定的是控制台用户的 worker。
+        if ticket.secure_desktop && ticket.permission() != Permission::Control {
             return Err(TicketError::BadField("secure_desktop"));
         }
         if ticket.session_id.is_empty() {
@@ -347,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn secure_desktop_requires_control_and_an_explicit_target() {
+    fn secure_desktop_requires_control() {
         for (permission, bound) in [
             (Permission::View, true),
             (Permission::View, false),
@@ -362,7 +361,7 @@ mod tests {
                 },
                 T0,
             );
-            if permission == Permission::Control && bound {
+            if permission == Permission::Control {
                 assert!(result.unwrap().secure_desktop);
             } else {
                 assert_eq!(result, Err(TicketError::BadField("secure_desktop")));

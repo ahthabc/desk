@@ -36,8 +36,24 @@ export interface Device {
   supportsSecureDesktop?: boolean;
 }
 
+function isMacOS(os: string) {
+  return ['darwin', 'macos'].includes(os.toLowerCase());
+}
+
+// Windows 只支持独立服务。macOS 两种入网方式都支持，桌面客户端以本机无人值守作为设备端开关。
 export function secureDesktopCapable(device: Pick<Device, 'method' | 'os'>) {
-  return device.os === 'windows' && device.method !== 'desktop';
+  return (device.os === 'windows' && device.method !== 'desktop') || isMacOS(device.os);
+}
+
+export function secureDesktopImpact(device: Pick<Device, 'method' | 'os'>) {
+  if (!isMacOS(device.os)) {
+    return '开启后，拥有完全控制权限的用户可在 Windows 登录界面、锁屏和 UAC 提示上远程操作，无需本机确认。设备端还需本机管理员开启才会生效。';
+  }
+  const local =
+    device.method === 'desktop'
+      ? '设备端还需在桌面客户端开启无人值守才会生效。'
+      : '设备端还需本机管理员执行 desk-agent config secure-desktop on 才会生效。';
+  return `开启后，拥有完全控制权限的用户可在 Mac 锁屏界面输入密码解锁，无需本机确认，断开后重新锁屏。${local}`;
 }
 
 // 后台和设备端都开启才生效，见安全桌面设计第 4 节。

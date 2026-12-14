@@ -100,6 +100,21 @@ fn same_binary(pid: u32) -> Result<bool> {
 }
 
 pub async fn serve(store: &Store, hub: &Hub) -> Result<()> {
+    // The local key for the macOS lock screen. Reread often so that turning
+    // it off takes effect within half a second, as on Windows.
+    let switch = async {
+        loop {
+            hub.set_secure_switch(cfg!(target_os = "macos") && store.secure_switch().enabled());
+            sleep(Duration::from_millis(500)).await;
+        }
+    };
+    tokio::select! {
+        result = accept(store, hub) => result,
+        never = switch => never,
+    }
+}
+
+async fn accept(store: &Store, hub: &Hub) -> Result<()> {
     let path = store.0.join("worker.sock");
     if let Ok(m) = path.symlink_metadata() {
         ensure!(m.file_type().is_socket());

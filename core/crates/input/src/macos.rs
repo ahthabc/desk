@@ -43,10 +43,22 @@ fn modifier(key: Control) -> u64 {
     }
 }
 
-pub(super) struct Device;
+// kCGHIDEventTap and kCGSessionEventTap. The lock screen's password field
+// takes secure input, which events posted into the user session do not reach.
+const HID_TAP: u32 = 0;
+const SESSION_TAP: u32 = 1;
+
+fn tap(access: Access) -> u32 {
+    match access {
+        Access::LockScreen => HID_TAP,
+        Access::Desktop => SESSION_TAP,
+    }
+}
+
+pub(super) struct Device(u32);
 impl Device {
-    pub fn new() -> Result<Self> {
-        Ok(Self)
+    pub fn new(access: Access) -> Result<Self> {
+        Ok(Self(tap(access)))
     }
     pub fn send(&mut self, action: Action, held: &[Control]) -> Result<()> {
         // CGEvent locations are in display points, independent of Retina scale.
@@ -109,9 +121,20 @@ impl Device {
             };
             ensure!(!event.is_null(), "cannot create CGEvent");
             CGEventSetFlags(event, flags);
-            CGEventPost(1, event); // kCGSessionEventTap
+            CGEventPost(self.0, event);
             CFRelease(event);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tap_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_lock_screen_posts_at_the_hid_level() {
+        assert_eq!(tap(Access::LockScreen), HID_TAP);
+        assert_eq!(tap(Access::Desktop), SESSION_TAP);
     }
 }

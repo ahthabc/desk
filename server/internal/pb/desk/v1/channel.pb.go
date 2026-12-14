@@ -559,7 +559,7 @@ type DesktopState struct {
 	Reason Reason `protobuf:"varint,2,opt,name=reason,proto3,enum=desk.v1.Reason" json:"reason,omitempty"`
 	// available 为 true 时带新的桌面代次。
 	DesktopEpoch uint32 `protobuf:"varint,3,opt,name=desktop_epoch,json=desktopEpoch,proto3" json:"desktop_epoch,omitempty"`
-	// 当前画面来自 Windows 安全桌面（登录界面、锁屏或 UAC 提示）。
+	// 当前画面来自 Windows 安全桌面（登录界面、锁屏或 UAC 提示），或 macOS 锁屏界面。
 	Secure        bool `protobuf:"varint,4,opt,name=secure,proto3" json:"secure,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

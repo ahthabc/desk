@@ -110,12 +110,23 @@ test('授权时同名设备可按编号区分，且能辨认禁用、待审批�
   assert.notEqual(admin.deviceLabel(first), admin.deviceLabel({ ...first, id: '2' }));
 });
 
-test('安全桌面访问只对独立服务入网的 Windows 设备开放', () => {
+test('安全桌面访问对独立服务入网的 Windows 设备和 macOS 设备开放', () => {
   for (const method of ['approval', 'token']) {
     assert.equal(admin.secureDesktopCapable({ os: 'windows', method }), true);
   }
   assert.equal(admin.secureDesktopCapable({ os: 'windows', method: 'desktop' }), false);
-  assert.equal(admin.secureDesktopCapable({ os: 'macos', method: 'token' }), false);
+  assert.equal(admin.secureDesktopCapable({ os: 'linux', method: 'token' }), false);
+  for (const os of ['macos', 'darwin', 'macOS']) {
+    for (const method of ['token', 'desktop']) {
+      assert.equal(admin.secureDesktopCapable({ os, method }), true);
+    }
+  }
+});
+
+test('开启提示说明各平台的设备端开关', () => {
+  assert.match(admin.secureDesktopImpact({ os: 'windows', method: 'token' }), /UAC/);
+  assert.match(admin.secureDesktopImpact({ os: 'macos', method: 'desktop' }), /无人值守/);
+  assert.match(admin.secureDesktopImpact({ os: 'macos', method: 'token' }), /desk-agent config secure-desktop on/);
 });
 
 test('安全桌面访问的状态区分后台开关和设备端开关', () => {

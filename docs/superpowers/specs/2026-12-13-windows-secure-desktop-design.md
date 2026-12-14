@@ -120,7 +120,7 @@ pub struct Console {
 - `devices` 表新增 `secure_desktop_access BOOLEAN NOT NULL DEFAULT FALSE`。
 - 只有后台超级管理员和设备管理员可以修改，修改写入审计（谁、何时、旧值、新值）。
 - Web 后台设备详情页增加开关，开启时提示：「授权用户可在 Windows 登录界面、锁屏和 UAC 提示上远程操作，无需本机确认」。
-- 仅对独立服务入网的 Windows 设备显示。`AgentStatus` 新增 `supports_secure_desktop`（第 5.1 节），旧设备不显示开关。
+- 仅对独立服务入网的 Windows 设备显示。`AgentStatus` 新增 `supports_secure_desktop`（第 5.1 节），旧设备不显示开关。2026-12-14 起 macOS 设备也显示，用于锁屏解锁，见 [macOS 锁屏设计](2026-12-14-macos-lock-screen-design.md)。
 
 ### 4.2 本机：管理员开关
 

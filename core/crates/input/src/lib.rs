@@ -1,6 +1,7 @@
 //! Input for an authorized CONTROL worker. Authorization and epoch checks
 //! precede this API. Never release keys that this instance did not press.
 use anyhow::{Context, Result, ensure};
+use desk_capture::Access;
 use desk_proto::v1::{InputEvent, input_event::Event};
 
 mod keys;
@@ -93,22 +94,24 @@ impl Held {
 
 pub struct Input {
     session: u64,
+    access: Access,
     device: platform::Device,
     held: Held,
 }
 impl Input {
-    pub fn new() -> Result<Self> {
-        let session = desk_capture::active_session()?;
+    pub fn new(access: Access) -> Result<Self> {
+        let session = desk_capture::session_for(access)?;
         Ok(Self {
             session,
-            device: platform::Device::new()?,
+            access,
+            device: platform::Device::new(access)?,
             held: Held::default(),
         })
     }
     pub fn apply(&mut self, event: &InputEvent) -> Result<()> {
         let action = parse(event)?;
         ensure!(
-            desk_capture::active_session()? == self.session,
+            desk_capture::session_for(self.access)? == self.session,
             "desktop changed"
         );
         self.held
@@ -116,9 +119,9 @@ impl Input {
     }
     pub fn release_all(&mut self) {
         self.held.release(|action, held| {
-            // Never target a login screen, a secure desktop, or another user.
+            // Never cross between the lock screen and the desktop, or to another user.
             ensure!(
-                desk_capture::active_session()? == self.session,
+                desk_capture::session_for(self.access)? == self.session,
                 "desktop changed"
             );
             self.device.send(action, held)

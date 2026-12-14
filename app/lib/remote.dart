@@ -23,7 +23,8 @@ class RemoteInfo {
   final int generation;
   final bool direct, canControl;
 
-  /// The current desktop epoch is a Windows secure desktop: logon, lock or UAC.
+  /// The current desktop epoch is a Windows secure desktop (logon, lock or
+  /// UAC) or the macOS lock screen.
   final bool secure;
   final String reason;
 }

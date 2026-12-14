@@ -1,15 +1,23 @@
 package control
 
 import (
+	"strings"
+
 	deskv1 "desk/server/internal/pb/desk/v1"
 )
 
-// 安全桌面访问需要两把钥匙：后台设备策略和设备端本机管理员开关（随状态上报）。
-// 设计见 docs/superpowers/specs/2026-12-13-windows-secure-desktop-design.md 第 4 节。
+// 安全桌面访问需要两把钥匙：后台设备策略和设备端本机钥匙（随状态上报）。
+// 设计见 docs/superpowers/specs/2026-12-13-windows-secure-desktop-design.md 第 4 节，
+// macOS 锁屏见 2026-12-14-macos-lock-screen-design.md。
 
-// secureCapable 只看设备本身：独立服务入网的 Windows 设备才可能支持。
+func isMacOS(os string) bool {
+	return strings.EqualFold(os, "macos") || strings.EqualFold(os, "darwin")
+}
+
+// secureCapable 只看设备本身：独立服务入网的 Windows 设备，或任意方式入网的 macOS 设备。
+// macOS 桌面客户端以本机开启的无人值守作为设备端钥匙。
 func secureCapable(d Device) bool {
-	return d.OS == "windows" && d.Method != "desktop"
+	return d.OS == "windows" && d.Method != "desktop" || isMacOS(d.OS)
 }
 
 // secureEligible 判定一次连接能否获得安全桌面许可，具体桌面还须是控制台。
@@ -48,7 +56,7 @@ func updateSecureDesktop(c *Call) (any, error) {
 		return nil, found(err)
 	}
 	if !secureCapable(d) {
-		return nil, fail(409, "仅独立服务入网的 Windows 设备支持安全桌面访问")
+		return nil, fail(409, "仅独立服务入网的 Windows 设备和 macOS 设备支持安全桌面访问")
 	}
 	before := map[string]bool{"secureDesktopAccess": d.SecureDesktopAccess}
 	d.SecureDesktopAccess = *in.Enabled

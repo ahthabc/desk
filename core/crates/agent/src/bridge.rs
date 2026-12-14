@@ -51,6 +51,8 @@ struct State {
     enabled: bool,
     online: bool,
     deleted: bool,
+    // 独立服务的本机管理员开关，由服务每 0.5 秒重读后写入。
+    secure_switch: bool,
     state: Option<&'static str>,
     worker: Option<Worker>,
     #[cfg(any(windows, test))]
@@ -60,6 +62,17 @@ struct State {
 impl State {
     fn can_activate(&self) -> bool {
         self.enabled && self.online && self.allowed != Some(false)
+    }
+
+    /// The local key for the macOS lock screen: the administrator's switch for
+    /// the system service, unattended mode for the desktop client. The server
+    /// holds the other key and signs it into the ticket.
+    fn lock_screen_key(&self) -> bool {
+        cfg!(any(target_os = "macos", test))
+            && match self.allowed {
+                None => self.secure_switch,
+                Some(allowed) => allowed && self.unattended,
+            }
     }
 }
 
@@ -99,6 +112,9 @@ struct Worker {
     epoch: Epoch,
     commands: mpsc::Sender<Packet>,
     control: bool,
+    secure: bool,
+    // The current or last epoch serves the macOS lock screen.
+    lock_epoch: bool,
     approved_frame: bool,
     #[cfg(any(windows, test))]
     last_sas: Option<Instant>,
@@ -115,10 +131,32 @@ use tokio::{
 
 impl Worker {
     fn available(&self) -> Result<Desktop, Reason> {
+        if self.lock_epoch && self.epoch.active().is_some() {
+            // An unlock ends a lock screen epoch. The desktop waits for Pause.
+            return Err(Reason::DesktopUnavailable);
+        }
         self.status
             .desktop_available
             .then_some(self.desktop)
             .ok_or(self.status.unavailable_reason())
+    }
+
+    fn lock_screen(&self, key: bool) -> Result<Desktop, Reason> {
+        let desktop_epoch = !self.lock_epoch && self.epoch.active().is_some();
+        (key && self.status.macos_lock_screen_ready
+            && !self.status.desktop_available
+            && !desktop_epoch)
+            .then_some(self.desktop)
+            .ok_or(Reason::DesktopUnavailable)
+    }
+
+    /// Whether the active epoch may still capture and inject.
+    fn usable(&self, key: bool) -> bool {
+        if self.lock_epoch {
+            self.lock_screen(key).is_ok()
+        } else {
+            self.status.desktop_available
+        }
     }
 }
 
@@ -201,6 +239,11 @@ impl Hub {
     pub fn enabled(&self) -> bool {
         self.0.lock().unwrap().can_activate()
     }
+    /// The system service's local administrator switch, reread by the caller.
+    #[cfg(any(unix, test))]
+    pub fn set_secure_switch(&self, on: bool) {
+        self.0.lock().unwrap().secure_switch = on;
+    }
     pub fn deleted_by_server(&self) -> bool {
         self.0.lock().unwrap().deleted
     }
@@ -267,6 +310,8 @@ impl Hub {
             epoch: Epoch::Idle,
             commands,
             control: false,
+            secure: false,
+            lock_epoch: false,
             approved_frame: false,
             #[cfg(any(windows, test))]
             last_sas: None,
@@ -279,6 +324,7 @@ impl Hub {
     }
     fn receive(&self, msg: Packet) -> Result<()> {
         let mut s = self.0.lock().unwrap();
+        let key = s.lock_screen_key();
         let w = s.worker.as_mut().context("worker disconnected")?;
         match msg.kind() {
             Kind::Ready => {
@@ -292,15 +338,21 @@ impl Hub {
                     "user worker cannot advertise secure desktop support"
                 );
                 ensure!(
+                    !status.macos_lock_screen_ready
+                        || (!status.desktop_available
+                            && status.unavailable_reason() == Reason::DesktopUnavailable),
+                    "inconsistent lock screen report"
+                );
+                ensure!(
                     !status.windows_session_locked
                         || (!status.desktop_available
                             && status.unavailable_reason() == Reason::DesktopUnavailable),
                     "inconsistent lock report"
                 );
-                if status.desktop_available {
+                if status.desktop_available || status.macos_lock_screen_ready {
                     // Keep the interruption visible until the session loop sends Pause.
                     // A subsequent heartbeat can then announce readiness for a new epoch.
-                    if w.epoch.active().is_some() && !w.status.desktop_available {
+                    if w.epoch.active().is_some() && !w.usable(key) {
                         return Ok(());
                     }
                     ensure!(
@@ -333,7 +385,7 @@ impl Hub {
                 }
                 if w.epoch == Epoch::Active(msg.epoch)
                     && w.run == Some(msg.session)
-                    && w.status.desktop_available
+                    && w.usable(key)
                 {
                     w.approved_frame |= msg.keyframe;
                     #[cfg(windows)]
@@ -402,11 +454,15 @@ impl Hub {
                         let cmd = cmd.context("disconnected")?;
                         ensure!(!commands.is_closed(), "worker disconnected");
                         if matches!(cmd.kind(), Kind::Input | Kind::Capture) {
-                            let live = self.0.lock().unwrap().worker.as_ref().is_some_and(|w| {
-                                w.epoch == Epoch::Active(cmd.epoch)
-                                    && w.run == Some(cmd.session)
-                                    && w.status.desktop_available
-                            });
+                            let live = {
+                                let s = self.0.lock().unwrap();
+                                let key = s.lock_screen_key();
+                                s.worker.as_ref().is_some_and(|w| {
+                                    w.epoch == Epoch::Active(cmd.epoch)
+                                        && w.run == Some(cmd.session)
+                                        && w.usable(key)
+                                })
+                            };
                             if !live {
                                 continue;
                             }
@@ -481,6 +537,7 @@ impl Backend for Hub {
         let s = self.0.lock().unwrap();
         let mut status = s.worker.as_ref().map_or_else(absent, |w| w.status.clone());
         status.remote_control_allowed = s.allowed;
+        status.supports_secure_desktop = s.lock_screen_key();
         status.windows_desktops.clear();
         #[cfg(any(windows, test))]
         {
@@ -503,6 +560,14 @@ impl Backend for Hub {
             .ok_or(Reason::NoActiveSession)?
             .available()
     }
+    fn lock_screen(&self) -> Result<Desktop, Reason> {
+        let s = self.0.lock().unwrap();
+        let key = s.can_activate() && s.lock_screen_key();
+        s.worker
+            .as_ref()
+            .ok_or(Reason::NoActiveSession)?
+            .lock_screen(key)
+    }
     async fn initial_desktop(&self, target: &str) -> Result<Desktop, Reason> {
         #[cfg(any(windows, test))]
         {
@@ -524,6 +589,7 @@ impl Backend for Hub {
         } else {
             None
         };
+        let key = s.can_activate() && s.lock_screen_key();
         let w = s.worker.as_mut().context("worker disconnected")?;
         let mut pkt = match cmd {
             Command::Start {
@@ -531,30 +597,38 @@ impl Backend for Hub {
                 epoch,
                 username,
                 control,
+                secure,
             } => {
+                // Only a CONTROL ticket with the server's grant reaches the lock screen.
+                let lock = !w.status.desktop_available;
                 ensure!(
                     desktop.session == w.desktop.session
                         && desktop.worker == w.desktop.worker
-                        && w.status.desktop_available,
+                        && (!lock || (secure && control && w.lock_screen(key).is_ok())),
                     "desktop changed"
                 );
                 ensure!(w.epoch.next_start() == Some(epoch), "invalid desktop epoch");
                 if w.run.is_some() {
                     ensure!(
-                        w.connected_username.as_ref() == Some(&username) && w.control == control,
+                        w.connected_username.as_ref() == Some(&username)
+                            && w.control == control
+                            && w.secure == secure,
                         "session authorization changed"
                     );
                 } else {
                     w.control = control;
+                    w.secure = secure;
                     w.connected_username = Some(username);
                     w.run = Some(rand::random());
                 }
+                w.lock_epoch = lock;
                 w.approved_frame = false;
                 w.epoch = Epoch::Active(epoch);
                 w.capturing = false;
                 w.force = w.last_keyframe.is_some();
                 Packet {
                     control,
+                    lock_screen: lock,
                     width: desktop.width,
                     height: desktop.height,
                     ..Packet::new(Kind::Start)
@@ -566,7 +640,7 @@ impl Backend for Hub {
                 bitrate,
                 fps,
             } => {
-                if w.epoch != Epoch::Active(epoch) || !w.status.desktop_available {
+                if w.epoch != Epoch::Active(epoch) || !w.usable(key) {
                     return Ok(());
                 }
                 // 未恢复参考帧前不能发送差分帧。队列满时保留请求，等下一次采集再试。
@@ -588,10 +662,7 @@ impl Backend for Hub {
                 }
             }
             Command::Input(event) => {
-                if !w.control
-                    || w.epoch != Epoch::Active(event.desktop_epoch)
-                    || !w.status.desktop_available
-                {
+                if !w.control || w.epoch != Epoch::Active(event.desktop_epoch) || !w.usable(key) {
                     return Ok(());
                 }
                 if let Some(desk_proto::v1::input_event::Event::RequestSas(request)) = event.event {
@@ -622,6 +693,8 @@ impl Backend for Hub {
             }
             Command::Stop => {
                 w.run = None;
+                w.secure = false;
+                w.lock_epoch = false;
                 w.connected_username = None;
                 w.last_keyframe = None;
                 w.epoch = Epoch::Idle;
@@ -753,6 +826,7 @@ mod tests {
             epoch,
             username: username.into(),
             control: true,
+            secure: false,
         }
     }
 
@@ -1031,6 +1105,128 @@ mod tests {
         Ok(())
     }
 
+    fn locked() -> Packet {
+        Packet {
+            width: 800,
+            height: 600,
+            status: Some(AgentStatus {
+                macos_lock_screen_ready: true,
+                unavailable_reason: Reason::DesktopUnavailable as _,
+                ..Default::default()
+            }),
+            ..Packet::new(Kind::Ready)
+        }
+    }
+
+    fn secure_start(desktop: Desktop, epoch: u32, control: bool) -> Command {
+        Command::Start {
+            desktop,
+            epoch,
+            username: "alice".into(),
+            control,
+            secure: true,
+        }
+    }
+
+    #[test]
+    fn lock_screen_needs_the_local_key_and_a_secure_control_start() -> Result<()> {
+        // System service: the administrator's switch is the local key.
+        let hub = Hub::default();
+        hub.signal(Some(DeviceState::Active));
+        let mut commands = hub.attach(7)?;
+        let mut contradictory = locked();
+        contradictory.status.as_mut().unwrap().desktop_available = true;
+        assert!(hub.receive(contradictory).is_err());
+        hub.receive(locked())?;
+        assert_eq!(hub.desktop().unwrap_err(), Reason::DesktopUnavailable);
+        assert_eq!(hub.lock_screen().unwrap_err(), Reason::DesktopUnavailable);
+        assert!(!hub.status().supports_secure_desktop);
+        hub.set_secure_switch(true);
+        assert!(hub.status().supports_secure_desktop);
+        let desktop = hub.lock_screen().unwrap();
+        assert_eq!((desktop.session, desktop.width), (7, 800));
+        // Neither an ordinary ticket nor a view-only one may start on the lock screen.
+        assert!(hub.command(start_as(desktop, 1, "alice")).is_err());
+        assert!(hub.command(secure_start(desktop, 1, false)).is_err());
+        hub.command(secure_start(desktop, 1, true))?;
+        let start = commands.try_recv()?;
+        assert!(start.lock_screen && start.control);
+        // Turning the switch off ends the lock screen epoch's access at once.
+        hub.set_secure_switch(false);
+        assert_eq!(hub.lock_screen().unwrap_err(), Reason::DesktopUnavailable);
+        hub.command(Command::Input(InputEvent {
+            desktop_epoch: 1,
+            event: Some(desk_proto::v1::input_event::Event::Key(
+                desk_proto::v1::KeyEvent {
+                    usb_hid_usage: 4,
+                    down: true,
+                },
+            )),
+        }))?;
+        assert!(commands.try_recv().is_err());
+
+        // Desktop client: unattended mode is the local key.
+        for unattended in [false, true] {
+            let hub = Hub::companion();
+            hub.signal(Some(DeviceState::Active));
+            hub.configure(true, unattended, Some(1));
+            let _rx = hub.attach(7)?;
+            hub.receive(locked())?;
+            assert_eq!(hub.lock_screen().is_ok(), unattended);
+            assert_eq!(hub.status().supports_secure_desktop, unattended);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unlock_ends_a_lock_screen_epoch_only_through_pause() -> Result<()> {
+        let hub = Hub::default();
+        hub.signal(Some(DeviceState::Active));
+        hub.set_secure_switch(true);
+        let mut commands = hub.attach(7)?;
+        hub.receive(locked())?;
+        hub.command(secure_start(hub.lock_screen().unwrap(), 1, true))?;
+        let session = commands.try_recv()?.session;
+        let mut frames = hub.subscribe();
+        let frame = |epoch| Packet {
+            session,
+            epoch,
+            keyframe: true,
+            video: vec![1],
+            ..Packet::new(Kind::Frame)
+        };
+        hub.receive(frame(1))?;
+        assert_eq!(frames.try_recv()?.0, 1);
+        // The worker reports the unlock as an interruption first.
+        hub.receive(Packet {
+            status: Some(AgentStatus {
+                unavailable_reason: Reason::DesktopUnavailable as _,
+                ..Default::default()
+            }),
+            ..Packet::new(Kind::Ready)
+        })?;
+        // An early ready report cannot turn the lock screen epoch into a desktop one.
+        hub.receive(ready())?;
+        assert_eq!(hub.desktop().unwrap_err(), Reason::DesktopUnavailable);
+        assert_eq!(hub.lock_screen().unwrap_err(), Reason::DesktopUnavailable);
+        hub.receive(frame(1))?;
+        assert!(frames.try_recv().is_err());
+        hub.command(Command::Pause)?;
+        assert_eq!(commands.try_recv()?.kind(), Kind::Pause);
+        hub.receive(ready())?;
+        let desktop = hub.desktop().unwrap();
+        hub.command(secure_start(desktop, 2, true))?;
+        let resumed = commands.try_recv()?;
+        assert_eq!((resumed.session, resumed.epoch), (session, 2));
+        assert!(!resumed.lock_screen);
+        hub.receive(frame(2))?;
+        assert_eq!(frames.try_recv()?.0, 2);
+        // A desktop epoch never reaches the lock screen without a new epoch either.
+        hub.receive(locked())?;
+        assert_eq!(hub.lock_screen().unwrap_err(), Reason::DesktopUnavailable);
+        Ok(())
+    }
+
     #[test]
     fn start_requires_epoch_one_and_cannot_replace_an_active_run() -> Result<()> {
         let hub = Hub::default();
@@ -1091,6 +1287,7 @@ mod tests {
             epoch,
             username: name.into(),
             control: false,
+            secure: false,
         };
         hub.command(view(1, "alice"))?;
         let run = rx.try_recv()?.session;

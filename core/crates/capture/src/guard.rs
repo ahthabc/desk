@@ -41,6 +41,23 @@ mod access_tests {
     use super::*;
     use desk_proto::v1::{MacosPermissionStatus, Reason};
     #[test]
+    fn only_a_known_lock_with_both_permissions_offers_the_lock_screen() {
+        let ready = probe(Some(9), Some(true), Some((true, true)));
+        assert!(!ready.desktop_available && ready.macos_lock_screen_ready);
+        assert_eq!(ready.unavailable_reason(), Reason::DesktopUnavailable);
+        for (session, locked, permissions) in [
+            (Some(9), None, Some((true, true))),
+            (Some(9), Some(false), Some((true, true))),
+            (Some(9), Some(true), Some((true, false))),
+            (Some(9), Some(true), Some((false, true))),
+            (None, Some(true), Some((true, true))),
+            // Linux reports no permissions and has no lock screen access.
+            (Some(9), Some(true), None),
+        ] {
+            assert!(!probe(session, locked, permissions).macos_lock_screen_ready);
+        }
+    }
+    #[test]
     fn unknown_lock_and_denied_permissions_never_enable_a_desktop() {
         let a = probe(Some(9), None, None);
         assert!(!a.desktop_available);
@@ -89,6 +106,10 @@ pub(crate) fn probe(
         Reason::Unspecified
     };
     result.desktop_available = reason == Reason::Unspecified;
+    // Only a platform that reports both permissions (macOS) can serve its lock
+    // screen, and only when the lock is known rather than merely unconfirmed.
+    result.macos_lock_screen_ready =
+        reason == Reason::DesktopUnavailable && locked == Some(true) && permissions.is_some();
     result.unavailable_reason = reason as i32;
     result
 }

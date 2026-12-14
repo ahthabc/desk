@@ -11,6 +11,11 @@ pub fn accessibility_granted_late() {
     LATE_ACCESSIBILITY.store(true, Ordering::Relaxed);
 }
 
+/// Lock the console user's screen now. False when the system offers no way.
+pub fn lock_screen_now() -> bool {
+    unsafe { desk_lock_screen() != 0 }
+}
+
 /// Screen recording in bit 0 and accessibility in bit 1, as this process sees
 /// them. Never prompts.
 pub fn permissions() -> i32 {
@@ -20,6 +25,7 @@ pub fn permissions() -> i32 {
 unsafe extern "C" {
     fn desk_console(asid: u32, uid: u32, locked: *mut i32) -> u32;
     fn desk_permissions(prompt: i32) -> i32;
+    fn desk_lock_screen() -> i32;
     fn desk_dimensions(w: *mut u32, h: *mut u32) -> u32;
     fn desk_filter(display: u32) -> *mut c_void;
     fn desk_free_filter(filter: *mut c_void);

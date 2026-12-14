@@ -107,6 +107,10 @@ func issueSession(c *Call) (any, error) {
 		}
 		row.SecureDesktop = eligible && choice.Transport == "console"
 	}
+	// macOS 没有桌面选择，许可绑定在控制台用户的锁屏上。
+	if isMacOS(d.OS) && row.DesktopID == "" {
+		row.SecureDesktop = eligible
+	}
 	if !lowerHex(d.PublicKey, ed25519.PublicKeySize) {
 		return nil, errors.New("invalid stored device key")
 	}
