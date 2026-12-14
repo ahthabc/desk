@@ -63,6 +63,30 @@ impl State {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Epoch {
+    Idle,
+    Active(u32),
+    Paused(u32),
+}
+
+impl Epoch {
+    fn active(self) -> Option<u32> {
+        match self {
+            Self::Active(epoch) => Some(epoch),
+            _ => None,
+        }
+    }
+
+    fn next_start(self) -> Option<u32> {
+        match self {
+            Self::Idle => Some(1),
+            Self::Active(_) => None,
+            Self::Paused(epoch) => epoch.checked_add(1),
+        }
+    }
+}
+
 struct Worker {
     #[cfg(windows)]
     dxgi_result: Option<u32>,
@@ -72,7 +96,7 @@ struct Worker {
     display_pending: bool,
     run: Option<u64>,
     connected_username: Option<String>,
-    epoch: Option<u32>,
+    epoch: Epoch,
     commands: mpsc::Sender<Packet>,
     control: bool,
     approved_frame: bool,
@@ -167,7 +191,7 @@ impl Hub {
             && s.unattended
             && s.worker
                 .as_ref()
-                .is_some_and(|w| w.run == Some(run) && w.epoch.is_some())
+                .is_some_and(|w| w.run == Some(run) && w.epoch.active().is_some())
     }
 
     pub async fn signal_changed(&self) {
@@ -240,7 +264,7 @@ impl Hub {
             display_pending: false,
             run: None,
             connected_username: None,
-            epoch: None,
+            epoch: Epoch::Idle,
             commands,
             control: false,
             approved_frame: false,
@@ -276,7 +300,7 @@ impl Hub {
                 if status.desktop_available {
                     // Keep the interruption visible until the session loop sends Pause.
                     // A subsequent heartbeat can then announce readiness for a new epoch.
-                    if w.epoch.is_some() && !w.status.desktop_available {
+                    if w.epoch.active().is_some() && !w.status.desktop_available {
                         return Ok(());
                     }
                     ensure!(
@@ -307,7 +331,7 @@ impl Hub {
                 if w.run == Some(msg.session) && msg.keyframe {
                     w.last_keyframe = Some(Instant::now());
                 }
-                if w.epoch == Some(msg.epoch)
+                if w.epoch == Epoch::Active(msg.epoch)
                     && w.run == Some(msg.session)
                     && w.status.desktop_available
                 {
@@ -379,7 +403,7 @@ impl Hub {
                         ensure!(!commands.is_closed(), "worker disconnected");
                         if matches!(cmd.kind(), Kind::Input | Kind::Capture) {
                             let live = self.0.lock().unwrap().worker.as_ref().is_some_and(|w| {
-                                w.epoch == Some(cmd.epoch)
+                                w.epoch == Epoch::Active(cmd.epoch)
                                     && w.run == Some(cmd.session)
                                     && w.status.desktop_available
                             });
@@ -393,7 +417,7 @@ impl Hub {
                             if cmd.kind() == Kind::Capture {
                                 if let Some(worker) = self.0.lock().unwrap().worker.as_mut() {
                                     if worker.run == Some(cmd.session)
-                                        && worker.epoch == Some(cmd.epoch)
+                                        && worker.epoch == Epoch::Active(cmd.epoch)
                                     {
                                         worker.capturing = false;
                                     }
@@ -514,11 +538,19 @@ impl Backend for Hub {
                         && w.status.desktop_available,
                     "desktop changed"
                 );
-                w.control = control;
+                ensure!(w.epoch.next_start() == Some(epoch), "invalid desktop epoch");
+                if w.run.is_some() {
+                    ensure!(
+                        w.connected_username.as_ref() == Some(&username) && w.control == control,
+                        "session authorization changed"
+                    );
+                } else {
+                    w.control = control;
+                    w.connected_username = Some(username);
+                    w.run = Some(rand::random());
+                }
                 w.approved_frame = false;
-                w.connected_username = Some(username);
-                w.run.get_or_insert_with(rand::random);
-                w.epoch = Some(epoch);
+                w.epoch = Epoch::Active(epoch);
                 w.capturing = false;
                 w.force = w.last_keyframe.is_some();
                 Packet {
@@ -534,7 +566,7 @@ impl Backend for Hub {
                 bitrate,
                 fps,
             } => {
-                if w.epoch != Some(epoch) || !w.status.desktop_available {
+                if w.epoch != Epoch::Active(epoch) || !w.status.desktop_available {
                     return Ok(());
                 }
                 // 未恢复参考帧前不能发送差分帧。队列满时保留请求，等下一次采集再试。
@@ -556,7 +588,9 @@ impl Backend for Hub {
                 }
             }
             Command::Input(event) => {
-                if !w.control || w.epoch != Some(event.desktop_epoch) || !w.status.desktop_available
+                if !w.control
+                    || w.epoch != Epoch::Active(event.desktop_epoch)
+                    || !w.status.desktop_available
                 {
                     return Ok(());
                 }
@@ -581,14 +615,16 @@ impl Backend for Hub {
                 }
             }
             Command::Pause => {
-                w.epoch = None;
+                if let Epoch::Active(epoch) = w.epoch {
+                    w.epoch = Epoch::Paused(epoch);
+                }
                 Packet::new(Kind::Pause)
             }
             Command::Stop => {
                 w.run = None;
                 w.connected_username = None;
                 w.last_keyframe = None;
-                w.epoch = None;
+                w.epoch = Epoch::Idle;
                 w.frames = None;
                 Packet::new(Kind::Stop)
             }
@@ -598,7 +634,7 @@ impl Backend for Hub {
             w.dxgi_result = None;
         }
         pkt.session = w.run.unwrap_or_default();
-        pkt.epoch = w.epoch.unwrap_or_default();
+        pkt.epoch = w.epoch.active().unwrap_or_default();
         // 始终保留 Pause/Stop 的位置。拥塞时让会话结束并清理原生资源。
         if matches!(pkt.kind(), Kind::Input | Kind::Capture) && w.commands.capacity() <= 2 {
             anyhow::bail!("worker queue saturated")
@@ -992,6 +1028,81 @@ mod tests {
         assert!(frames.try_recv().is_err());
         hub.receive(frame(2))?;
         assert_eq!(frames.try_recv()?.0, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn start_requires_epoch_one_and_cannot_replace_an_active_run() -> Result<()> {
+        let hub = Hub::default();
+        hub.signal(Some(DeviceState::Active));
+        let mut rx = hub.attach(7)?;
+        hub.receive(ready())?;
+        let desktop = hub.desktop().unwrap();
+        for epoch in [0, 2] {
+            assert!(hub.command(start_as(desktop, epoch, "alice")).is_err());
+        }
+        hub.command(start_as(desktop, 1, "alice"))?;
+        assert_eq!(rx.try_recv()?.epoch, 1);
+        for epoch in [1, 2] {
+            assert!(hub.command(start_as(desktop, epoch, "bob")).is_err());
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            hub.snapshot("active").connected_username.as_deref(),
+            Some("alice")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resume_requires_the_next_epoch_even_after_repeated_pause() -> Result<()> {
+        let hub = Hub::default();
+        hub.signal(Some(DeviceState::Active));
+        let mut rx = hub.attach(7)?;
+        hub.receive(ready())?;
+        let desktop = hub.desktop().unwrap();
+        hub.command(start_as(desktop, 1, "alice"))?;
+        let run = rx.try_recv()?.session;
+        for next in [2, 3] {
+            for _ in 0..2 {
+                hub.command(Command::Pause)?;
+                assert_eq!(rx.try_recv()?.kind(), Kind::Pause);
+            }
+            for epoch in [next - 1, next + 1] {
+                assert!(hub.command(start_as(desktop, epoch, "alice")).is_err());
+            }
+            assert!(rx.try_recv().is_err());
+            hub.command(start_as(desktop, next, "alice"))?;
+            let start = rx.try_recv()?;
+            assert_eq!((start.session, start.epoch), (run, next));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resume_preserves_the_approved_user_and_permission() -> Result<()> {
+        let hub = Hub::default();
+        hub.signal(Some(DeviceState::Active));
+        let mut rx = hub.attach(7)?;
+        hub.receive(ready())?;
+        let desktop = hub.desktop().unwrap();
+        let view = |epoch, name: &str| Command::Start {
+            desktop,
+            epoch,
+            username: name.into(),
+            control: false,
+        };
+        hub.command(view(1, "alice"))?;
+        let run = rx.try_recv()?.session;
+        hub.command(Command::Pause)?;
+        assert_eq!(rx.try_recv()?.kind(), Kind::Pause);
+        assert!(hub.command(view(2, "bob")).is_err());
+        assert!(hub.command(start_as(desktop, 2, "alice")).is_err());
+        assert!(rx.try_recv().is_err());
+        hub.command(view(2, "alice"))?;
+        let resumed = rx.try_recv()?;
+        assert_eq!((resumed.session, resumed.epoch), (run, 2));
+        assert!(!resumed.control);
         Ok(())
     }
 

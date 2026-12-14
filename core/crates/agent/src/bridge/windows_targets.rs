@@ -75,7 +75,7 @@ impl Worker {
         if !self.control
             || !self.approved_frame
             || self.run.is_none()
-            || self.epoch != Some(epoch)
+            || self.epoch != Epoch::Active(epoch)
             || !self.status.desktop_available
             || target.transport != "console"
             || target.locked
@@ -309,7 +309,7 @@ mod tests {
         let mut state = hub.0.lock().unwrap();
         let w = state.worker.as_mut().unwrap();
         w.run = Some(2);
-        w.epoch = Some(3);
+        w.epoch = Epoch::Active(3);
         assert!(!w.allow_sas(target, 3));
         w.control = true;
         assert!(!w.allow_sas(target, 3));
