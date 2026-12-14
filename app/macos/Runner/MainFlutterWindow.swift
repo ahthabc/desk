@@ -26,18 +26,14 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
 
     RegisterGeneratedPlugins(registry: flutterViewController)
     DeskTexturePlugin.register(with: flutterViewController.registrar(forPlugin: "DeskTexture"))
-    // Only the user can grant these. Open the exact Privacy pane for them.
     let permissions = FlutterMethodChannel(
       name: "desk/permissions", binaryMessenger: flutterViewController.engine.binaryMessenger)
     permissions.setMethodCallHandler { call, result in
-      let panes = ["screenRecording": "Privacy_ScreenCapture", "accessibility": "Privacy_Accessibility"]
-      guard call.method == "open", let name = call.arguments as? String, let pane = panes[name],
-        let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane)
-      else {
+      guard call.method == "open", let opened = PrivacyPermission.open(call.arguments) else {
         result(FlutterMethodNotImplemented)
         return
       }
-      result(NSWorkspace.shared.open(url))
+      result(opened)
     }
     let startup = FlutterMethodChannel(
       name: "desk/login-startup", binaryMessenger: flutterViewController.engine.binaryMessenger)
@@ -166,5 +162,37 @@ final class DeskMenu: NSObject {
 
   @objc private func stopAccess() {
     channel.invokeMethod("stop", arguments: nil)
+  }
+}
+
+/// A privacy permission that only the user can grant, in System Settings.
+enum PrivacyPermission: String {
+  case screenRecording, accessibility
+
+  var pane: URL {
+    let anchor = self == .screenRecording ? "Privacy_ScreenCapture" : "Privacy_Accessibility"
+    return URL(string: "x-apple.systempreferences:com.apple.preference.security?" + anchor)!
+  }
+
+  /// macOS lists an app in a pane, switched off, only once the app has asked.
+  func request() {
+    switch self {
+    case .screenRecording: _ = CGRequestScreenCaptureAccess()
+    // Not AXIsProcessTrustedWithOptions: the App Sandbox drops that prompt and
+    // never lists the app. Posting events is all the input path needs.
+    case .accessibility: _ = CGRequestPostEventAccess()
+    }
+  }
+
+  /// Asks first, so the app is already listed when its pane opens.
+  static func open(
+    _ name: Any?, request: (PrivacyPermission) -> Void = { $0.request() },
+    show: (URL) -> Bool = { NSWorkspace.shared.open($0) }
+  ) -> Bool? {
+    guard let name = name as? String, let permission = PrivacyPermission(rawValue: name) else {
+      return nil
+    }
+    request(permission)
+    return show(permission.pane)
   }
 }

@@ -46,11 +46,19 @@ int desk_permissions(int prompt) {
     @autoreleasepool {
         if (@available(macOS 14.0, *)) {
             BOOL screen = CGPreflightScreenCaptureAccess();
-            BOOL ax = AXIsProcessTrusted();
+            // Input only posts events, which has its own grant. Either one
+            // switches on in the same Accessibility pane.
+            BOOL ax = AXIsProcessTrusted() || CGPreflightPostEventAccess();
             if (prompt && !screen) screen = CGRequestScreenCaptureAccess();
             if (prompt && !ax) {
-                NSDictionary *options = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt:@YES};
-                ax = AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
+                // The App Sandbox drops the Accessibility prompt and never
+                // lists the app, so the user would find nothing to switch on.
+                if (getenv("APP_SANDBOX_CONTAINER_ID")) {
+                    ax = CGRequestPostEventAccess();
+                } else {
+                    NSDictionary *options = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt:@YES};
+                    ax = AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
+                }
             }
             return (int)screen | ((int)ax << 1);
         }

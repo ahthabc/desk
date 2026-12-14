@@ -31,6 +31,25 @@ struct RunnerTests {
     #expect(tray.menu.items.first?.title.contains("alice") == false)
   }
 
+  @Test func permissionIsRequestedBeforeItsPaneOpens() {
+    var steps: [String] = []
+    let opened = PrivacyPermission.open(
+      "accessibility", request: { steps.append("request \($0.rawValue)") },
+      show: {
+        steps.append($0.absoluteString)
+        return true
+      })
+    #expect(opened == true)
+    #expect(
+      steps == [
+        "request accessibility",
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+      ])
+    steps = []
+    #expect(PrivacyPermission.open("camera", request: { _ in steps.append("request") }, show: { _ in true }) == nil)
+    #expect(steps.isEmpty)
+  }
+
   @Test func noFrame() {
     let texture = DeskTexture(handle: 1) { _, _, _, _, width, height in
       width.pointee = 0
