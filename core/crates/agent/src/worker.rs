@@ -56,6 +56,20 @@ struct Worker {
     lock_on_end: Option<LockOnEnd>,
     #[cfg(any(windows, test))]
     output_reset: bool,
+    #[cfg(target_os = "macos")]
+    recheck: crate::recheck::Recheck,
+}
+
+#[cfg(target_os = "macos")]
+fn fresh_permissions() -> std::io::Result<std::process::Child> {
+    use std::process::{Command, Stdio};
+    // Standard output carries the desktop helper's protocol. Keep it out.
+    Command::new(std::env::current_exe()?)
+        .arg("permissions")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
 }
 
 impl Worker {
@@ -85,7 +99,18 @@ impl Worker {
     }
 
     fn report(&mut self, prompt: bool) -> Packet {
-        self.report_with(desk_capture::status(prompt), desk_capture::dimensions)
+        #[allow(unused_mut)]
+        let mut status = desk_capture::status(prompt);
+        #[cfg(target_os = "macos")]
+        if status.macos_accessibility() == desk_proto::v1::MacosPermissionStatus::Denied
+            && self
+                .recheck
+                .poll(std::time::Instant::now(), fresh_permissions)
+        {
+            desk_capture::accessibility_granted_late();
+            status = desk_capture::status(false);
+        }
+        self.report_with(status, desk_capture::dimensions)
     }
 
     fn report_with(

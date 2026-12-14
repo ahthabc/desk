@@ -1,6 +1,21 @@
 use super::*;
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// A fresh process has seen an accessibility grant that this one, still
+/// holding the answer from its start, cannot.
+static LATE_ACCESSIBILITY: AtomicBool = AtomicBool::new(false);
+
+pub fn accessibility_granted_late() {
+    LATE_ACCESSIBILITY.store(true, Ordering::Relaxed);
+}
+
+/// Screen recording in bit 0 and accessibility in bit 1, as this process sees
+/// them. Never prompts.
+pub fn permissions() -> i32 {
+    unsafe { desk_permissions(0) }.max(0)
+}
 
 unsafe extern "C" {
     fn desk_console(asid: u32, uid: u32, locked: *mut i32) -> u32;
@@ -44,7 +59,14 @@ pub(crate) fn check(prompt: bool) -> (Option<u64>, AgentStatus) {
     }
     (
         id,
-        guard::probe(id, locked, Some((flags & 1 != 0, flags & 2 != 0))),
+        guard::probe(
+            id,
+            locked,
+            Some((
+                flags & 1 != 0,
+                flags & 2 != 0 || LATE_ACCESSIBILITY.load(Ordering::Relaxed),
+            )),
+        ),
     )
 }
 fn display() -> Result<(u32, u32, u32)> {

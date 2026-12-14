@@ -1,6 +1,8 @@
 #[cfg(unix)]
 #[path = "unix.rs"]
 mod platform;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod recheck;
 #[cfg(windows)]
 mod windows;
 mod worker;
@@ -142,6 +144,9 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Some("display") if args.len() == 3 => println!("{}", windows::display::manage(&args[2])?),
         Some("desktop") if args.len() == 1 => desktop::run()?,
+        // Asked by a running worker; see recheck.rs.
+        #[cfg(target_os = "macos")]
+        Some("permissions") if args.len() == 1 => std::process::exit(desk_capture::permissions()),
         Some("worker") if args.len() == 1 => runtime()?.block_on(platform::worker_main())?,
         Some("service") if args.len() == 1 => {
             #[cfg(unix)]

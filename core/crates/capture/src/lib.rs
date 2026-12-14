@@ -14,6 +14,8 @@ mod platform;
 
 #[cfg(unix)]
 pub use platform::peer_session;
+#[cfg(target_os = "macos")]
+pub use platform::{accessibility_granted_late, permissions};
 pub use platform::{dimensions, session_id};
 
 #[cfg(unix)]
