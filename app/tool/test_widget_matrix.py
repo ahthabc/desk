@@ -12,7 +12,7 @@ class MatrixTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.new, self.old = (Path(tmp.name) / version for version in ("new", "old"))
+        self.new, self.old = (Path(tmp.name).resolve() / version for version in ("new", "old"))
         for root in (self.new, self.old):
             target = root / "core/target/debug"
             for path in [root / "server" / widget.SERVER, root / "app/test/widget_session.dart",
