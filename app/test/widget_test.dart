@@ -387,6 +387,30 @@ void main() {
   );
 
   testWidgets(
+    'Windows picker refreshes a stale inactive status as soon as it opens',
+    (tester) async {
+      var state = 'inactive';
+      final account = session((r) async {
+        if (r.url.path == '/api/auth/login') return reply(tokens);
+        if (r.url.path != '/api/client/devices') fail('unexpected session');
+        return reply({
+          'items': [
+            {...mac, 'os': 'windows', 'windowsDesktopState': state},
+          ],
+          'total': 1,
+        });
+      });
+      await open(tester, account);
+      state = 'locked';
+      await tester.tap(find.text('连接'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Windows 已锁定'), findsOneWidget);
+      expect(find.text('连接此桌面'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
     'a locked console cannot be selected or used to launch sign-in with view permission',
     (tester) async {
       final account = session((r) async {
@@ -400,7 +424,6 @@ void main() {
               ...mac,
               'os': 'windows',
               'permission': 'view',
-              'windowsDesktopState': 'locked',
               'windowsDesktops': [
                 {
                   'id': 'c' * 32,
@@ -418,6 +441,8 @@ void main() {
       await tester.tap(find.text('连接'));
       await tester.pumpAndSettle();
       expect(find.text('等待 Windows 桌面'), findsOneWidget);
+      expect(find.textContaining('Windows 已锁定'), findsOneWidget);
+      expect(find.textContaining('暂无活动桌面'), findsNothing);
       expect(find.text('使用独立 RDP 登录'), findsNothing);
       expect(find.byTooltip('独立 RDP 登录'), findsNothing);
       await tester.tap(find.text('本地控制台 · 会话 3'));

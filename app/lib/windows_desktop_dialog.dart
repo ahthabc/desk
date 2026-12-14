@@ -33,6 +33,7 @@ class _WindowsDesktopDialogState extends State<WindowsDesktopDialog> {
   @override
   void initState() {
     super.initState();
+    if (_device.waitingForWindows) unawaited(_refresh());
     _poll = Timer.periodic(const Duration(seconds: 3), (_) => _refresh());
   }
 
@@ -78,6 +79,10 @@ class _WindowsDesktopDialogState extends State<WindowsDesktopDialog> {
         (unknown ||
             _device.waitingForWindows ||
             (widget.requireTarget && choices.isEmpty));
+    // Older servers may report locks per desktop without a summary.
+    final waitReason = waiting && choices.isNotEmpty
+        ? 'locked'
+        : _device.windowsDesktopState;
     return AlertDialog(
       scrollable: true,
       title: Text(waiting ? '等待 Windows 桌面' : '选择 Windows 桌面'),
@@ -101,10 +106,11 @@ class _WindowsDesktopDialogState extends State<WindowsDesktopDialog> {
                 Text(
                   unknown
                       ? '服务器未报告桌面状态。如 RDP 已断开，请先重新登录 Windows。'
-                      : switch (_device.windowsDesktopState) {
-                          'locked' => 'Windows 已锁定。解锁后可以重新选择桌面。',
+                      : switch (waitReason) {
+                          'locked' => 'Windows 已锁定。请在被控电脑上解锁，然后选择桌面。',
                           'unavailable' => '桌面暂不可用，请检查锁屏或显示器状态。',
-                          _ => '设备在线，暂无活动桌面。若 RDP 已断开，请重新连接并保持会话，或在被控电脑上登录 Windows。',
+                          'inactive' => '设备在线，Desk 未检测到活动桌面。请在被控电脑上登录或解锁 Windows。若 RDP 已断开，请重新连接并保持会话。',
+                          _ => '尚未收到可供选择的桌面列表，请等待设备更新。',
                         },
                 ),
                 const SizedBox(height: 8),
