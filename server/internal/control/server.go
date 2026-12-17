@@ -43,11 +43,13 @@ type Server struct {
 	relayAddrs     []string
 	relaySecrets   map[string]string
 	nextRelay      int
+	// 调阅设备日志时等待设备应答的时限。
+	LogWait time.Duration
 }
 
 func NewServer(db *gorm.DB, signer *ticket.Signer, master, jwt [32]byte, origin string) *Server {
 	s := &Server{DB: db, Signer: signer, Master: master, JWT: jwt, Origin: origin, Now: time.Now,
-		startedMS: time.Now().UnixMilli(), lastReports: make(map[string]int64), hub: newDeviceHub()}
+		startedMS: time.Now().UnixMilli(), lastReports: make(map[string]int64), hub: newDeviceHub(), LogWait: 5 * time.Second}
 	s.Online = s.hub.online
 	s.Connectable = s.hub.connectable
 	s.AgentStatus = s.hub.status

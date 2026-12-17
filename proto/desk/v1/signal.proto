@@ -26,6 +26,8 @@ message SignalMessage {
     DeviceApproved device_approved = 14;
     AgentStatus agent_status = 15;
     SessionEventAck session_event_ack = 16;
+    LogRequest log_request = 17;
+    LogResponse log_response = 18;
   }
 }
 
@@ -217,6 +219,20 @@ message AgentStatus {
   // 控制台停在登录界面，没有用户登录。仅用于显示，不授予访问权限。
   // 没有控制台或无法判断时不设置，旧版不发送。
   optional bool windows_logon_screen = 9;
+  // 设备能应答 LogRequest。服务端只向声明了的设备发送：旧版收到不认识的消息会断开信令。
+  bool supports_service_log = 10;
+}
+
+// 服务端 -> 被控：调阅系统服务的日志，即本机 `desk-agent log` 读的那一份。
+// 仅发给 AgentStatus.supports_service_log 为真的设备。
+message LogRequest {
+  uint64 request_id = 1;
+}
+
+// 被控 -> 服务端：最近的日志行，旧的在前。服务端只转给发起调阅的人，不保存。
+message LogResponse {
+  uint64 request_id = 1;
+  repeated string lines = 2;
 }
 
 message WindowsDesktop {

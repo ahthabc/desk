@@ -19,6 +19,7 @@ func (s *Server) HandlerWithContext(ctx context.Context) http.Handler {
 	s.adminRoutes(r)
 	s.groupRoutes(r)
 	s.deviceRoutes(r)
+	s.logRoutes(r)
 	s.accessRoutes(r)
 	s.sessionRoutes(r)
 	r.HandleFunc("GET /signal/device", func(w http.ResponseWriter, r *http.Request) { s.deviceSignal(ctx, w, r) })

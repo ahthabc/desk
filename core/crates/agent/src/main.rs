@@ -95,6 +95,7 @@ async fn service() -> Result<()> {
         let id = Identity::read(&store)?;
         let name = &id.reply.device_id;
         let hub = Hub::default();
+        hub.service_log(&store);
         #[cfg(windows)]
         hub.service_store(&store, id.service_binding()?.1);
         let verifier = TicketVerifier::new(name, vec![id.signer()?]);

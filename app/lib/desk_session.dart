@@ -149,7 +149,8 @@ class Device {
         _ => null,
       },
       windowsLogonScreen = data['windowsLogonScreen'] == true,
-      desktopClient = data['desktopClient'] == true;
+      desktopClient = data['desktopClient'] == true,
+      serviceLog = data['serviceLog'] == true;
 
   final String id, name, os;
   final List<WindowsDesktop> desktops;
@@ -160,6 +161,11 @@ class Device {
   /// user is signed in, Desk runs there and remote control is allowed. Older
   /// servers do not say.
   final bool desktopClient;
+
+  /// This account can read the device's service log right now: it has full
+  /// control, the device is online and its agent answers the request. Older
+  /// servers do not say.
+  final bool serviceLog;
 
   /// Whether the server signs the secure desktop permission into this account's
   /// tickets for the device, and if not, what stands in the way: `view` is an
@@ -679,6 +685,37 @@ class DeskSession extends ChangeNotifier {
           ? a.name.toLowerCase().compareTo(b.name.toLowerCase())
           : (a.online ? -1 : 1),
     );
+  }
+
+  /// The latest lines of the device's service log, oldest first. The server
+  /// relays them from the device and keeps none; it records who asked.
+  Future<List<String>> deviceLog(Device device) async {
+    final Json data;
+    try {
+      data = await _authorized(
+        'client/devices/${device.id}/log',
+        _generation,
+        body: const {},
+      );
+    } on DeskError catch (e) {
+      // The server explains in words meant for its console. Say it here.
+      final message = switch (e.status) {
+        403 => '需要该设备的完全控制权限',
+        404 => '服务器版本不支持调阅日志',
+        409 => '设备不在线，或被控端版本不支持调阅日志',
+        429 => '该设备正在调阅日志，请稍后再试',
+        504 => '设备未在限定时间内应答',
+        _ => null,
+      };
+      if (message == null) rethrow;
+      throw DeskError(message, status: e.status);
+    }
+    final lines = data['lines'];
+    if (lines is! List || lines.length > 200) throw _invalid;
+    return [
+      for (final line in lines)
+        if (line is String) line else throw _invalid,
+    ];
   }
 
   Future<Json> issue(

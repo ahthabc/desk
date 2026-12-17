@@ -409,6 +409,8 @@ type SignalMessage struct {
 	//	*SignalMessage_DeviceApproved
 	//	*SignalMessage_AgentStatus
 	//	*SignalMessage_SessionEventAck
+	//	*SignalMessage_LogRequest
+	//	*SignalMessage_LogResponse
 	Body          isSignalMessage_Body `protobuf_oneof:"body"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -595,6 +597,24 @@ func (x *SignalMessage) GetSessionEventAck() *SessionEventAck {
 	return nil
 }
 
+func (x *SignalMessage) GetLogRequest() *LogRequest {
+	if x != nil {
+		if x, ok := x.Body.(*SignalMessage_LogRequest); ok {
+			return x.LogRequest
+		}
+	}
+	return nil
+}
+
+func (x *SignalMessage) GetLogResponse() *LogResponse {
+	if x != nil {
+		if x, ok := x.Body.(*SignalMessage_LogResponse); ok {
+			return x.LogResponse
+		}
+	}
+	return nil
+}
+
 type isSignalMessage_Body interface {
 	isSignalMessage_Body()
 }
@@ -663,6 +683,14 @@ type SignalMessage_SessionEventAck struct {
 	SessionEventAck *SessionEventAck `protobuf:"bytes,16,opt,name=session_event_ack,json=sessionEventAck,proto3,oneof"`
 }
 
+type SignalMessage_LogRequest struct {
+	LogRequest *LogRequest `protobuf:"bytes,17,opt,name=log_request,json=logRequest,proto3,oneof"`
+}
+
+type SignalMessage_LogResponse struct {
+	LogResponse *LogResponse `protobuf:"bytes,18,opt,name=log_response,json=logResponse,proto3,oneof"`
+}
+
 func (*SignalMessage_Challenge) isSignalMessage_Body() {}
 
 func (*SignalMessage_DeviceAuth) isSignalMessage_Body() {}
@@ -694,6 +722,10 @@ func (*SignalMessage_DeviceApproved) isSignalMessage_Body() {}
 func (*SignalMessage_AgentStatus) isSignalMessage_Body() {}
 
 func (*SignalMessage_SessionEventAck) isSignalMessage_Body() {}
+
+func (*SignalMessage_LogRequest) isSignalMessage_Body() {}
+
+func (*SignalMessage_LogResponse) isSignalMessage_Body() {}
 
 // 服务端 -> 设备：认证挑战。
 type Challenge struct {
@@ -1672,6 +1704,8 @@ type AgentStatus struct {
 	// 控制台停在登录界面，没有用户登录。仅用于显示，不授予访问权限。
 	// 没有控制台或无法判断时不设置，旧版不发送。
 	WindowsLogonScreen *bool `protobuf:"varint,9,opt,name=windows_logon_screen,json=windowsLogonScreen,proto3,oneof" json:"windows_logon_screen,omitempty"`
+	// 设备能应答 LogRequest。服务端只向声明了的设备发送：旧版收到不认识的消息会断开信令。
+	SupportsServiceLog bool `protobuf:"varint,10,opt,name=supports_service_log,json=supportsServiceLog,proto3" json:"supports_service_log,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
@@ -1769,6 +1803,112 @@ func (x *AgentStatus) GetWindowsLogonScreen() bool {
 	return false
 }
 
+func (x *AgentStatus) GetSupportsServiceLog() bool {
+	if x != nil {
+		return x.SupportsServiceLog
+	}
+	return false
+}
+
+// 服务端 -> 被控：调阅系统服务的日志，即本机 `desk-agent log` 读的那一份。
+// 仅发给 AgentStatus.supports_service_log 为真的设备。
+type LogRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RequestId     uint64                 `protobuf:"varint,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *LogRequest) Reset() {
+	*x = LogRequest{}
+	mi := &file_desk_v1_signal_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *LogRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LogRequest) ProtoMessage() {}
+
+func (x *LogRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_desk_v1_signal_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LogRequest.ProtoReflect.Descriptor instead.
+func (*LogRequest) Descriptor() ([]byte, []int) {
+	return file_desk_v1_signal_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *LogRequest) GetRequestId() uint64 {
+	if x != nil {
+		return x.RequestId
+	}
+	return 0
+}
+
+// 被控 -> 服务端：最近的日志行，旧的在前。服务端只转给发起调阅的人，不保存。
+type LogResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RequestId     uint64                 `protobuf:"varint,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	Lines         []string               `protobuf:"bytes,2,rep,name=lines,proto3" json:"lines,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *LogResponse) Reset() {
+	*x = LogResponse{}
+	mi := &file_desk_v1_signal_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *LogResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*LogResponse) ProtoMessage() {}
+
+func (x *LogResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_desk_v1_signal_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use LogResponse.ProtoReflect.Descriptor instead.
+func (*LogResponse) Descriptor() ([]byte, []int) {
+	return file_desk_v1_signal_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *LogResponse) GetRequestId() uint64 {
+	if x != nil {
+		return x.RequestId
+	}
+	return 0
+}
+
+func (x *LogResponse) GetLines() []string {
+	if x != nil {
+		return x.Lines
+	}
+	return nil
+}
+
 type WindowsDesktop struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
@@ -1787,7 +1927,7 @@ type WindowsDesktop struct {
 
 func (x *WindowsDesktop) Reset() {
 	*x = WindowsDesktop{}
-	mi := &file_desk_v1_signal_proto_msgTypes[19]
+	mi := &file_desk_v1_signal_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1799,7 +1939,7 @@ func (x *WindowsDesktop) String() string {
 func (*WindowsDesktop) ProtoMessage() {}
 
 func (x *WindowsDesktop) ProtoReflect() protoreflect.Message {
-	mi := &file_desk_v1_signal_proto_msgTypes[19]
+	mi := &file_desk_v1_signal_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1812,7 +1952,7 @@ func (x *WindowsDesktop) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WindowsDesktop.ProtoReflect.Descriptor instead.
 func (*WindowsDesktop) Descriptor() ([]byte, []int) {
-	return file_desk_v1_signal_proto_rawDescGZIP(), []int{19}
+	return file_desk_v1_signal_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *WindowsDesktop) GetId() string {
@@ -1861,7 +2001,7 @@ var File_desk_v1_signal_proto protoreflect.FileDescriptor
 
 const file_desk_v1_signal_proto_rawDesc = "" +
 	"\n" +
-	"\x14desk/v1/signal.proto\x12\adesk.v1\x1a\x14desk/v1/common.proto\x1a\x14desk/v1/ticket.proto\"\xe4\a\n" +
+	"\x14desk/v1/signal.proto\x12\adesk.v1\x1a\x14desk/v1/common.proto\x1a\x14desk/v1/ticket.proto\"\xd7\b\n" +
 	"\rSignalMessage\x122\n" +
 	"\tchallenge\x18\x01 \x01(\v2\x12.desk.v1.ChallengeH\x00R\tchallenge\x126\n" +
 	"\vdevice_auth\x18\x02 \x01(\v2\x13.desk.v1.DeviceAuthH\x00R\n" +
@@ -1881,7 +2021,10 @@ const file_desk_v1_signal_proto_rawDesc = "" +
 	"\x06revoke\x18\r \x01(\v2\x0f.desk.v1.RevokeH\x00R\x06revoke\x12B\n" +
 	"\x0fdevice_approved\x18\x0e \x01(\v2\x17.desk.v1.DeviceApprovedH\x00R\x0edeviceApproved\x129\n" +
 	"\fagent_status\x18\x0f \x01(\v2\x14.desk.v1.AgentStatusH\x00R\vagentStatus\x12F\n" +
-	"\x11session_event_ack\x18\x10 \x01(\v2\x18.desk.v1.SessionEventAckH\x00R\x0fsessionEventAckB\x06\n" +
+	"\x11session_event_ack\x18\x10 \x01(\v2\x18.desk.v1.SessionEventAckH\x00R\x0fsessionEventAck\x126\n" +
+	"\vlog_request\x18\x11 \x01(\v2\x13.desk.v1.LogRequestH\x00R\n" +
+	"logRequest\x129\n" +
+	"\flog_response\x18\x12 \x01(\v2\x14.desk.v1.LogResponseH\x00R\vlogResponseB\x06\n" +
 	"\x04body\"G\n" +
 	"\tChallenge\x12\x14\n" +
 	"\x05nonce\x18\x01 \x01(\fR\x05nonce\x12$\n" +
@@ -1955,7 +2098,7 @@ const file_desk_v1_signal_proto_rawDesc = "" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12'\n" +
 	"\x06reason\x18\x02 \x01(\x0e2\x0f.desk.v1.ReasonR\x06reason\"\x10\n" +
-	"\x0eDeviceApproved\"\xf9\x04\n" +
+	"\x0eDeviceApproved\"\xab\x05\n" +
 	"\vAgentStatus\x12+\n" +
 	"\x11desktop_available\x18\x01 \x01(\bR\x10desktopAvailable\x12>\n" +
 	"\x12unavailable_reason\x18\x02 \x01(\x0e2\x0f.desk.v1.ReasonR\x11unavailableReason\x12T\n" +
@@ -1965,9 +2108,19 @@ const file_desk_v1_signal_proto_rawDesc = "" +
 	"\x10windows_desktops\x18\x06 \x03(\v2\x17.desk.v1.WindowsDesktopR\x0fwindowsDesktops\x126\n" +
 	"\x17supports_secure_desktop\x18\a \x01(\bR\x15supportsSecureDesktop\x124\n" +
 	"\x16windows_session_locked\x18\b \x01(\bR\x14windowsSessionLocked\x125\n" +
-	"\x14windows_logon_screen\x18\t \x01(\bH\x01R\x12windowsLogonScreen\x88\x01\x01B\x19\n" +
+	"\x14windows_logon_screen\x18\t \x01(\bH\x01R\x12windowsLogonScreen\x88\x01\x01\x120\n" +
+	"\x14supports_service_log\x18\n" +
+	" \x01(\bR\x12supportsServiceLogB\x19\n" +
 	"\x17_remote_control_allowedB\x17\n" +
-	"\x15_windows_logon_screen\"\xc8\x01\n" +
+	"\x15_windows_logon_screen\"+\n" +
+	"\n" +
+	"LogRequest\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\x04R\trequestId\"B\n" +
+	"\vLogResponse\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\x04R\trequestId\x12\x14\n" +
+	"\x05lines\x18\x02 \x03(\tR\x05lines\"\xc8\x01\n" +
 	"\x0eWindowsDesktop\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12%\n" +
 	"\x0esession_number\x18\x02 \x01(\rR\rsessionNumber\x12\x1c\n" +
@@ -2023,7 +2176,7 @@ func file_desk_v1_signal_proto_rawDescGZIP() []byte {
 }
 
 var file_desk_v1_signal_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
-var file_desk_v1_signal_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
+var file_desk_v1_signal_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
 var file_desk_v1_signal_proto_goTypes = []any{
 	(DeviceState)(0),              // 0: desk.v1.DeviceState
 	(AuthRejectReason)(0),         // 1: desk.v1.AuthRejectReason
@@ -2051,9 +2204,11 @@ var file_desk_v1_signal_proto_goTypes = []any{
 	(*Revoke)(nil),                // 23: desk.v1.Revoke
 	(*DeviceApproved)(nil),        // 24: desk.v1.DeviceApproved
 	(*AgentStatus)(nil),           // 25: desk.v1.AgentStatus
-	(*WindowsDesktop)(nil),        // 26: desk.v1.WindowsDesktop
-	(*SignedTicket)(nil),          // 27: desk.v1.SignedTicket
-	(Reason)(0),                   // 28: desk.v1.Reason
+	(*LogRequest)(nil),            // 26: desk.v1.LogRequest
+	(*LogResponse)(nil),           // 27: desk.v1.LogResponse
+	(*WindowsDesktop)(nil),        // 28: desk.v1.WindowsDesktop
+	(*SignedTicket)(nil),          // 29: desk.v1.SignedTicket
+	(Reason)(0),                   // 30: desk.v1.Reason
 }
 var file_desk_v1_signal_proto_depIdxs = []int32{
 	8,  // 0: desk.v1.SignalMessage.challenge:type_name -> desk.v1.Challenge
@@ -2072,29 +2227,31 @@ var file_desk_v1_signal_proto_depIdxs = []int32{
 	24, // 13: desk.v1.SignalMessage.device_approved:type_name -> desk.v1.DeviceApproved
 	25, // 14: desk.v1.SignalMessage.agent_status:type_name -> desk.v1.AgentStatus
 	18, // 15: desk.v1.SignalMessage.session_event_ack:type_name -> desk.v1.SessionEventAck
-	0,  // 16: desk.v1.AuthOk.device_state:type_name -> desk.v1.DeviceState
-	1,  // 17: desk.v1.AuthRejected.reason:type_name -> desk.v1.AuthRejectReason
-	27, // 18: desk.v1.ConnectRequest.ticket:type_name -> desk.v1.SignedTicket
-	28, // 19: desk.v1.ConnectResponse.reason:type_name -> desk.v1.Reason
-	2,  // 20: desk.v1.SessionEvent.type:type_name -> desk.v1.SessionEventType
-	3,  // 21: desk.v1.SessionEvent.path:type_name -> desk.v1.ConnectionPath
-	28, // 22: desk.v1.SessionEvent.reason:type_name -> desk.v1.Reason
-	2,  // 23: desk.v1.SessionEventAck.type:type_name -> desk.v1.SessionEventType
-	4,  // 24: desk.v1.SessionEventAck.reject_reason:type_name -> desk.v1.SessionEventRejectReason
-	5,  // 25: desk.v1.ReportedSession.state:type_name -> desk.v1.ReportedState
-	19, // 26: desk.v1.SessionReport.sessions:type_name -> desk.v1.ReportedSession
-	28, // 27: desk.v1.Verdict.reason:type_name -> desk.v1.Reason
-	21, // 28: desk.v1.SessionVerdict.verdicts:type_name -> desk.v1.Verdict
-	28, // 29: desk.v1.Revoke.reason:type_name -> desk.v1.Reason
-	28, // 30: desk.v1.AgentStatus.unavailable_reason:type_name -> desk.v1.Reason
-	6,  // 31: desk.v1.AgentStatus.macos_screen_recording:type_name -> desk.v1.MacosPermissionStatus
-	6,  // 32: desk.v1.AgentStatus.macos_accessibility:type_name -> desk.v1.MacosPermissionStatus
-	26, // 33: desk.v1.AgentStatus.windows_desktops:type_name -> desk.v1.WindowsDesktop
-	34, // [34:34] is the sub-list for method output_type
-	34, // [34:34] is the sub-list for method input_type
-	34, // [34:34] is the sub-list for extension type_name
-	34, // [34:34] is the sub-list for extension extendee
-	0,  // [0:34] is the sub-list for field type_name
+	26, // 16: desk.v1.SignalMessage.log_request:type_name -> desk.v1.LogRequest
+	27, // 17: desk.v1.SignalMessage.log_response:type_name -> desk.v1.LogResponse
+	0,  // 18: desk.v1.AuthOk.device_state:type_name -> desk.v1.DeviceState
+	1,  // 19: desk.v1.AuthRejected.reason:type_name -> desk.v1.AuthRejectReason
+	29, // 20: desk.v1.ConnectRequest.ticket:type_name -> desk.v1.SignedTicket
+	30, // 21: desk.v1.ConnectResponse.reason:type_name -> desk.v1.Reason
+	2,  // 22: desk.v1.SessionEvent.type:type_name -> desk.v1.SessionEventType
+	3,  // 23: desk.v1.SessionEvent.path:type_name -> desk.v1.ConnectionPath
+	30, // 24: desk.v1.SessionEvent.reason:type_name -> desk.v1.Reason
+	2,  // 25: desk.v1.SessionEventAck.type:type_name -> desk.v1.SessionEventType
+	4,  // 26: desk.v1.SessionEventAck.reject_reason:type_name -> desk.v1.SessionEventRejectReason
+	5,  // 27: desk.v1.ReportedSession.state:type_name -> desk.v1.ReportedState
+	19, // 28: desk.v1.SessionReport.sessions:type_name -> desk.v1.ReportedSession
+	30, // 29: desk.v1.Verdict.reason:type_name -> desk.v1.Reason
+	21, // 30: desk.v1.SessionVerdict.verdicts:type_name -> desk.v1.Verdict
+	30, // 31: desk.v1.Revoke.reason:type_name -> desk.v1.Reason
+	30, // 32: desk.v1.AgentStatus.unavailable_reason:type_name -> desk.v1.Reason
+	6,  // 33: desk.v1.AgentStatus.macos_screen_recording:type_name -> desk.v1.MacosPermissionStatus
+	6,  // 34: desk.v1.AgentStatus.macos_accessibility:type_name -> desk.v1.MacosPermissionStatus
+	28, // 35: desk.v1.AgentStatus.windows_desktops:type_name -> desk.v1.WindowsDesktop
+	36, // [36:36] is the sub-list for method output_type
+	36, // [36:36] is the sub-list for method input_type
+	36, // [36:36] is the sub-list for extension type_name
+	36, // [36:36] is the sub-list for extension extendee
+	0,  // [0:36] is the sub-list for field type_name
 }
 
 func init() { file_desk_v1_signal_proto_init() }
@@ -2121,6 +2278,8 @@ func file_desk_v1_signal_proto_init() {
 		(*SignalMessage_DeviceApproved)(nil),
 		(*SignalMessage_AgentStatus)(nil),
 		(*SignalMessage_SessionEventAck)(nil),
+		(*SignalMessage_LogRequest)(nil),
+		(*SignalMessage_LogResponse)(nil),
 	}
 	file_desk_v1_signal_proto_msgTypes[18].OneofWrappers = []any{}
 	type x struct{}
@@ -2129,7 +2288,7 @@ func file_desk_v1_signal_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_desk_v1_signal_proto_rawDesc), len(file_desk_v1_signal_proto_rawDesc)),
 			NumEnums:      7,
-			NumMessages:   20,
+			NumMessages:   22,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

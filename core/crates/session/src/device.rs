@@ -341,6 +341,10 @@ impl<B: Backend + 'static> Runtime<B> {
                         }
                     }
                     Body::DeviceApproved(_) => self.backend.signal(Some(DeviceState::Active)),
+                    Body::LogRequest(req) => {
+                        wire.send(Body::LogResponse(log_reply(&*self.backend, req)))
+                            .await?;
+                    }
                     Body::ConnectRequest(req) => {
                         let now = auth
                             .server_time_ms
@@ -353,6 +357,14 @@ impl<B: Backend + 'static> Runtime<B> {
         }
     }
 }
+/// The server relays the answer to whoever asked and keeps none of it.
+fn log_reply(backend: &impl Backend, req: LogRequest) -> LogResponse {
+    LogResponse {
+        request_id: req.request_id,
+        lines: backend.log(),
+    }
+}
+
 fn failed(id: String, at_ms: i64, reason: Reason) -> SessionEvent {
     SessionEvent {
         session_id: id,
@@ -568,6 +580,31 @@ mod tests {
 #[cfg(test)]
 mod noted {
     use super::*;
+
+    #[test]
+    fn a_log_request_is_answered_with_the_backends_notes_under_its_number() {
+        struct Notes;
+        impl Backend for Notes {
+            fn status(&self) -> AgentStatus {
+                AgentStatus::default()
+            }
+            fn desktop(&self) -> Result<desk_net::Desktop, Reason> {
+                Err(Reason::NoActiveSession)
+            }
+            fn command(&self, _: crate::Command) -> Result<()> {
+                Ok(())
+            }
+            fn subscribe(&self) -> tokio::sync::mpsc::Receiver<(u32, desk_codec::Encoded)> {
+                tokio::sync::mpsc::channel(1).1
+            }
+            fn log(&self) -> Vec<String> {
+                vec!["first".into(), "second".into()]
+            }
+        }
+        let reply = log_reply(&Notes, LogRequest { request_id: 41 });
+        assert_eq!(reply.request_id, 41);
+        assert_eq!(reply.lines, ["first", "second"]);
+    }
 
     #[test]
     fn a_session_is_named_by_the_first_characters_of_its_id_whatever_they_are() {

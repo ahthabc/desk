@@ -222,6 +222,8 @@ type inventoryDevice struct {
 	SupportsSecureDesktop *bool `json:"supportsSecureDesktop,omitempty"`
 	// 在线的是登录客户端的本机设备，不是独立服务；这样的设备没有安全桌面。离线时不返回。
 	DesktopClient bool `json:"desktopClient,omitempty"`
+	// 在线的被控端能应答日志调阅，见 device_log.go。离线或版本不支持时不返回。
+	ServiceLog bool `json:"serviceLog,omitempty"`
 }
 
 func (s *Server) inventory(d Device) inventoryDevice {
@@ -241,6 +243,7 @@ func (s *Server) inventory(d Device) inventoryDevice {
 		Online:               s.deviceOnline(d),
 		MacosScreenRecording: label(status.GetMacosScreenRecording()),
 		MacosAccessibility:   label(status.GetMacosAccessibility()),
+		ServiceLog:           s.hub.logReady(d.ID) == nil,
 	}
 	if row.Online && status != nil {
 		row.RemoteControlAllowed = status.RemoteControlAllowed

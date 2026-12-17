@@ -36,6 +36,8 @@ type devicePeer struct {
 	// 禁用或删除时仍待补报的撤销会话，待 deviceChanged 复核数据库后才停止业务。
 	finalIDs map[string]struct{}
 	retiring bool
+	// 正在等待设备应答的日志调阅，见 device_log.go。由 hub.mu 保护。
+	log *logRead
 }
 
 // 一次权限变更对同一设备只占一个队列位置。线上仍按协议逐条发送 Revoke。

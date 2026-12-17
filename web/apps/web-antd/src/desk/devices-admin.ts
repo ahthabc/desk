@@ -36,6 +36,19 @@ export interface Device {
   supportsSecureDesktop?: boolean;
   // 在线的是登录客户端的本机设备，不是独立服务：没有安全桌面。离线时不返回。
   desktopClient?: boolean;
+  // 在线的被控端能应答日志调阅。离线、待审批或版本不支持时不返回。
+  serviceLog?: boolean;
+}
+
+// 空字符串表示现在可以调阅，否则是不能调阅的原因。
+export function serviceLogBlock(device: Pick<Device, 'online' | 'serviceLog' | 'state'>) {
+  if (device.serviceLog) return '';
+  if (!device.online) return '设备离线';
+  return device.state === 'pending' ? '设备待审批' : '被控端版本不支持';
+}
+
+export function serviceLogText(lines: string[]) {
+  return lines.length ? lines.join('\n') : '被控端没有记录';
 }
 
 export function secureDesktopCapable(device: Pick<Device, 'method' | 'os' | 'desktopClient'>) {

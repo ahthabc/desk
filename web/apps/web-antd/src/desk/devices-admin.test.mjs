@@ -135,3 +135,18 @@ test('安全桌面访问的状态区分后台开关和被控端是否支持', ()
   assert.equal(label(true, false), '后台已开启，被控端版本不支持');
   assert.equal(label(true, undefined), '后台已开启，设备离线');
 });
+
+test('调阅日志只对在线且版本支持的设备开放，否则说明原因', () => {
+  const block = (online, state, serviceLog) => admin.serviceLogBlock({ online, state, serviceLog });
+  assert.equal(block(true, 'active', true), '');
+  assert.equal(block(false, 'active', undefined), '设备离线');
+  assert.equal(block(false, 'disabled', undefined), '设备离线');
+  // 待审批的设备已连上信令，但还不提供任何服务。
+  assert.equal(block(true, 'pending', undefined), '设备待审批');
+  assert.equal(block(true, 'active', undefined), '被控端版本不支持');
+});
+
+test('调阅到的日志按行显示，没有内容时给出说明', () => {
+  assert.equal(admin.serviceLogText(['first', 'second']), 'first\nsecond');
+  assert.equal(admin.serviceLogText([]), '被控端没有记录');
+});

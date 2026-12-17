@@ -120,6 +120,9 @@ struct State {
     notes: VecDeque<String>,
     #[cfg(any(windows, test))]
     video_probe: Option<CaptureTrace>,
+    /// Where the system service keeps its notes. With it the hub tells the server that
+    /// it answers a log request; a desktop client's hub has none.
+    service_log: Option<std::path::PathBuf>,
 }
 
 #[cfg(any(windows, test))]
@@ -418,6 +421,11 @@ impl Hub {
             return Err(Reason::LocalSessionChanged);
         }
         w.available()
+    }
+
+    /// The service's own notes may be read from the server, by whoever it lets.
+    pub fn service_log(&self, store: &crate::Store) {
+        self.0.lock().unwrap().service_log = Some(store.0.clone());
     }
 
     pub fn companion() -> Self {
@@ -921,6 +929,7 @@ impl Backend for Hub {
         let s = self.0.lock().unwrap();
         let mut status = s.present().map_or_else(absent, |w| w.status.clone());
         status.remote_control_allowed = s.allowed;
+        status.supports_service_log = s.service_log.is_some();
         status.windows_desktops.clear();
         #[cfg(any(windows, test))]
         {
@@ -1003,6 +1012,15 @@ impl Backend for Hub {
         return self.0.lock().unwrap().facts.drain(..).collect();
         #[cfg(not(any(windows, test)))]
         Vec::new()
+    }
+    fn log(&self) -> Vec<String> {
+        // Read outside the lock: a file must not hold up a worker's report.
+        let Some(dir) = self.0.lock().unwrap().service_log.clone() else {
+            return Vec::new();
+        };
+        crate::Store(dir)
+            .recent_notes()
+            .unwrap_or_else(|error| vec![format!("notes unreadable: {error:#}")])
     }
     fn noted(&self, text: String) {
         // In with the reservations' lines: the service writes both, each once.
@@ -1479,6 +1497,30 @@ mod tests {
             hub.receive(ready())?;
             assert!(hub.status().desktop_available);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_service_hands_its_notes_to_the_server() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = crate::Store(dir.path().to_owned());
+        store.note("hub log test: worker missing");
+        for hub in [Hub::default(), Hub::companion()] {
+            assert!(!hub.status().supports_service_log);
+            assert!(hub.log().is_empty());
+        }
+        let hub = Hub::default();
+        hub.service_log(&store);
+        assert!(hub.status().supports_service_log);
+        let lines = hub.log();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].ends_with(" UTC hub log test: worker missing"));
+        // Notes that cannot be read are an answer too, never a silent empty one.
+        std::fs::remove_file(dir.path().join("notes.log"))?;
+        std::fs::create_dir(dir.path().join("notes.log"))?;
+        let lines = hub.log();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("notes unreadable: "), "{}", lines[0]);
         Ok(())
     }
 

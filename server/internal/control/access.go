@@ -40,6 +40,7 @@ func (s *Server) accessRoutes(r *http.ServeMux) {
 		}
 		for i := range rows {
 			rows[i].Online = s.Connectable(rows[i].ID)
+			rows[i].ServiceLog = rows[i].Permission == "control" && s.hub.logReady(rows[i].ID) == nil
 			if rows[i].Online && c.Client == "desktop" {
 				status := s.AgentStatus(rows[i].ID)
 				rows[i].WindowsDesktops = grantChoices(desktopChoices(status), secureEligible(rows[i].device, rows[i].Permission, status))
@@ -189,13 +190,15 @@ type deviceGrant struct {
 	WindowsLogonScreen bool `json:"windowsLogonScreen,omitempty"`
 	// 在线的是 Desk 客户端的本机设备，不是独立服务：只在有人登录、客户端开着且允许远控时
 	// 才有桌面。仅 Windows 在线设备返回，旧版服务端没有。
-	DesktopClient bool   `json:"desktopClient,omitempty"`
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	OS            string `json:"os"`
-	Online        bool   `json:"online"`
-	Permission    string `json:"permission"`
-	device        Device
+	DesktopClient bool `json:"desktopClient,omitempty"`
+	// 该账号现在可以调阅这台设备的服务日志：完全控制权限，设备在线且版本支持。
+	ServiceLog bool   `json:"serviceLog,omitempty"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	OS         string `json:"os"`
+	Online     bool   `json:"online"`
+	Permission string `json:"permission"`
+	device     Device
 }
 
 // deviceGrants 供列表和单设备判定共用。一次检查账号，每级权限一次批量查询，

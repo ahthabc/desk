@@ -169,6 +169,11 @@ func (s *Server) handleDeviceMessage(p *devicePeer, msg *deskv1.SignalMessage) b
 		h.mu.Unlock()
 		return true
 	}
+	if answer := msg.GetLogResponse(); answer != nil {
+		p.logAnswered(answer)
+		h.mu.Unlock()
+		return true
+	}
 	if response := msg.GetConnectResponse(); response != nil && p.active {
 		p.respond(response)
 		h.mu.Unlock()

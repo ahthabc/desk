@@ -28,6 +28,8 @@ import {
   remoteControlLabel,
   secureDesktopCapable,
   secureDesktopLabel,
+  serviceLogBlock,
+  serviceLogText,
   stateAction,
 } from './devices-admin';
 import { useInventory } from './devices-list';
@@ -128,11 +130,36 @@ async function showDetails(id: string) {
   }
 }
 
+// 日志只在这个弹窗里，关掉即丢弃：服务端不保存，这里也不保存。
+const log = ref<{ device: Device; text: string }>();
+const reading = ref(false);
+async function readLog(device: Device) {
+  if (reading.value) return;
+  reading.value = true;
+  try {
+    const { lines } = await api<{ lines: string[] }>(`${path}/${device.id}/log`, 'POST');
+    log.value = { device, text: serviceLogText(lines) };
+  } catch (err) {
+    message.error((err as Error).message);
+  } finally {
+    reading.value = false;
+  }
+}
+async function copyLog() {
+  if (!log.value) return;
+  try {
+    await navigator.clipboard.writeText(log.value.text);
+    message.success('已复制');
+  } catch {
+    message.error('复制失败，请手动选择文本');
+  }
+}
+
 const selected = ref<Device>();
 let timer: ReturnType<typeof setInterval>;
 onMounted(() => {
   timer = setInterval(() => {
-    if (!document.hidden && !busy.value && !selected.value) void refresh();
+    if (!document.hidden && !busy.value && !selected.value && !log.value) void refresh();
   }, 10_000);
 });
 onUnmounted(() => clearInterval(timer));
@@ -277,6 +304,19 @@ function submit() {
           >{{ detail.secureDesktopAccess ? '关闭' : '开启' }}</Button
         >
       </DescriptionsItem>
+      <!-- 被控端系统服务的日志。按需调阅，每次调阅记入操作日志。 -->
+      <DescriptionsItem label="服务日志">
+        <Button
+          v-if="!serviceLogBlock(detail)"
+          size="small"
+          type="link"
+          style="padding-left: 0"
+          :loading="reading"
+          @click="readLog(detail)"
+          >调阅</Button
+        >
+        <span v-else class="muted">{{ serviceLogBlock(detail) }}</span>
+      </DescriptionsItem>
       <!-- 经待审批流程登记的客户端本机设备，登记方式与独立服务相同；在线时按它实际是什么标。 -->
       <DescriptionsItem label="入网方式">{{
         enrollmentLabels[detail.desktopClient ? 'desktop' : detail.method]
@@ -293,6 +333,22 @@ function submit() {
         ><code>{{ detail.publicKey }}</code></DescriptionsItem
       >
     </Descriptions>
+  </Modal>
+
+  <Modal
+    v-if="log"
+    open
+    :title="'服务日志 · ' + log.device.name"
+    :width="860"
+    @cancel="log = undefined"
+  >
+    <pre class="service-log">{{ log.text }}</pre>
+    <p class="muted">被控机系统服务最近的记录，时间为 UTC。内容不在服务端保存，本次调阅已记入操作日志。</p>
+    <template #footer>
+      <Button :loading="reading" @click="readLog(log.device)">重新调阅</Button>
+      <Button @click="copyLog">复制</Button>
+      <Button type="primary" @click="log = undefined">关闭</Button>
+    </template>
   </Modal>
 
   <Modal
@@ -332,3 +388,17 @@ function submit() {
     <Alert v-if="formError" type="error" show-icon :message="formError" />
   </Modal>
 </template>
+
+<style scoped>
+.service-log {
+  max-height: 56vh;
+  padding: 12px;
+  overflow: auto;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: rgb(0 0 0 / 4%);
+  border-radius: 6px;
+}
+</style>

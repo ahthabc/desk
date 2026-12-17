@@ -12,6 +12,7 @@ import 'login_startup.dart';
 import 'remote.dart';
 import 'remote_mode_dialog.dart';
 import 'remote_view.dart';
+import 'service_log_dialog.dart';
 import 'windows_desktop_dialog.dart';
 import 'windows_login.dart';
 import 'windows_display.dart';
@@ -515,6 +516,13 @@ class _WorkspaceState extends State<Workspace> {
                       device: visible[i],
                       connect: () => _connect(visible[i]),
                       login: () => _connect(visible[i], login: true),
+                      log: () => showDialog<void>(
+                        context: context,
+                        builder: (_) => ServiceLogDialog(
+                          account: widget.account,
+                          device: visible[i],
+                        ),
+                      ),
                     ),
                   ),
           ),
@@ -651,9 +659,10 @@ class _DeviceRow extends StatelessWidget {
     required this.device,
     required this.connect,
     required this.login,
+    required this.log,
   });
   final Device device;
-  final VoidCallback connect, login;
+  final VoidCallback connect, login, log;
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
@@ -765,6 +774,12 @@ class _DeviceRow extends StatelessWidget {
             if (!small) Expanded(child: os),
             SizedBox(width: dense ? 68 : 80, child: status),
             if (!small) SizedBox(width: 92, child: permission),
+            if (device.serviceLog)
+              IconButton(
+                tooltip: '调阅日志',
+                onPressed: log,
+                icon: const Icon(Icons.article_outlined, color: ocean),
+              ),
             if (device.online && device.control && device.os == 'Windows')
               IconButton(
                 tooltip: '独立 RDP 登录',

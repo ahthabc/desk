@@ -15,6 +15,10 @@ use tempfile::NamedTempFile;
 const NOTES_LIMIT: u64 = 64 * 1024;
 /// How many of them `desk-agent log` prints.
 const NOTES_SHOWN: usize = 80;
+/// How many of them a remote reader is sent, and in how many bytes at most: the answer
+/// is one signal message, and the server reads none larger than 64 KiB.
+const NOTES_SENT: usize = 200;
+const NOTES_SENT_BYTES: usize = 48 * 1024;
 
 pub struct Store(pub PathBuf);
 
@@ -138,13 +142,38 @@ impl Store {
 
     /// The last lines noted, oldest first. Nothing noted is an empty answer.
     pub fn notes(&self) -> Result<Vec<String>> {
-        let text = match fs::read_to_string(self.0.join("notes.log")) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
-        };
-        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-        Ok(lines.split_off(lines.len().saturating_sub(NOTES_SHOWN)))
+        self.tail(NOTES_SHOWN, usize::MAX)
+    }
+
+    /// The same for a reader on the server: more lines, in no more than one message.
+    pub fn recent_notes(&self) -> Result<Vec<String>> {
+        self.tail(NOTES_SENT, NOTES_SENT_BYTES)
+    }
+
+    /// The earlier copy counts too: a file that just started over holds little.
+    fn tail(&self, lines: usize, bytes: usize) -> Result<Vec<String>> {
+        let mut text = String::new();
+        for name in ["notes.1.log", "notes.log"] {
+            match fs::read_to_string(self.0.join(name)) {
+                Ok(part) => text.push_str(&part),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let mut left = bytes;
+        let mut kept: Vec<String> = text
+            .lines()
+            .rev()
+            .take(lines)
+            .take_while(|line| {
+                let fits = line.len() < left;
+                left = left.saturating_sub(line.len() + 1);
+                fits
+            })
+            .map(str::to_owned)
+            .collect();
+        kept.reverse();
+        Ok(kept)
     }
 }
 
@@ -219,6 +248,50 @@ mod notes {
         assert!(lines.len() <= NOTES_SHOWN, "{}", lines.len());
         assert!(
             lines.last().is_some_and(|last| last.contains("line 3999 ")),
+            "{lines:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_remote_reader_gets_the_latest_lines_that_fit_one_message() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store(dir.path().to_owned());
+        assert!(store.recent_notes()?.is_empty());
+        // More lines than are sent: the latest ones, oldest first.
+        for i in 0..NOTES_SENT + 50 {
+            store.note(&format!("short {i:04}"));
+        }
+        let lines = store.recent_notes()?;
+        assert_eq!(lines.len(), NOTES_SENT);
+        assert!(lines[0].ends_with(" short 0050"), "{}", lines[0]);
+        assert!(lines[NOTES_SENT - 1].ends_with(&format!(" short {:04}", NOTES_SENT + 49)));
+        // Long lines: as many of the latest as the size allows, never a cut one.
+        for i in 0..NOTES_SENT {
+            store.note(&format!("long {i:04} {}", "x".repeat(1000)));
+        }
+        let lines = store.recent_notes()?;
+        let size: usize = lines.iter().map(|line| line.len() + 1).sum();
+        assert!(
+            size <= NOTES_SENT_BYTES && size > NOTES_SENT_BYTES - 2000,
+            "{size}"
+        );
+        assert!(lines.iter().all(|line| line.ends_with("xxxx")));
+        assert!(
+            lines
+                .last()
+                .unwrap()
+                .contains(&format!(" long {:04} ", NOTES_SENT - 1))
+        );
+        // The file just started over: the earlier copy still counts.
+        assert!(store.0.join("notes.1.log").is_file());
+        fs::write(
+            store.0.join("notes.log"),
+            "2026-12-17 00:00:00.000 UTC fresh\n",
+        )?;
+        let lines = store.recent_notes()?;
+        assert!(
+            lines.len() > 1 && lines.last().unwrap().ends_with(" fresh"),
             "{lines:?}"
         );
         Ok(())

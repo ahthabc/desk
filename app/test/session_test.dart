@@ -320,6 +320,58 @@ void main() {
     expect(refreshes, 1);
   });
   test(
+    'reads a device log as lines of text and explains each refusal',
+    () async {
+      Object? data = {
+        'lines': ['2026-12-17 02:14:00.000 UTC first', 'second'],
+      };
+      var status = 200;
+      final account = session((r) async {
+        if (r.url.path == '/api/auth/login') return reply(tokens);
+        expect(r.method, 'POST');
+        expect(r.url.path, '/api/client/devices/${mac['id']}/log');
+        expect(r.headers['Authorization'], 'Bearer access-1');
+        return reply(status == 200 ? data : null, status: status);
+      });
+      await account.login(origin, 'sam', 'pw');
+      final device = Device.fromJson({...mac, 'serviceLog': true});
+      expect(device.serviceLog, isTrue);
+      expect(Device.fromJson(mac).serviceLog, isFalse);
+      expect(await account.deviceLog(device), [
+        '2026-12-17 02:14:00.000 UTC first',
+        'second',
+      ]);
+      data = {'lines': <String>[]};
+      expect(await account.deviceLog(device), isEmpty);
+      // Anything but a short list of strings is no log.
+      for (final bad in [
+        null,
+        {'lines': 'text'},
+        {
+          'lines': ['ok', 7],
+        },
+        {'lines': List.filled(201, 'x')},
+      ]) {
+        data = bad;
+        await expectLater(account.deviceLog(device), throwsA(isA<DeskError>()));
+      }
+      for (final (code, message) in [
+        (403, '需要该设备的完全控制权限'),
+        (409, '设备不在线，或被控端版本不支持调阅日志'),
+        (429, '该设备正在调阅日志，请稍后再试'),
+        (504, '设备未在限定时间内应答'),
+      ]) {
+        status = code;
+        await expectLater(
+          account.deviceLog(device),
+          throwsA(
+            isA<DeskError>().having((e) => e.message, 'message', message),
+          ),
+        );
+      }
+    },
+  );
+  test(
     'ticket failures preserve server reason without exposing credentials',
     () async {
       final account = session(

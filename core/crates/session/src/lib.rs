@@ -94,6 +94,11 @@ pub trait Backend: Send + Sync {
     /// it to the notes an administrator reads with `desk-agent log`: the first characters
     /// of the session's id, a duration and a reason, never a name or an address.
     fn noted(&self, _text: String) {}
+    /// The notes for a reader on the server, oldest first: what `desk-agent log` prints.
+    /// The server asks only a device whose status says `supports_service_log`.
+    fn log(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// Correlate local capture observations with this epoch's transport logs.
     fn video_epoch(&self, _tag: &str, _epoch: u32) {}
 }

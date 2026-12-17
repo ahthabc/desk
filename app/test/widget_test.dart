@@ -6,7 +6,7 @@ import 'package:desk_app/desk_session.dart';
 import 'package:desk_app/login.dart' show serviceSection;
 import 'package:desk_app/remote.dart';
 import 'package:desk_app/server_trust.dart';
-import 'package:flutter/services.dart' show LogicalKeyboardKey;
+import 'package:flutter/services.dart' show LogicalKeyboardKey, SystemChannels;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -59,6 +59,58 @@ void main() {
     await tester.tap(find.text('登录'));
     await tester.pumpAndSettle();
   }
+
+  testWidgets('a device that offers its log shows it on request, to copy', (
+    tester,
+  ) async {
+    var reads = 0;
+    final account = session((r) async {
+      if (r.url.path == '/api/auth/login') return reply(tokens);
+      if (r.url.path == '/api/client/devices') {
+        return reply({
+          'items': [
+            {...mac, 'serviceLog': true},
+            {...linux, 'online': true},
+          ],
+          'total': 2,
+        });
+      }
+      expect(r.url.path, '/api/client/devices/${mac['id']}/log');
+      reads++;
+      if (reads == 1) return reply(null, status: 504);
+      return reply({
+        'lines': ['first line', 'second line $reads'],
+      });
+    });
+    await open(tester, account);
+    // Only the device the server offers it for.
+    expect(find.byTooltip('调阅日志'), findsOneWidget);
+    await tester.tap(find.byTooltip('调阅日志'));
+    await tester.pumpAndSettle();
+    expect(find.text('服务日志 · Studio'), findsOneWidget);
+    expect(find.text('设备未在限定时间内应答'), findsOneWidget);
+    await tester.tap(find.text('重新调阅'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('first line\nsecond line 2'), findsOneWidget);
+    String? copied;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied = (call.arguments as Map)['text'] as String;
+        }
+        return null;
+      },
+    );
+    await tester.tap(find.text('复制'));
+    await tester.pumpAndSettle();
+    expect(copied, 'first line\nsecond line 2');
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+    expect(find.text('服务日志 · Studio'), findsNothing);
+    expect(reads, 2);
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets('inactive device opens embedded login from both entry points', (
     tester,

@@ -59,6 +59,7 @@ const actions: Record<string, string> = {
   'device.disable': '禁用设备',
   'device.delete': '删除设备',
   'device.secure_desktop': '修改安全桌面访问',
+  'device.log.read': '调阅设备日志',
   'device_group.create': '新建设备组',
   'device_group.update': '编辑设备组',
   'device_group.delete': '删除设备组',
