@@ -113,6 +113,20 @@ pub fn console(
     })
 }
 
+/// DXGI failures a login worker may answer with GDI when they keep coming back: a busy,
+/// removed or reset GPU after a display was reattached, and desktop duplication refused
+/// outright (E_ACCESSDENIED), as on a console that has no monitor.
+const STARTUP_FALLBACK: [u32; 4] = [0x887A_0022, 0x887A_0005, 0x887A_0007, 0x8007_0005];
+
+/// Whether a login worker may start reading its own desktop with GDI after DXGI failed
+/// with `hr`. `previous` is the failure before it, which the worker passes only once the
+/// same one has repeated; every attempt in between rechecked that the session is unlocked
+/// and that `Default` receives input. A single refusal never switches: that is how a
+/// desktop in transition looks. Lost access and a disconnected session never do.
+pub fn login_startup_fallback(hr: u32, previous: Option<u32>) -> bool {
+    previous == Some(hr) && STARTUP_FALLBACK.contains(&hr)
+}
+
 /// What the secure worker does with the desktop that receives input now. Design 3.4.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Follow {
@@ -386,6 +400,22 @@ mod tests {
             follow(Some("Winlogon"), Some("Screen-saver")),
             Switch("Winlogon".into())
         );
+    }
+
+    #[test]
+    fn a_login_worker_starts_with_gdi_only_when_the_same_startup_failure_repeats() {
+        // A busy, removed or reset GPU, and desktop duplication refused outright.
+        for hr in [0x887A_0022, 0x887A_0005, 0x887A_0007, 0x8007_0005] {
+            assert!(login_startup_fallback(hr, Some(hr)));
+            // The first failure never switches, nor does one that follows another.
+            assert!(!login_startup_fallback(hr, None));
+            assert!(!login_startup_fallback(hr, Some(hr ^ 1)));
+        }
+        // Lost access, a disconnected session, a wrong call or a denied resource end the
+        // attempt however often they repeat.
+        for hr in [0x887A_0026, 0x887A_0028, 0x887A_0001, 0x887A_002B] {
+            assert!(!login_startup_fallback(hr, Some(hr)));
+        }
     }
 
     #[test]

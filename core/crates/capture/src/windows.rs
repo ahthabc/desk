@@ -375,19 +375,12 @@ fn gdi_fallback(err: &anyhow::Error, secure: bool) -> Option<u32> {
 
 fn init_fallback(err: &anyhow::Error, scope: Scope, previous_hr: Option<u32>) -> Option<u32> {
     gdi_fallback(err, scope == Scope::Secure).or_else(|| {
-        // A reattached display can keep reporting a busy or reset GPU.
-        // Only a repeat of the same driver failure can select this path.
-        let code = err.downcast_ref::<windows::core::Error>()?.code();
-        let hr = code.0 as u32;
-        (scope == Scope::Login
-            && previous_hr == Some(hr)
-            && matches!(
-                code,
-                DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
-                    | DXGI_ERROR_DEVICE_REMOVED
-                    | DXGI_ERROR_DEVICE_RESET
-            ))
-        .then_some(hr)
+        // A reattached display can keep reporting a busy or reset GPU, and a console
+        // without a monitor refuses duplication of an unlocked desktop for good.
+        // Only a repeat of the same failure can select this path.
+        let hr = err.downcast_ref::<windows::core::Error>()?.code().0 as u32;
+        (scope == Scope::Login && windows_session::login_startup_fallback(hr, previous_hr))
+            .then_some(hr)
     })
 }
 
@@ -723,7 +716,6 @@ mod tests {
             assert_eq!(init_fallback(&error, Scope::Secure, Some(hr)), None);
         }
         for code in [
-            E_ACCESSDENIED,
             DXGI_ERROR_ACCESS_DENIED,
             DXGI_ERROR_ACCESS_LOST,
             DXGI_ERROR_SESSION_DISCONNECTED,
@@ -735,6 +727,14 @@ mod tests {
                 None
             );
         }
+        // Duplication refused on an unlocked desktop, as on a console without a monitor:
+        // one refusal is a desktop in transition, the same one again is not.
+        let denied = anyhow::Error::new(windows::core::Error::from_hresult(E_ACCESSDENIED))
+            .context("DXGI initialization");
+        let hr = E_ACCESSDENIED.0 as u32;
+        assert_eq!(init_fallback(&denied, Scope::Login, Some(hr)), Some(hr));
+        assert_eq!(init_fallback(&denied, Scope::Login, None), None);
+        assert_eq!(init_fallback(&denied, Scope::Login, Some(hr ^ 1)), None);
         let text = anyhow::anyhow!("DXGI_ERROR_DEVICE_RESET");
         assert_eq!(capture_hresult(&text), None);
         assert_eq!(
