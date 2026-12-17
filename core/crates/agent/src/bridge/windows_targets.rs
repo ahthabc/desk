@@ -151,6 +151,7 @@ impl Hub {
             s.directory.selected = selected;
             s.abandon();
         }
+        s.pause_wait();
         s.expires();
     }
 

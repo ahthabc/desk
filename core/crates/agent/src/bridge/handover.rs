@@ -15,6 +15,11 @@ const UNSTARTED: Duration = Duration::from_secs(45);
 
 const LOGIN_WINDOW: Duration = Duration::from_secs(15);
 
+/// A lock or an unlock moves the session to the other worker within a second. A pause
+/// that lasts this long is noted, and again at each interval while it lasts.
+const PAUSE_NOTED: Duration = Duration::from_secs(3);
+const PAUSE_REPEATED: Duration = Duration::from_secs(10);
+
 /// Evidence of a transition only. Never carries a reusable ticket or grants access.
 pub(super) struct ConsoleChange {
     attachment: (u32, u64),
@@ -50,6 +55,8 @@ pub(crate) struct Session {
     moving: bool,
     /// While WTS is inconclusive only the existing pipe and subscription survive.
     console_gap: Option<Instant>,
+    /// When the loop paused, and when that pause is next noted for an administrator.
+    paused: Option<(Instant, Instant)>,
     reserved: Instant,
 }
 
@@ -338,6 +345,7 @@ impl State {
         session.bound = Some((side, desktop));
         session.epoch = epoch;
         session.moving = false;
+        session.paused = None;
         if side == Side::Login && !session.logins.contains(&desktop.session) {
             session.logins.push(desktop.session);
         }
@@ -375,7 +383,46 @@ impl State {
     pub(super) fn paused(&mut self) {
         if let Some(session) = &mut self.session {
             session.moving = false;
+            let now = Instant::now();
+            session.paused.get_or_insert((now, now + PAUSE_NOTED));
         }
+    }
+
+    /// The session stays paused: neither worker offers a desktop the loop may take. The
+    /// remote sees only a waiting page, so an administrator is told what Windows and each
+    /// worker last reported. Fixed words and numbers, never a name or a key.
+    pub(super) fn pause_wait(&mut self) {
+        let now = Instant::now();
+        let due = self.session.as_mut().and_then(|session| {
+            let (since, next) = session.paused.as_mut()?;
+            if now < *next {
+                return None;
+            }
+            *next = now + PAUSE_REPEATED;
+            Some((now.duration_since(*since), session.epoch))
+        });
+        let (Some((waited, epoch)), Some(trace)) = (due, &self.video_probe) else {
+            return;
+        };
+        let bound = match self.bound() {
+            Some(Side::Login) => "login",
+            Some(Side::Secure) => "secure",
+            None => "none",
+        };
+        // The selected desktop as the service itself last read it from Windows.
+        let target = match self.directory.current() {
+            None => "none",
+            Some(t) if t.logon_screen => "logon_screen",
+            Some(t) if t.locked => "locked",
+            Some(_) => "unlocked",
+        };
+        let line = format!(
+            "video sid={} epoch={epoch} stage=pause_wait paused_ms={} bound={bound} target={target}; {}",
+            trace.tag,
+            waited.as_millis(),
+            self.waiting()
+        );
+        self.notes.push_back(line);
     }
 
     /// Input reached the secure worker. Only such a logon is the remote's own.
@@ -824,6 +871,7 @@ impl Hub {
             epoch: 0,
             moving: false,
             console_gap: None,
+            paused: None,
             reserved: Instant::now(),
         });
     }
@@ -1080,6 +1128,65 @@ mod tests {
         assert_eq!(user.try_recv()?.kind(), Kind::Stop);
         assert_eq!(secure.try_recv()?.kind(), Kind::Stop);
         assert!(hub.secure_launch().is_none() && !hub.secure());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_neither_worker_ends_is_noted_with_what_each_last_saw() -> Result<()> {
+        let (hub, mut user, _secure, desktop) = signed_in().await?;
+        hub.video_epoch("a6289861", 1);
+        hub.take_notes();
+        let poll = || hub.refresh_targets(vec![console_user(11, -1)], Some(CONSOLE));
+        // The login worker withdraws its desktop while the secure worker has none: Windows
+        // still calls the session locked although `Default` receives input again.
+        hub.receive(Packet {
+            probe: Some(DesktopProbe {
+                lock: Some(0),
+                thread_default: Some(true),
+                input_default: Some(true),
+                receiving: Some(true),
+            }),
+            ..report(false)
+        })?;
+        poll();
+        assert!(
+            hub.take_notes().is_empty(),
+            "nothing before the loop paused"
+        );
+        hub.command(Command::Pause)?;
+        assert_eq!(user.try_recv()?.kind(), Kind::Pause);
+        tokio::time::advance(Duration::from_millis(2900)).await;
+        poll();
+        assert!(
+            hub.take_notes().is_empty(),
+            "a lock and unlock handover is shorter"
+        );
+        tokio::time::advance(Duration::from_millis(200)).await;
+        poll();
+        let said = "bound=login target=unlocked; permission=true console attachment=kept; secure worker wanted=true; login worker available=false reason=DesktopUnavailable pending=false size=640x480 capturing=false attached=\"\" wts=locked thread=default input=default io=true; secure worker available=false reason=DesktopUnavailable pending=false size=0x0 capturing=false attached=\"\"";
+        assert_eq!(
+            hub.take_notes(),
+            [format!(
+                "video sid=a6289861 epoch=1 stage=pause_wait paused_ms=3100 {said}"
+            )]
+        );
+        poll();
+        assert!(hub.take_notes().is_empty(), "said once, then at intervals");
+        tokio::time::advance(Duration::from_secs(10)).await;
+        poll();
+        assert_eq!(
+            hub.take_notes(),
+            [format!(
+                "video sid=a6289861 epoch=1 stage=pause_wait paused_ms=13100 {said}"
+            )]
+        );
+        // The desktop is back: the next epoch ends the wait and its notes.
+        hub.receive(report(true))?;
+        start(&hub, hub.desktop().unwrap(), 2)?;
+        assert_eq!(hub.desktop().unwrap().worker, desktop.worker);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        poll();
+        assert!(hub.take_notes().is_empty());
         Ok(())
     }
 

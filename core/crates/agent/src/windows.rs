@@ -934,8 +934,13 @@ pub async fn serve(store: &Store, hub: &Hub) -> Result<()> {
                 // while no desktop is there to show it.
                 if !target.logon_screen {
                     if let Err(error) = connect(hub).await {
+                        // With what it last said, as for the secure worker. A worker that
+                        // never reached the pipe leaves the report of the one before.
+                        let report = hub
+                            .last_report(crate::bridge::Side::Login)
+                            .unwrap_or_else(|| "no report".to_owned());
                         store.note(&format!(
-                            "login worker session {}: {error:#}",
+                            "login worker session {}: {error:#}; last report: {report}",
                             target.number
                         ));
                     }

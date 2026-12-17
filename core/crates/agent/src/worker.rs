@@ -380,6 +380,8 @@ impl Worker {
             } else {
                 String::new()
             },
+            #[cfg(windows)]
+            probe: Some(desktop_probe()),
             ..Packet::new(Kind::Ready)
         }
     }
@@ -505,6 +507,19 @@ impl Worker {
             dxgi_result,
             ..Packet::new(Kind::Frame)
         }))
+    }
+}
+
+/// How this worker sees the lock state and the input desktop right now, for the service's
+/// note on a pause that does not end. It decides nothing.
+#[cfg(windows)]
+fn desktop_probe() -> crate::ipc::DesktopProbe {
+    let seen = desk_capture::desktop_probe();
+    crate::ipc::DesktopProbe {
+        lock: seen.lock,
+        thread_default: seen.thread_default,
+        input_default: seen.input_default,
+        receiving: seen.receiving,
     }
 }
 

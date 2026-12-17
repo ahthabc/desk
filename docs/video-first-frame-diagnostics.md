@@ -54,6 +54,25 @@
 
 解锁期间，服务和工作进程独立核对 Windows 控制台。已建立的安全桌面连接若遇到控制台暂时无法查询或目标列表尚未就绪，会暂停并等待最多 5 秒，期间不接受旧桌面的画面或输入。服务发现此状态时记 `stage=console_wait`，确认原控制台和目标恢复时记 `stage=console_restored`。仅工作进程遇到短暂查询失败时，服务侧可能没有这两行。
 
+### 暂停后一直不恢复
+
+主控停在「等待 Windows 桌面恢复」时，被控端的会话还在，但两个工作进程都没有提供可用桌面。暂停满 3 秒，服务记一行 `stage=pause_wait`，此后每 10 秒再记一行，直到恢复或会话结束。正常的锁屏和解锁交接不到 1 秒，不会出现这一行。
+
+| 字段 | 含义 |
+|---|---|
+| `paused_ms` | 已暂停的毫秒数 |
+| `bound` | 会话当前绑定的工作进程：`login`（用户桌面）或 `secure`（安全桌面） |
+| `target` | 服务自己从 Windows 读到的所选桌面：`unlocked`、`locked`、`logon_screen`，目标不在列表里时为 `none` |
+| `login worker …`、`secure worker …` | 各自最后一次上报：`available`、`reason`、`pending`（显示器尺寸暂不可读）、`size` |
+| `wts` | 该工作进程读到的会话锁定标记：`unlocked`、`locked`、`unknown`，没有记录时为 `none` |
+| `thread` | 工作进程线程所在的桌面：`default`、`other`，读不到时为 `unreadable` |
+| `input` | 当前接收输入的桌面：`default`、`other`，打不开时为 `unreadable`。用户进程打不开安全桌面，属正常 |
+| `io` | 该桌面是否正在接收输入 |
+
+登录工作进程只有在 `wts=unlocked`、`thread=default`、`input=default`、`io=true` 且 `pending=false` 时才提供桌面。安全工作进程只在 `input=other` 时提供桌面。两边都不满足的那一项就是卡住的原因。例如实际屏幕已是用户桌面，登录工作进程却报 `wts=locked input=default`，说明 Windows 的锁定标记没有更新。
+
+这四项只有固定取值，不含桌面名称、用户名和按键。它们在上报前一刻单独读取，仅用于诊断，不参与是否放行的判断。登录工作进程退出时，`login worker session N: …` 一行的末尾也带上它最后一次上报。
+
 工作进程的 `console attachment changed` 表示读到了不同的控制台标识。`console unavailable during desktop transition` 表示查询未在时限内恢复。确认交接成功要看主控同一 `sid` 后续的 `desktop_resume secure=false` 和新代次 `published`。
 
 在 `desk-agent log` 中按会话短 ID 和时间对照。被控端的 `stage=target_lost` 表示服务刷新桌面列表时，原目标已消失且连接无法继续跟随。看同一行的 `reason`。

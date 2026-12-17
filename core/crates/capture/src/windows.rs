@@ -229,6 +229,55 @@ fn unlocked() -> Option<bool> {
         result
     }
 }
+/// How this process sees its session's lock state and the desktop that receives input.
+/// Diagnostics for the service's notes only: `check` decides access on its own reading,
+/// taken a moment earlier, and nothing here feeds back into it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DesktopProbe {
+    /// WTS session flags: 0 locked, 1 unlocked. None when Windows gave no record.
+    pub lock: Option<u32>,
+    /// Whether the calling thread is on `Default`. None when its desktop has no name.
+    pub thread_default: Option<bool>,
+    /// Whether the input desktop is `Default`. None when it cannot be opened or named.
+    pub input_default: Option<bool>,
+    /// Whether that desktop receives input. None when it cannot be opened or asked.
+    pub receiving: Option<bool>,
+}
+
+pub fn desktop_probe() -> DesktopProbe {
+    let lock = process_session()
+        .and_then(info)
+        .map(|data| data.SessionFlags as u32);
+    unsafe {
+        // The handle belongs to the thread and is never closed here.
+        let thread_default = GetThreadDesktop(GetCurrentThreadId())
+            .ok()
+            .and_then(is_default);
+        let (mut input_default, mut receiving) = (None, None);
+        // Only read. The input desktop is never switched or written to here.
+        if let Ok(input) = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) {
+            let mut io = 0i32;
+            receiving = GetUserObjectInformationW(
+                HANDLE(input.0),
+                UOI_IO,
+                Some((&mut io as *mut i32).cast()),
+                size_of::<i32>() as u32,
+                None,
+            )
+            .ok()
+            .map(|_| io != 0);
+            input_default = is_default(input);
+            let _ = CloseDesktop(input);
+        }
+        DesktopProbe {
+            lock,
+            thread_default,
+            input_default,
+            receiving,
+        }
+    }
+}
+
 pub(crate) fn check(scope: Scope, _prompt: bool) -> (Option<u64>, AgentStatus) {
     if scope == Scope::Secure {
         return secure::check();

@@ -116,8 +116,9 @@ mod windows_session;
 pub use platform::console_session;
 #[cfg(windows)]
 pub use platform::{
-    attach_secure, attached_secure, capture_denied, capture_hresult, current_login, filetime,
-    follow_secure, login, logins, logon_user, output_changed, session_state,
+    DesktopProbe, attach_secure, attached_secure, capture_denied, capture_hresult, current_login,
+    desktop_probe, filetime, follow_secure, login, logins, logon_user, output_changed,
+    session_state,
 };
 #[cfg(windows)]
 pub use windows_session::{

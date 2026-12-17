@@ -57,6 +57,26 @@ pub struct VideoSample {
     pub init_attempt: u32,
 }
 
+/// Windows only, worker to service on Ready. How the worker saw its session's lock state
+/// and the input desktop when it built the report, for the service's note on a pause that
+/// does not end. Numbers and flags only, and it decides nothing.
+#[derive(Clone, Copy, Message)]
+pub struct DesktopProbe {
+    /// WTS session flags of the worker's session: 0 locked, 1 unlocked. Missing when
+    /// Windows gave no record.
+    #[prost(uint32, optional, tag = "1")]
+    pub lock: Option<u32>,
+    /// Whether the worker's thread is on `Default`. Missing when its desktop has no name.
+    #[prost(bool, optional, tag = "2")]
+    pub thread_default: Option<bool>,
+    /// Whether the input desktop is `Default`. Missing when the worker cannot open it.
+    #[prost(bool, optional, tag = "3")]
+    pub input_default: Option<bool>,
+    /// Whether that desktop receives input. Missing when the worker cannot open it.
+    #[prost(bool, optional, tag = "4")]
+    pub receiving: Option<bool>,
+}
+
 #[derive(Clone, Message)]
 pub struct Packet {
     #[prost(enumeration = "Kind", tag = "1")]
@@ -101,6 +121,9 @@ pub struct Packet {
     // Opt in on Start. Only the local worker and service exchange these samples.
     #[prost(message, optional, tag = "17")]
     pub sample: Option<VideoSample>,
+    // Windows only, worker to service on Ready. Local diagnostics, never an access decision.
+    #[prost(message, optional, tag = "18")]
+    pub probe: Option<DesktopProbe>,
 }
 
 impl Packet {

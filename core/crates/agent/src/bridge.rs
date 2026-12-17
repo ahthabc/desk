@@ -1,6 +1,6 @@
-use crate::ipc::{Kind, Packet};
 #[cfg(any(windows, test))]
-use crate::ipc::{VideoSample, VideoStage};
+use crate::ipc::{DesktopProbe, VideoSample, VideoStage};
+use crate::ipc::{Kind, Packet};
 use anyhow::{Context, Result, ensure};
 use desk_codec::Encoded;
 use desk_net::Desktop;
@@ -325,6 +325,9 @@ struct Worker {
     /// The secure desktop the worker is attached to, as it last reported (design 7).
     #[cfg(any(windows, test))]
     desktop_name: String,
+    /// How the worker saw the lock state and the input desktop, as it last reported.
+    #[cfg(any(windows, test))]
+    probe: Option<DesktopProbe>,
     capturing: bool,
     force: bool,
     last_keyframe: Option<Instant>,
@@ -350,7 +353,11 @@ impl Worker {
         let attached = String::new();
         // The secure desktop it is on, as it last named it (design 7).
         #[cfg(any(windows, test))]
-        let attached = format!(" attached={:?}", self.desktop_name);
+        let attached = format!(
+            " attached={:?}{}",
+            self.desktop_name,
+            self.probe.as_ref().map(probed).unwrap_or_default()
+        );
         format!(
             "available={} reason={:?} pending={} size={}x{} capturing={}{attached}",
             self.status.desktop_available,
@@ -361,6 +368,29 @@ impl Worker {
             self.capturing,
         )
     }
+}
+
+/// A worker's probe in fixed words, for the service's notes. `unreadable`: Windows did
+/// not let the worker open or name that desktop.
+#[cfg(any(windows, test))]
+fn probed(probe: &DesktopProbe) -> String {
+    let seen = |value: Option<bool>, yes: &'static str, no: &'static str| match value {
+        Some(true) => yes,
+        Some(false) => no,
+        None => "unreadable",
+    };
+    format!(
+        " wts={} thread={} input={} io={}",
+        match probe.lock {
+            Some(0) => "locked",
+            Some(1) => "unlocked",
+            Some(_) => "unknown",
+            None => "none",
+        },
+        seen(probe.thread_default, "default", "other"),
+        seen(probe.input_default, "default", "other"),
+        seen(probe.receiving, "true", "false"),
+    )
 }
 
 fn absent() -> AgentStatus {
@@ -544,6 +574,8 @@ impl Hub {
             last_sas: None,
             #[cfg(any(windows, test))]
             desktop_name: String::new(),
+            #[cfg(any(windows, test))]
+            probe: None,
             capturing: false,
             force: false,
             last_keyframe: None,
@@ -593,6 +625,7 @@ impl Hub {
                 #[cfg(any(windows, test))]
                 {
                     w.desktop_name = msg.desktop.chars().take(64).collect();
+                    w.probe = msg.probe;
                 }
                 ensure!(
                     status.windows_desktops.is_empty(),
