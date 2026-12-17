@@ -21,20 +21,26 @@ class WindowsHandoff {
       !device.desktopClient &&
       device.windowsSecureDesktop == 'granted';
 
+  /// Why a sign-in on this screen will not be followed, as a fixed label for
+  /// the diagnostics. Null when it will be.
+  static String? refusal(Device device, WindowsDesktop? screen) {
+    if (screen == null) return 'no_desktop';
+    if (!screen.logonScreen) return 'not_logon_screen';
+    if (!screen.canRequestSas) return 'no_sas';
+    if (!_eligible(device)) return 'not_eligible';
+    if (device.desktops.singleOrNull != screen) {
+      return 'desktops=${device.desktops.length}';
+    }
+    return null;
+  }
+
   static WindowsHandoff? forScreen(
     DeskSession account,
     Device device,
     WindowsDesktop? screen,
-  ) {
-    if (screen == null ||
-        !screen.logonScreen ||
-        !screen.canRequestSas ||
-        !_eligible(device) ||
-        device.desktops.singleOrNull != screen) {
-      return null;
-    }
-    return WindowsHandoff._(account, device.id, screen);
-  }
+  ) => refusal(device, screen) == null
+      ? WindowsHandoff._(account, device.id, screen!)
+      : null;
 
   bool get _current =>
       !_account._disposed &&
@@ -84,27 +90,36 @@ class WindowsHandoff {
   /// Only the server's fresh inventory may name a new target. Never follow
   /// an RDP session, guess among desktops or move a ticket between them.
   Future<(Device, WindowsDesktop)?> lookup(bool Function() active) async {
-    if (_attempted || _deviceKey == null) return null;
+    // Every way out leaves one line: nothing else tells them apart afterwards.
+    (Device, WindowsDesktop)? stop(String reason) {
+      Diagnostics.note('handoff stage=lookup_failed reason=$reason');
+      return null;
+    }
+
+    if (_attempted) return stop('repeated');
+    if (_deviceKey == null) return stop('no_grant');
     _attempted = true;
     WindowsDesktop? candidate;
     final deadline = _account._now().add(const Duration(seconds: 12));
     for (var attempt = 0; attempt < 12; attempt++) {
       if (attempt != 0) await Future<void>.delayed(const Duration(seconds: 1));
-      if (!active() || !_current) return null;
+      if (!active() || !_current) return stop('cancelled');
       final remaining = deadline.difference(_account._now());
-      if (remaining <= Duration.zero) return null;
+      if (remaining <= Duration.zero) return stop('deadline');
       final devices = await _account.devices().timeout(
         remaining,
         onTimeout: () => [],
       );
-      if (!active() || !_current) return null;
+      if (!active() || !_current) return stop('cancelled');
       final device = devices.where((d) => d.id == _deviceId).singleOrNull;
-      if (device == null || !_eligible(device) || device.desktops.length > 1) {
-        return null;
+      if (device == null) return stop('device_missing');
+      if (!_eligible(device)) return stop('not_eligible');
+      if (device.desktops.length > 1) {
+        return stop('desktops=${device.desktops.length}');
       }
       final target = device.desktops.singleOrNull;
       if (target == null || target.id == _screen.id) {
-        if (candidate != null) return null;
+        if (candidate != null) return stop('target_gone');
         continue;
       }
       // canRequestSas is only true on console desktops. It is not authorization.
@@ -114,13 +129,14 @@ class WindowsHandoff {
           (candidate != null &&
               (target.id != candidate.id ||
                   target.number != candidate.number))) {
-        return null;
+        return stop('target_rejected');
       }
       candidate = target;
       if (target.locked || device.windowsLogonScreen) continue;
       _replacement = target;
+      Diagnostics.note('handoff stage=target polls=${attempt + 1}');
       return (device, target);
     }
-    return null;
+    return stop(candidate == null ? 'no_new_desktop' : 'still_locked');
   }
 }

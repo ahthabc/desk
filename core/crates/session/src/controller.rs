@@ -355,7 +355,8 @@ impl Controller {
                         && ticket.controller_pubkey == key.public_key_bytes(),
                     "wrong reconnect ticket"
                 );
-                net.connect(signal, token, &key, offer).await
+                // The caller records why a reconnection failed.
+                net.connect(signal, token, &key, offer, &|_| {}).await
             }
         })
         .await?;

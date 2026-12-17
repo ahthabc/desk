@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"log"
 	"net"
 	"net/netip"
 	"os"
@@ -35,20 +37,40 @@ const (
 type channel struct {
 	peers [2]netip.AddrPort
 	last  time.Time
+
+	// Counts only, for the one line a closed channel leaves behind.
+	opened    time.Time
+	forwarded [2]uint64 // packets of each side that reached the other
+	early     [2]uint64 // packets of each side before the other had bound
+	moved     uint64    // data from a bound host on a port it did not bind from
+	rebind    uint64    // binds refused because that side is bound elsewhere
+	stray     uint64    // data from any other address
 }
 
 type router struct {
 	secret   string
 	channels map[uint64]*channel
+	report   func(string)
 }
 
 func newRouter(secret string) *router {
-	return &router{secret: secret, channels: make(map[uint64]*channel)}
+	return &router{secret: secret, channels: make(map[uint64]*channel), report: func(string) {}}
+}
+
+// summary names no address. The first half of the random channel number is
+// enough to find the session the control service logged it for.
+func (c *channel) summary(id uint64) string {
+	return fmt.Sprintf(
+		"relay channel=%08x open_ms=%d forwarded=%d/%d early=%d/%d moved=%d rebind=%d stray=%d",
+		id>>32, c.last.Sub(c.opened).Milliseconds(),
+		c.forwarded[0], c.forwarded[1], c.early[0], c.early[1], c.moved, c.rebind, c.stray,
+	)
 }
 
 func (r *router) sweep(now time.Time) {
 	for id, c := range r.channels {
 		if now.Sub(c.last) >= idleTimeout {
+			r.report(c.summary(id))
 			delete(r.channels, id)
 		}
 	}
@@ -78,11 +100,15 @@ func (r *router) handle(p []byte, from netip.AddrPort, now time.Time) ([]byte, n
 		}
 		c := r.channels[id]
 		if c == nil || now.Sub(c.last) >= idleTimeout {
-			c = &channel{}
+			if c != nil {
+				r.report(c.summary(id))
+			}
+			c = &channel{opened: now}
 			r.channels[id] = c
 		}
 		// Allow a lost ACK to be retried, but never move a live binding.
 		if peer := c.peers[side]; (peer.IsValid() && peer != from) || c.peers[1-side] == from {
+			c.rebind++
 			break
 		}
 		c.peers[side] = from
@@ -98,10 +124,21 @@ func (r *router) handle(p []byte, from netip.AddrPort, now time.Time) ([]byte, n
 			break
 		}
 		for i, peer := range c.peers {
-			if peer == from && c.peers[1-i].IsValid() {
-				c.last = now
-				return p, c.peers[1-i]
+			if peer != from {
+				continue
 			}
+			if !c.peers[1-i].IsValid() {
+				c.early[i]++
+				return nil, netip.AddrPort{}
+			}
+			c.forwarded[i]++
+			c.last = now
+			return p, c.peers[1-i]
+		}
+		if c.peers[0].Addr() == from.Addr() || c.peers[1].Addr() == from.Addr() {
+			c.moved++
+		} else {
+			c.stray++
 		}
 	}
 	return nil, netip.AddrPort{}
@@ -111,6 +148,7 @@ func (r *router) handle(p []byte, from netip.AddrPort, now time.Time) ([]byte, n
 // table and wakes up even on a quiet socket to reclaim unused channels.
 func Serve(conn *net.UDPConn, secret string) error {
 	r := newRouter(secret)
+	r.report = func(line string) { log.Print(line) }
 	var buf [65536]byte
 	var nextSweep time.Time
 	for {

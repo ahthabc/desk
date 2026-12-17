@@ -170,3 +170,44 @@ func TestChannelIdleTimeout(t *testing.T) {
 		t.Fatal("unbound traffic kept idle channel alive")
 	}
 }
+
+// A channel that stops carrying packets leaves no other trace on the server.
+// Its closing line says who sent what, and whether a peer's address moved.
+func TestClosedChannelReportsWhatItCarried(t *testing.T) {
+	r := newRouter(testSecret)
+	var lines []string
+	r.report = func(line string) { lines = append(lines, line) }
+	now := time.UnixMilli(1700000000000)
+	future := now.Add(time.Second)
+	a := netip.MustParseAddrPort("192.0.2.1:1000")
+	b := netip.MustParseAddrPort("198.51.100.2:2000")
+	data := binary.BigEndian.AppendUint64([]byte{5}, 0x0102030405060708)
+	data = append(data, 0x40, 9)
+
+	r.handle(bind(0x0102030405060708, 0, future), a, now)
+	// The other side has not bound yet.
+	r.handle(data, a, now)
+	r.handle(bind(0x0102030405060708, 1, future), b, now)
+	for range 3 {
+		r.handle(data, a, now)
+	}
+	r.handle(data, b, now)
+	// The same host from another port: a NAT that changed its mapping.
+	r.handle(data, netip.MustParseAddrPort("198.51.100.2:2001"), now)
+	r.handle(bind(0x0102030405060708, 1, future), netip.MustParseAddrPort("198.51.100.2:2001"), now)
+	// An address neither side bound from.
+	r.handle(data, netip.MustParseAddrPort("203.0.113.3:3000"), now)
+	if len(lines) != 0 {
+		t.Fatalf("reported a live channel: %q", lines)
+	}
+
+	r.sweep(now.Add(2 * time.Second))
+	if len(lines) != 0 {
+		t.Fatalf("reported a live channel: %q", lines)
+	}
+	r.sweep(now.Add(time.Minute))
+	want := "relay channel=01020304 open_ms=0 forwarded=3/1 early=1/0 moved=1 rebind=1 stray=1"
+	if len(lines) != 1 || lines[0] != want {
+		t.Fatalf("got %q, want %q", lines, want)
+	}
+}

@@ -392,7 +392,7 @@ async fn controller(
 ) -> Result<ConnectionPath> {
     let offer = offer_from(cfg)?;
     let link = net
-        .connect(signal, cfg["access_token"].clone(), &local, offer)
+        .connect(signal, cfg["access_token"].clone(), &local, offer, &|_| {})
         .await?;
     let path = link.path;
     let conn = link.channel.connection.clone();

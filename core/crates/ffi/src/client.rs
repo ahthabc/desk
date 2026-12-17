@@ -103,17 +103,73 @@ async fn issue(
     }
 }
 
+/// How far one connection attempt got. A session that never has a channel
+/// leaves no other line on the controller. Fixed labels and counts only: the
+/// log never holds a ticket, an address or the complete session ID.
+struct ConnectTrace {
+    log: fn(&str),
+    start: Instant,
+    sid: Mutex<String>,
+    last: Mutex<&'static str>,
+}
+
+impl ConnectTrace {
+    fn new(log: fn(&str)) -> Self {
+        Self {
+            log,
+            start: Instant::now(),
+            sid: Mutex::new("unknown".into()),
+            last: Mutex::new("grant"),
+        }
+    }
+
+    fn session(&self, id: &str) {
+        if id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()) {
+            *self.sid.lock().unwrap_or_else(|e| e.into_inner()) = id[..8].to_owned();
+        }
+    }
+
+    fn line(&self, fields: std::fmt::Arguments<'_>) {
+        (self.log)(&format!(
+            "video sid={} stage=connect_{fields} elapsed_ms={}",
+            self.sid.lock().unwrap_or_else(|e| e.into_inner()),
+            self.start.elapsed().as_millis()
+        ));
+    }
+
+    fn step(&self, label: &'static str) {
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = label;
+        self.line(format_args!("{label}"));
+    }
+
+    fn failed(&self, reason: Reason) {
+        let last = *self.last.lock().unwrap_or_else(|e| e.into_inner());
+        self.line(format_args!("failed after={last} reason={}", label(reason)));
+    }
+}
+
 async fn connect(
     s: Arc<Shared>,
     origin: String,
     ca: Option<Vec<u8>>,
 ) -> Result<(Controller, Signal)> {
-    let key = DeviceKey::generate();
-    let roots = tokio::task::spawn_blocking(move || signal(&origin, ca.as_deref()));
-    let (network, token, offer) = issue(s, String::new(), key.public_key_bytes()).await?;
-    let sig = roots.await??;
-    let link = network.connect(&sig, token, &key, offer).await?;
-    Ok((Controller::new(link)?, sig))
+    let trace = ConnectTrace::new(video_log::record);
+    let result = async {
+        let key = DeviceKey::generate();
+        let roots = tokio::task::spawn_blocking(move || signal(&origin, ca.as_deref()));
+        let (network, token, offer) = issue(s, String::new(), key.public_key_bytes()).await?;
+        trace.session(&offer.session_id);
+        let sig = roots.await??;
+        let link = network
+            .connect(&sig, token, &key, offer, &|label| trace.step(label))
+            .await?;
+        Ok((Controller::new(link)?, sig))
+    }
+    .await;
+    if let Err(error) = &result {
+        trace.failed(classify(error));
+    }
+    result
 }
 
 async fn serve(
@@ -277,6 +333,57 @@ mod tests {
     use super::*;
     use crate::ca::test_support::{ca_params, pem};
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+
+    thread_local! {
+        static LINES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn keep(line: &str) {
+        LINES.with_borrow_mut(|lines| lines.push(line.to_owned()));
+    }
+
+    /// The lines without their timing, which must be a number at the end.
+    fn steps() -> Vec<String> {
+        LINES
+            .take()
+            .into_iter()
+            .map(|line| {
+                let (step, ms) = line.rsplit_once(" elapsed_ms=").unwrap();
+                ms.parse::<u64>().unwrap();
+                step.to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_connection_attempt_records_each_step_and_where_it_failed() {
+        let trace = ConnectTrace::new(keep);
+        trace.session("4d07451d0000000000000000000000ff");
+        trace.step("requested");
+        trace.step("relay_requested");
+        trace.failed(Reason::ConnectFailed);
+        assert_eq!(
+            steps(),
+            [
+                "video sid=4d07451d stage=connect_requested",
+                "video sid=4d07451d stage=connect_relay_requested",
+                "video sid=4d07451d stage=connect_failed after=relay_requested reason=CONNECT_FAILED",
+            ]
+        );
+
+        // No grant, so no session yet. An id that is not one is never printed.
+        let trace = ConnectTrace::new(keep);
+        trace.failed(Reason::NotAuthorized);
+        trace.session("unsafe\nvalue");
+        trace.step("requested");
+        assert_eq!(
+            steps(),
+            [
+                "video sid=unknown stage=connect_failed after=grant reason=NOT_AUTHORIZED",
+                "video sid=unknown stage=connect_requested",
+            ]
+        );
+    }
 
     struct Fixture {
         ca_pem: Vec<u8>,

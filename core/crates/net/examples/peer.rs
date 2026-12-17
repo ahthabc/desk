@@ -75,7 +75,7 @@ async fn controller(
         relay_addr: cfg["relay_addr"].clone(),
     };
     let link = net
-        .connect(signal, cfg["access_token"].clone(), &local, offer)
+        .connect(signal, cfg["access_token"].clone(), &local, offer, &|_| {})
         .await?;
     exchange(link, true).await
 }

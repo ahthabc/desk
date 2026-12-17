@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'desk_session.dart';
+import 'diagnostics.dart';
 import 'remote.dart';
 
 String _explain(String reason) => switch (reason) {
@@ -155,6 +156,29 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
                 _info.reason == 'DESKTOP_UNAVAILABLE')) &&
         next.phase == RemotePhase.ended &&
         next.reason == 'LOCAL_SESSION_CHANGED';
+    if (change != null &&
+        next.phase == RemotePhase.ended &&
+        next.reason == 'LOCAL_SESSION_CHANGED') {
+      // The first condition that failed, in the order they are checked above.
+      final skipped = recover
+          ? null
+          : !_initialScreen
+          ? 'not_first_screen'
+          : _logonInteraction == null
+          ? 'no_input'
+          : _logonInteraction!.elapsed >= const Duration(seconds: 15)
+          ? 'input_too_old'
+          : _leaving
+          ? 'leaving'
+          : !_foreground
+          ? 'background'
+          : 'phase=${_info.phase.name}';
+      Diagnostics.note(
+        skipped == null
+            ? 'handoff stage=lookup'
+            : 'handoff stage=skipped reason=$skipped',
+      );
+    }
     setState(() {
       _changingConsole = recover;
       _info = recover

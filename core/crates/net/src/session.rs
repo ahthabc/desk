@@ -42,12 +42,15 @@ impl Network {
     }
 
     /// 每次主控连接消耗一个新端口。调用者传入申请票据时生成的临时密钥。
+    /// `progress` is told each step that was reached, by a fixed label, so a
+    /// failed attempt can say how far it got.
     pub async fn connect(
         self,
         signal: &Signal,
         token: String,
         key: &DeviceKey,
         offer: Offer,
+        progress: &(dyn Fn(&'static str) + Sync),
     ) -> Result<Link> {
         let relay = self.resolve(&offer.relay_addr).await;
         let candidates = self.candidates(relay).await?;
@@ -60,6 +63,7 @@ impl Network {
                 relay_addr: String::new(),
             }))
             .await?;
+            progress("requested");
             let Body::ConnectResponse(response) = wire.recv().await? else {
                 bail!("missing ConnectResponse")
             };
@@ -67,6 +71,7 @@ impl Network {
             if !response.accepted {
                 return Err(Rejected(response.reason()).into());
             }
+            progress("accepted");
             let targets = self.peers(&response.candidates)?;
             let (channel, path) =
                 match quic::dial_direct(&self.endpoint, config.clone(), &targets).await {
@@ -77,6 +82,7 @@ impl Network {
                             session_id: offer.session_id.clone(),
                         }))
                         .await?;
+                        progress("relay_requested");
                         let info = match wire.recv().await? {
                             Body::RelayInfo(info)
                                 if info.session_id == offer.session_id && info.side == 0 =>
@@ -90,7 +96,9 @@ impl Network {
                             }
                             _ => bail!("invalid relay response"),
                         };
+                        progress("relay_granted");
                         self.bind_relay(addr, &info).await?;
+                        progress("relay_bound");
                         (
                             quic::dial(&self.endpoint, config, &[addr]).await?,
                             ConnectionPath::Relay,
@@ -98,6 +106,7 @@ impl Network {
                     }
                     Err(e) => return Err(e),
                 };
+            progress("channel");
             Ok(Link {
                 channel,
                 path,

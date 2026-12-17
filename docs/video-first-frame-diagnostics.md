@@ -6,8 +6,47 @@
 
 - Windows 被控端系统服务沿用 `desk-agent log` 的本机管理员日志，默认显示最近 80 行。客户端随附的桌面助手不写系统服务日志。
 - 被控机在线时不必登录它：管理后台的「设备详情 → 服务日志」和主控 App 设备列表的「调阅日志」（需要该设备的完全控制权限）可以取到同一份日志的最近 200 行。服务端不保存内容，每次调阅记入操作日志，见[设计](superpowers/specs/2026-12-17-remote-service-log-design.md)。
+- macOS 和 Linux 主控端把同样的记录写到标准错误输出，没有文件；要留存就用 `open -n --stderr <文件> Desk.app` 这类方式启动。
 - Windows 主控端在当前用户的 `%LOCALAPPDATA%\Desk\logs\video.log` 写入记录。256 KiB 后轮转为 `video.1.log`，保留一份。写入队列上限 64 条。写入失败、队列满或进程突然退出时可能缺行。
 - 诊断只记录固定的状态和错误类别、短 ID、序号、尺寸、字节数及耗时等元数据。无图像内容、输入事件、凭据、地址和原始错误文本。仅两端都使用带诊断的版本时才有完整记录，旧会话无法追溯。
+
+## 通道建不起来或建好后没有数据（2026-12-17 增补）
+
+首帧记录从通道建好之后才开始。通道之前和通道之外的三处各有一组记录，都只有固定标签和计数。
+
+**主控建连**（和视频记录写在同一处，`sid` 在拿到票据后才有）：
+
+| 记录 | 含义 |
+|---|---|
+| `stage=connect_requested` | 连接请求已经服务端发给被控机 |
+| `stage=connect_accepted` | 被控机接受，开始尝试直连（最多 5 秒） |
+| `stage=connect_relay_requested` | 直连没有握手成功，已向服务端申请中转 |
+| `stage=connect_relay_granted`、`connect_relay_bound` | 拿到中转凭据、中转服务确认了本端的绑定 |
+| `stage=connect_channel` | 通道建好，之后才有 `rx_start` |
+| `stage=connect_failed after=<上一步> reason=…` | 在哪一步之后失败。`after=grant` 表示没拿到票据；`after=relay_bound` 且耗时约 30 秒表示经中转的握手一直没完成 |
+
+**中转服务**（服务端日志）。申请中转时记 `中继通道 session=<sid> channel=<8 位>`；通道空闲 60 秒被回收时记一行 `relay channel=<8 位> open_ms=… forwarded=A/B early=A/B moved=N rebind=N stray=N`，`A` 是主控一侧，`B` 是被控机一侧：
+
+| 字段 | 含义 |
+|---|---|
+| `forwarded` | 每一侧发来并已转给对端的包数。一侧为 0 表示它的包没有到达中转服务 |
+| `early` | 对端还没绑定时收到的包数，握手初期少量出现是正常的 |
+| `moved` | 来自已绑定主机、但端口不是绑定时那个的包数。大于 0 表示这一侧的 NAT 中途换了映射，中转不会跟过去，两个方向随之都断 |
+| `rebind` | 因该侧已绑定在别的地址而被拒绝的绑定请求数 |
+| `stray` | 来自其他地址的包数 |
+
+两侧 `forwarded` 都在增长而两端仍然收不到，问题在中转服务到客户端的回程；都停在很小的数且 `moved` 为 0，是包没有到达中转服务。
+
+**登录后跟到用户桌面**（主控 App 的判断；macOS、Linux 写标准错误输出，Windows 写 `%LOCALAPPDATA%\Desk\logs\app.log`，256 KiB 轮转一份）：
+
+| 记录 | 含义 |
+|---|---|
+| `handoff stage=armed` | 连接的是登录界面，登录后会自动跟进 |
+| `handoff stage=not_armed reason=…` | 不会跟进。`desktops=N` 表示设备当时列出了不止一个桌面（例如刚断开的 RDP 会话还在清单里） |
+| `handoff stage=skipped reason=…` | 会话因控制台换号结束，但条件不满足：`no_input`、`input_too_old`（最后一次输入已过 15 秒）、`background`（窗口不在前台）、`not_first_screen`、`leaving`、`phase=…` |
+| `handoff stage=lookup` | 开始向服务端查新桌面，最多 12 秒 |
+| `handoff stage=target polls=N` | 第 N 次查询拿到新桌面，随后发起新连接（看 `connect_*`） |
+| `handoff stage=lookup_failed reason=…` | 没有可跟进的桌面：`desktops=N`、`not_eligible`、`no_new_desktop`、`still_locked`、`target_rejected`、`target_gone`、`deadline`、`cancelled`、`device_missing` |
 
 ## 怎样看一次等待
 

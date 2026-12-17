@@ -172,6 +172,31 @@ void main() {
     );
   });
 
+  test('a sign-in is followed only from a device\'s single logon screen', () {
+    Device device(List<Object?> desktops, [String grant = 'granted']) =>
+        Device.fromJson({
+          ...mac,
+          'os': 'windows',
+          'windowsSecureDesktop': grant,
+          'windowsDesktops': desktops,
+        });
+    final alone = device([logonScreen()]);
+    expect(WindowsHandoff.refusal(alone, alone.desktops.single), isNull);
+    expect(WindowsHandoff.refusal(alone, null), 'no_desktop');
+    // A second listed desktop, such as an RDP session that has just closed.
+    final two = device([
+      logonScreen(),
+      {...lockedConsole(number: 2), 'transport': 'rdp'},
+    ]);
+    expect(WindowsHandoff.refusal(two, two.desktops.first), 'desktops=2');
+    expect(WindowsHandoff.refusal(two, two.desktops.last), 'not_logon_screen');
+    final denied = device([logonScreen()], 'policy');
+    expect(
+      WindowsHandoff.refusal(denied, denied.desktops.single),
+      'not_eligible',
+    );
+  });
+
   test('a logon screen outside the console or with a bad flag is rejected', () {
     for (final bad in [
       logonScreen(transport: 'rdp'),

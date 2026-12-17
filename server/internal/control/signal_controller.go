@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"log"
 	"net/http"
 	"net/netip"
 	"time"
@@ -250,6 +251,8 @@ func (s *Server) forwardRelay(ctx context.Context, a *controllerAttempt) *deskv1
 	}
 	select {
 	case p.out <- deviceDelivery{msg: info(1)}:
+		// The relay logs the same half of the number when the channel closes.
+		log.Printf("中继通道 session=%.8s channel=%08x", row.ID, channel>>32)
 		return info(0)
 	default:
 		return rejection(row.ID, deskv1.Reason_REASON_CONNECT_FAILED)

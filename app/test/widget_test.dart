@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:desk_app/desk_app.dart';
 import 'package:desk_app/desk_session.dart';
+import 'package:desk_app/diagnostics.dart';
 import 'package:desk_app/login.dart' show serviceSection;
 import 'package:desk_app/remote.dart';
 import 'package:desk_app/server_trust.dart';
@@ -419,6 +420,47 @@ void main() {
       remotes.last.value = ended;
       await waitForRecovery(tester);
       expect(requests, hasLength(2));
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('records how a sign-in was followed', (tester) async {
+      final lines = <String>[];
+      Diagnostics.sink = lines.add;
+      addTearDown(() => Diagnostics.sink = null);
+      await switchConsole(tester, staleReads: 2);
+      await waitForRecovery(tester);
+      expect(lines, [
+        'handoff stage=armed',
+        'handoff stage=lookup',
+        'handoff stage=target polls=3',
+      ]);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('records why a sign-in was not followed', (tester) async {
+      final lines = <String>[];
+      Diagnostics.sink = lines.add;
+      addTearDown(() => Diagnostics.sink = null);
+      await switchConsole(tester, interacted: false);
+      await waitForRecovery(tester);
+      expect(lines, [
+        'handoff stage=armed',
+        'handoff stage=skipped reason=no_input',
+      ]);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('records why no new desktop was accepted', (tester) async {
+      final lines = <String>[];
+      Diagnostics.sink = lines.add;
+      addTearDown(() => Diagnostics.sink = null);
+      await switchConsole(tester, device: {'windowsSecureDesktop': 'policy'});
+      await waitForRecovery(tester);
+      expect(lines, [
+        'handoff stage=armed',
+        'handoff stage=lookup',
+        'handoff stage=lookup_failed reason=not_eligible',
+      ]);
       await tester.pumpWidget(const SizedBox());
     });
 

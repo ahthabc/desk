@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'design.dart';
 import 'desk_session.dart';
+import 'diagnostics.dart';
 import 'login.dart' show showConnectionSettings;
 import 'local_device_card.dart';
 import 'login_startup.dart';
@@ -217,8 +218,17 @@ class _WorkspaceState extends State<Workspace> {
       desktop = device.desktops.singleOrNull;
     }
     if (login && (!device.control || device.os != 'Windows')) return;
+    final handoff = WindowsHandoff.forScreen(widget.account, device, desktop);
+    if (desktop?.logonScreen == true) {
+      Diagnostics.note(
+        handoff != null
+            ? 'handoff stage=armed'
+            : 'handoff stage=not_armed '
+                  'reason=${WindowsHandoff.refusal(device, desktop)}',
+      );
+    }
     setState(() {
-      _handoff = WindowsHandoff.forScreen(widget.account, device, desktop);
+      _handoff = handoff;
       _desktop = desktop;
       // Access may be revoked during the session. On return, render only
       // the fresh list, even if a previous poll completes out of order.
