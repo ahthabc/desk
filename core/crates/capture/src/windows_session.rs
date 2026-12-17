@@ -160,6 +160,24 @@ pub fn describe(console: Option<&Console>) -> String {
     )
 }
 
+/// One line for the logins `logins()` finds, for `desk-agent console`: the
+/// desktops the Windows service would list. Never includes the user name.
+pub fn describe_logins(logins: &[(Login, bool)]) -> String {
+    if logins.is_empty() {
+        return "logins=none".into();
+    }
+    logins
+        .iter()
+        .map(|(login, locked)| {
+            format!(
+                "login={} transport={} locked={locked}",
+                login.number, login.transport
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConsoleEvent {
     Attached,
@@ -281,6 +299,21 @@ mod tests {
         );
         // Never collides with the user target of the same session.
         assert_ne!(signed_in.stamp(), user(1, 10).stamp());
+    }
+
+    #[test]
+    fn logins_are_listed_without_names_and_none_is_said() {
+        let rdp = Login {
+            number: 2,
+            transport: "rdp",
+            logon: 10,
+            connected: 20,
+        };
+        assert_eq!(describe_logins(&[]), "logins=none");
+        assert_eq!(
+            describe_logins(&[(rdp, false), (user(3, 11), true)]),
+            "login=2 transport=rdp locked=false login=3 transport=console locked=true"
+        );
     }
 
     #[test]

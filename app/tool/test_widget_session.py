@@ -153,7 +153,10 @@ def exercise(work, target, stack, *, server=None, app=ROOT / "app", desktop=None
         if agent.stdout.readline() != b"READY\n":
             raise RuntimeError(f"{mode} agent failed to start")
 
+    # The app trusts the server's CA the way a user arranges it: in its connection
+    # settings, before any sign-in. The synthetic agents still read SSL_CERT_FILE.
     env = dict(os.environ, SSL_CERT_FILE=str(work / "cert.pem"), SSL_CERT_DIR="",
+               DESK_TEST_CA=(work / "cert.pem").read_text(),
                DESK_TEST_AGENT=str(target / AGENT),
                DESK_TEST_SYNC=str(work),
                DESK_TEST_LIB=str(target / LIBRARY), DESK_TEST_ORIGIN=origin,

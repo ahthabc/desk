@@ -57,24 +57,35 @@ pub async fn send_frame(
     head: FrameHeader,
     frame: Encoded,
     deadline: Duration,
-) -> bool {
+) -> Result<(), &'static str> {
     let until = tokio::time::Instant::now() + deadline;
-    let Ok(Ok(mut tx)) = tokio::time::timeout_at(until, conn.open_uni()).await else {
-        return false;
-    };
+    let mut tx = tokio::time::timeout_at(until, conn.open_uni())
+        .await
+        .map_err(|_| "open_timeout")?
+        .map_err(|_| "open_failed")?;
     let send = async {
-        tx.write_all(&header(Service::Video)?).await?;
-        tx.write_all(&pack(&head)?).await?;
-        tx.write_all(&frame.data).await?;
-        tx.finish()?;
-        ensure!(tx.stopped().await?.is_none(), "peer stopped frame");
-        Ok::<_, anyhow::Error>(())
+        tx.write_all(&header(Service::Video).map_err(|_| "header")?)
+            .await
+            .map_err(|_| "write_header")?;
+        tx.write_all(&pack(&head).map_err(|_| "header")?)
+            .await
+            .map_err(|_| "write_header")?;
+        tx.write_all(&frame.data)
+            .await
+            .map_err(|_| "write_payload")?;
+        tx.finish().map_err(|_| "finish")?;
+        if tx.stopped().await.map_err(|_| "connection_lost")?.is_some() {
+            return Err("peer_stopped");
+        }
+        Ok(())
     };
-    if matches!(tokio::time::timeout_at(until, send).await, Ok(Ok(()))) {
-        return true;
+    let result = tokio::time::timeout_at(until, send)
+        .await
+        .unwrap_or(Err("send_timeout"));
+    if result.is_err() {
+        let _ = tx.reset(1u32.into());
     }
-    let _ = tx.reset(1u32.into());
-    false
+    result
 }
 
 pub enum Received {

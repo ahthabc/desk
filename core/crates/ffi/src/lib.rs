@@ -1,7 +1,9 @@
 //! A polling C ABI. No foreign callbacks, borrowed pixel pointers, or Tokio
 //! futures cross the boundary. See desk_ffi.h for buffer ownership.
+mod ca;
 mod client;
 mod rdp;
+mod video_log;
 pub use rdp::desk_rdp_open;
 #[cfg(test)]
 mod tests;
@@ -164,6 +166,35 @@ fn lookup(id: u64) -> Option<Arc<Shared>> {
 /// origin must point to len readable bytes for the duration of this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn desk_open(origin: *const u8, len: u32) -> u64 {
+    unsafe { open(origin, len, &[]) }
+}
+
+/// The same, also trusting clen bytes of PEM: the private CA the user chose for
+/// this server (连接设置 in the app). clen 0 is exactly desk_open. A PEM without
+/// a certificate fails closed.
+/// # Safety
+/// origin and ca must point to len and clen readable bytes for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn desk_open_ca(
+    origin: *const u8,
+    len: u32,
+    ca: *const u8,
+    clen: u32,
+) -> u64 {
+    if clen > ca::MAX_LEN as u32 || (clen != 0 && ca.is_null()) {
+        return 0;
+    }
+    let extra = if clen == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(ca, clen as usize) }
+    };
+    unsafe { open(origin, len, extra) }
+}
+
+/// # Safety
+/// origin must point to len readable bytes for the duration of this call.
+unsafe fn open(origin: *const u8, len: u32, ca: &[u8]) -> u64 {
     if origin.is_null() || !(1..=2048).contains(&len) {
         return 0;
     }
@@ -171,14 +202,50 @@ pub unsafe extern "C" fn desk_open(origin: *const u8, len: u32) -> u64 {
     let Ok(url) = std::str::from_utf8(data) else {
         return 0;
     };
-    if desk_net::signal::Signal::new(url, None).is_err() {
+    if desk_net::signal::Signal::new(url, None).is_err()
+        || (!ca.is_empty() && ca::parse(ca).is_err())
+    {
         return 0;
     }
     let (shared, rx) = Shared::new();
-    if !client::start(url.to_owned(), shared.clone(), rx) {
+    if !client::start(url.to_owned(), ca.to_owned(), shared.clone(), rx) {
         return 0;
     }
     register(shared)
+}
+
+/// Describes the certificates in a PEM file, so that the user can compare them
+/// with what the server's administrator published before trusting one. Writes
+/// UTF-8 JSON: {"certificates":[{"sha256":"AA:BB:…","subject":"CN=…",
+/// "issuer":"CN=…","notAfterMs":…}]}.
+/// Returns the length; 0 when there is no certificate, -1 when the buffer is
+/// too small. A null dst only returns the length.
+/// # Safety
+/// data must be readable for len bytes and dst writable for capacity bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn desk_ca_info(
+    data: *const u8,
+    len: u32,
+    dst: *mut u8,
+    capacity: u32,
+) -> i32 {
+    if data.is_null() || len == 0 {
+        return 0;
+    }
+    let Ok(info) = ca::describe(unsafe { std::slice::from_raw_parts(data, len as usize) }) else {
+        return 0;
+    };
+    let Ok(json) = serde_json::to_vec(&serde_json::json!({ "certificates": info })) else {
+        return 0;
+    };
+    if dst.is_null() {
+        return i32::try_from(json.len()).unwrap_or(-1);
+    }
+    if json.len() > capacity as usize {
+        return -1;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(json.as_ptr(), dst, json.len()) };
+    json.len() as i32
 }
 
 /// Writes the current metadata as length-delimited UTF-8 JSON. No pixels or credentials.

@@ -2,7 +2,7 @@
 //! 本机未预先授权时向用户申请同意。在用户作出选择前继续处理撤销和暂停。
 use crate::{
     gate::Gate,
-    ipc::{Kind, Packet},
+    ipc::{Kind, Packet, VideoSample, VideoStage},
     platform,
 };
 use anyhow::{Context, Result, ensure};
@@ -19,6 +19,93 @@ struct Video {
     capture: Capture,
     encoder: Vp9Encoder,
     first: bool,
+}
+
+/// After sign-in Windows can report a usable desktop before the display
+/// driver is ready. Wait between requests, never inside the IPC loop.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct CaptureStartup {
+    next: Option<tokio::time::Instant>,
+    failures: u32,
+    previous: Option<u32>,
+    consecutive: u32,
+}
+
+#[cfg(any(windows, test))]
+impl CaptureStartup {
+    const MAX_ATTEMPTS: u32 = 9;
+
+    fn open<T>(
+        &mut self,
+        sample: &mut VideoSample,
+        init: impl FnOnce(Option<u32>) -> Result<T>,
+        code: impl FnOnce(&anyhow::Error) -> Option<u32>,
+    ) -> Result<Option<T>> {
+        if self.next.is_some_and(|t| tokio::time::Instant::now() < t) {
+            sample.set_stage(VideoStage::Off);
+            return Ok(None);
+        }
+        sample.init_attempt = self.failures + 1;
+        let repeated = self.previous.filter(|_| self.consecutive >= 3);
+        match init(repeated) {
+            Ok(capture) => {
+                if self.failures > 0 {
+                    sample.set_stage(VideoStage::CaptureInitRecovered);
+                }
+                *self = Self::default();
+                Ok(Some(capture))
+            }
+            Err(error) => {
+                sample.init_hresult = code(&error);
+                self.failures += 1;
+                if self.failures >= Self::MAX_ATTEMPTS {
+                    sample.set_stage(VideoStage::CaptureInitError);
+                    return Err(error);
+                }
+                self.consecutive = if sample.init_hresult == self.previous {
+                    self.consecutive + 1
+                } else {
+                    1
+                };
+                self.previous = sample.init_hresult;
+                let delay = Duration::from_millis(100 << (self.failures - 1).min(3));
+                self.next = Some(tokio::time::Instant::now() + delay);
+                sample.set_stage(VideoStage::CaptureInitRetry);
+                Ok(None)
+            }
+        }
+    }
+}
+
+// After the first encoded frame only a transition out of capture is interesting.
+#[derive(Default)]
+struct VideoProbe {
+    enabled: bool,
+    seen: u32,
+}
+
+impl VideoProbe {
+    fn observe(&mut self, sample: VideoSample, session: u64, epoch: u32) -> Option<Packet> {
+        let stage = sample.stage();
+        let bit = 1 << (stage as u32);
+        let after_frame = self.seen & (1 << VideoStage::Encoded as u32) != 0;
+        if self.seen & bit != 0
+            || (!self.enabled && !(after_frame && stage == VideoStage::CaptureDenied))
+        {
+            return None;
+        }
+        self.seen |= bit;
+        if stage == VideoStage::Encoded {
+            self.enabled = false;
+        }
+        Some(Packet {
+            session,
+            epoch,
+            sample: Some(sample),
+            ..Packet::new(Kind::VideoNote)
+        })
+    }
 }
 
 // Owned by the interactive worker. Dropping the task on a broken pipe or
@@ -49,10 +136,17 @@ struct Worker {
     gate: Gate,
     size: (u32, u32),
     video: Option<Video>,
+    #[cfg(any(windows, test))]
+    startup: CaptureStartup,
+    probe: VideoProbe,
     input: Option<Input>,
     waiting_for_pause: bool,
     started: bool,
     control: bool,
+    #[cfg(any(windows, test))]
+    console_gap: Option<tokio::time::Instant>,
+    #[cfg(any(windows, test))]
+    denied_since: Option<tokio::time::Instant>,
     #[cfg(any(windows, test))]
     lock_on_end: Option<LockOnEnd>,
     #[cfg(any(windows, test))]
@@ -78,7 +172,8 @@ impl Worker {
     fn arm_lock(&mut self, sid: u64, run: u64, epoch: u32, control: bool) {
         // A secure desktop is a lock, a logon screen or a consent prompt already.
         if control && self.scope == Scope::Login && self.gate.allows(run, epoch) {
-            self.lock_on_end.get_or_insert(LockOnEnd(sid));
+            // An eagerly constructed spare guard would lock the active desktop on drop.
+            self.lock_on_end.get_or_insert_with(|| LockOnEnd(sid));
         }
     }
 
@@ -97,21 +192,22 @@ impl Worker {
     /// desktop: it releases everything on the desktop it leaves, attaches to the next
     /// secure one, and never touches `Default` (design 3.4).
     #[cfg(windows)]
-    fn follow(&mut self) {
+    fn follow(&mut self) -> bool {
         if self.scope == Scope::Login {
-            return;
+            return false;
         }
-        let next = match desk_capture::follow_secure() {
-            desk_capture::Follow::Stay => return,
-            desk_capture::Follow::Switch(name) => Some(name),
-            _ => None,
-        };
+        let next = desk_capture::follow_secure();
+        if next == desk_capture::Follow::Stay {
+            return false;
+        }
         // Hold the report until the service's Pause has closed the old epoch, even when
         // the next desktop is ready at once. Attach last: a failed attach leaves the
         // worker unavailable on purpose, it never falls back to another desktop.
         self.interrupt();
-        if let Some(name) = next {
-            let _ = desk_capture::attach_secure(&name);
+        match next {
+            desk_capture::Follow::Leave => true,
+            desk_capture::Follow::Switch(name) => desk_capture::attach_secure(&name).is_ok(),
+            _ => false,
         }
     }
     #[cfg(not(windows))]
@@ -123,6 +219,30 @@ impl Worker {
             self.pause();
             self.waiting_for_pause = true;
         }
+    }
+
+    // Windows can withdraw read access before the input desktop changes. Retire
+    // this epoch immediately. Do not retry the denied desktop or change backends.
+    #[cfg(any(windows, test))]
+    fn deny_read(&mut self) -> Packet {
+        self.denied_since
+            .get_or_insert_with(tokio::time::Instant::now);
+        self.unavailable()
+    }
+
+    #[cfg(any(windows, test))]
+    fn waiting_for_change(&mut self, changed: bool) -> Result<bool> {
+        let Some(start) = self.denied_since else {
+            return Ok(false);
+        };
+        ensure!(
+            start.elapsed() < crate::bridge::CONSOLE_RECHECK,
+            "capture denied without a desktop transition (0x80070005)"
+        );
+        if changed {
+            self.denied_since = None;
+        }
+        Ok(!changed)
     }
 
     #[cfg(any(windows, test))]
@@ -138,13 +258,71 @@ impl Worker {
 
     fn pause(&mut self) {
         self.gate.pause();
+        #[cfg(any(windows, test))]
+        {
+            self.startup = CaptureStartup::default();
+        }
         self.input = None; // Input::drop 释放该会话持有的按键。
         self.video = None;
         self.started = false;
     }
 
-    fn report(&mut self, prompt: bool) -> Packet {
-        self.follow();
+    #[cfg(any(windows, test))]
+    fn check_attachment(&mut self, sid: u64, current: Option<u64>) -> Result<bool> {
+        use crate::bridge::CONSOLE_RECHECK;
+        if self
+            .console_gap
+            .is_some_and(|start| start.elapsed() >= CONSOLE_RECHECK)
+        {
+            anyhow::bail!("console unavailable during desktop transition");
+        }
+        if let Some(stamp) = current {
+            ensure!(stamp == sid && sid != 0, "console attachment changed");
+            self.console_gap = None;
+            return Ok(true);
+        }
+        self.console_gap
+            .get_or_insert_with(tokio::time::Instant::now);
+        Ok(false)
+    }
+
+    fn unavailable(&mut self) -> Packet {
+        self.report_with(
+            desk_proto::v1::AgentStatus {
+                unavailable_reason: Reason::DesktopUnavailable as _,
+                ..Default::default()
+            },
+            desk_capture::dimensions,
+        )
+    }
+
+    fn interrupted_report(&mut self, sid: u64) -> Result<Packet> {
+        if self.scope == Scope::Secure {
+            // The failed live check must latch a pause even if a second probe
+            // would already see the same console again.
+            Ok(self.unavailable())
+        } else {
+            self.report(false, sid)
+        }
+    }
+
+    fn report(&mut self, prompt: bool, sid: u64) -> Result<Packet> {
+        #[cfg(windows)]
+        if self.scope == Scope::Secure
+            && !self.check_attachment(sid, desk_capture::console_session().map(|c| c.stamp()))?
+        {
+            // A missing WTS record must never leave an old desktop usable.
+            return Ok(self.unavailable());
+        }
+        #[cfg(not(windows))]
+        let _ = sid;
+        #[cfg(windows)]
+        {
+            let changed = self.follow();
+            if self.waiting_for_change(changed)? {
+                return Ok(self.unavailable());
+            }
+        }
         #[allow(unused_mut)]
         let mut status = desk_capture::status(self.scope, prompt);
         #[cfg(target_os = "macos")]
@@ -156,7 +334,7 @@ impl Worker {
             desk_capture::accessibility_granted_late();
             status = desk_capture::status(self.scope, false);
         }
-        self.report_with(status, desk_capture::dimensions)
+        Ok(self.report_with(status, desk_capture::dimensions))
     }
 
     fn report_with(
@@ -194,17 +372,39 @@ impl Worker {
             display_pending,
             width,
             height,
+            // The secure worker names the desktop it serves, for the service's audit
+            // (secure desktop design 7). Nothing to name for a login worker.
+            #[cfg(windows)]
+            desktop: if self.scope == Scope::Secure {
+                desk_capture::attached_secure().unwrap_or_default()
+            } else {
+                String::new()
+            },
             ..Packet::new(Kind::Ready)
         }
     }
 
-    fn process(&mut self, msg: Packet, sid: u64) -> Result<Option<Packet>> {
+    async fn process(
+        &mut self,
+        msg: Packet,
+        sid: u64,
+        sample: &mut VideoSample,
+        writer: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<Option<Packet>> {
+        sample.set_stage(VideoStage::Deferred);
         if !self.gate.allows(msg.session, msg.epoch) {
             return Ok(None);
         }
+        if msg.kind() == Kind::Capture && self.probe.enabled {
+            sample.set_stage(VideoStage::Capturing);
+            if let Some(note) = self.probe.observe(*sample, msg.session, msg.epoch) {
+                note.send(writer).await?;
+            }
+        }
         self.follow();
         if !self.gate.allows(msg.session, msg.epoch) || !self.live(sid) {
-            return Ok(Some(self.report(false)));
+            sample.set_stage(VideoStage::Unavailable);
+            return Ok(Some(self.interrupted_report(sid)?));
         }
         #[cfg(any(windows, test))]
         self.arm_lock(sid, msg.session, msg.epoch, self.control);
@@ -222,18 +422,68 @@ impl Worker {
             return Ok(None);
         }
         if self.video.is_none() {
+            sample.set_stage(VideoStage::CaptureInitError);
+            #[cfg(windows)]
+            let capture = if self.scope == Scope::Login {
+                let Some(capture) = self.startup.open(
+                    sample,
+                    |previous| Capture::retry_init(Scope::Login, previous),
+                    desk_capture::capture_hresult,
+                )?
+                else {
+                    return Ok(None);
+                };
+                if sample.stage() == VideoStage::CaptureInitRecovered {
+                    sample.init_hresult = Some(capture.dxgi_result());
+                    if let Some(note) = self.probe.observe(*sample, msg.session, msg.epoch) {
+                        note.send(writer).await?;
+                    }
+                }
+                sample.init_attempt = 0;
+                sample.init_hresult = None;
+                capture
+            } else {
+                Capture::new(self.scope).inspect_err(|e| {
+                    sample.init_attempt = 1;
+                    sample.init_hresult = desk_capture::capture_hresult(e);
+                })?
+            };
+            #[cfg(not(windows))]
+            let capture = Capture::new(self.scope)?;
+            sample.set_stage(VideoStage::EncoderInitError);
             self.video = Some(Video {
-                capture: Capture::new(self.scope)?,
+                capture,
                 encoder: Vp9Encoder::new(self.size.0, self.size.1)?,
                 first: true,
             });
         }
         let video = self.video.as_mut().unwrap();
         let force = video.first || msg.keyframe;
-        let Some(pixels) = video.capture.capture(force)? else {
+        let start = video.first.then(std::time::Instant::now);
+        let pixels = video.capture.capture(force);
+        sample.capture_us = start.map_or(0, |s| s.elapsed().as_micros() as u64);
+        sample.set_stage(VideoStage::CaptureError);
+        #[cfg(windows)]
+        if self.scope == Scope::Secure
+            && !video.first
+            && pixels.as_ref().is_err_and(desk_capture::capture_denied)
+        {
+            sample.set_stage(VideoStage::CaptureDenied);
+            return Ok(Some(self.deny_read()));
+        }
+        let Some(pixels) = pixels? else {
+            sample.set_stage(VideoStage::NoFrame);
             return Ok(None);
         };
-        let frame = video.encoder.encode(&pixels, force, msg.bitrate, msg.fps)?;
+        sample.set_stage(VideoStage::Captured);
+        if let Some(note) = self.probe.observe(*sample, msg.session, msg.epoch) {
+            note.send(writer).await?;
+        }
+        let start = video.first.then(std::time::Instant::now);
+        let frame = video.encoder.encode(&pixels, force, msg.bitrate, msg.fps);
+        sample.encode_us = start.map_or(0, |s| s.elapsed().as_micros() as u64);
+        sample.set_stage(VideoStage::EncodeError);
+        let frame = frame?;
         video.first = false;
         #[cfg(windows)]
         let dxgi_result = Some(video.capture.dxgi_result());
@@ -242,8 +492,10 @@ impl Worker {
             self.output_reset = false;
         }
         if !self.live(sid) {
-            return Ok(Some(self.report(false)));
+            sample.set_stage(VideoStage::FrameDiscarded);
+            return Ok(Some(self.interrupted_report(sid)?));
         }
+        sample.set_stage(VideoStage::Encoded);
         Ok(Some(Packet {
             session: msg.session,
             epoch: msg.epoch,
@@ -305,7 +557,7 @@ async fn run_scoped(
         scope,
         ..Default::default()
     };
-    worker.report(true).send(&mut writer).await?;
+    worker.report(true, sid)?.send(&mut writer).await?;
     let mut heartbeat = interval(Duration::from_millis(250));
     let mut approval = None;
     loop {
@@ -316,12 +568,10 @@ async fn run_scoped(
             tokio::select! {
                 msg=&mut reading=>break msg?,
                 _=heartbeat.tick()=>{
-                    if scope == Scope::Secure {
-                        ensure!(console_is(sid), "console attachment changed");
-                    } else {
+                    if scope == Scope::Login {
                         ensure!(desk_capture::session_id()==Some(sid),"desktop session changed");
                     }
-                    worker.report(false).send(&mut writer).await?;
+                    worker.report(false, sid)?.send(&mut writer).await?;
                 }
                 result=async {
                     let (session,query):&mut (u64,std::pin::Pin<Box<_>>)=approval.as_mut().unwrap();
@@ -336,6 +586,12 @@ async fn run_scoped(
         match msg.kind() {
             Kind::Start => {
                 ensure!(msg.epoch > 0 && msg.width > 0 && msg.height > 0);
+                worker.probe = VideoProbe {
+                    enabled: msg
+                        .sample
+                        .is_some_and(|s| s.stage() == VideoStage::Requested),
+                    seen: 0,
+                };
                 worker.pause();
                 worker.size = (msg.width, msg.height);
                 worker.started = true;
@@ -359,6 +615,7 @@ async fn run_scoped(
                 }
             }
             Kind::Pause | Kind::Stop => {
+                worker.probe = VideoProbe::default();
                 worker.pause();
                 worker.waiting_for_pause = false;
                 if msg.kind() == Kind::Stop {
@@ -373,9 +630,16 @@ async fn run_scoped(
                 }
             }
             Kind::Capture | Kind::Input => {
-                #[cfg(windows)]
                 let capture = msg.kind() == Kind::Capture;
-                match worker.process(msg, sid) {
+                let (run, epoch) = (msg.session, msg.epoch);
+                let mut sample = VideoSample::default();
+                let result = worker.process(msg, sid, &mut sample, &mut writer).await;
+                if capture {
+                    if let Some(note) = worker.probe.observe(sample, run, epoch) {
+                        note.send(&mut writer).await?;
+                    }
+                }
+                match result {
                     Ok(Some(pkt)) => pkt.send(&mut writer).await?,
                     Ok(None) => {}
                     Err(err) => {
@@ -385,9 +649,13 @@ async fn run_scoped(
                             // The report below forces the existing pause handshake.
                             let _ = worker.reset_output();
                         }
-                        let state = worker.report(false);
+                        let state = worker.report(false, sid)?;
                         if state.status.as_ref().unwrap().desktop_available {
-                            return Err(err);
+                            return Err(err.context(if capture {
+                                "capture request failed"
+                            } else {
+                                "input request failed"
+                            }));
                         }
                         state.send(&mut writer).await?;
                     }
@@ -402,6 +670,139 @@ async fn run_scoped(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_retries_on_later_requests_only_within_the_same_epoch() -> Result<()> {
+        let mut worker = Worker::default();
+        let code = 0x887a0022;
+        for attempt in 1..=3 {
+            let mut sample = VideoSample::default();
+            let value = worker.startup.open::<()>(
+                &mut sample,
+                |previous| {
+                    assert_eq!(previous, None);
+                    anyhow::bail!("display not ready")
+                },
+                |_| Some(code),
+            )?;
+            assert!(value.is_none());
+            assert_eq!(sample.stage(), VideoStage::CaptureInitRetry);
+            assert_eq!(sample.init_hresult, Some(code));
+            assert_eq!(sample.init_attempt, attempt);
+            assert!(
+                worker
+                    .startup
+                    .open::<()>(&mut sample, |_| panic!("too soon"), |_| None)?
+                    .is_none()
+            );
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        let mut sample = VideoSample::default();
+        assert_eq!(
+            worker.startup.open(
+                &mut sample,
+                |previous| {
+                    assert_eq!(previous, Some(code));
+                    Ok(42)
+                },
+                |_| None
+            )?,
+            Some(42)
+        );
+        assert_eq!(sample.stage(), VideoStage::CaptureInitRecovered);
+        assert_eq!(sample.init_attempt, 4);
+        assert_eq!(worker.startup.failures, 0);
+        worker
+            .startup
+            .open::<()>(&mut sample, |_| anyhow::bail!("reset"), |_| Some(code))?;
+        worker.pause();
+        assert!(worker.startup.next.is_none());
+        assert_eq!(worker.startup.previous, None);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_has_a_limit_and_does_not_combine_different_failures() {
+        let mut startup = CaptureStartup::default();
+        for attempt in 1..=CaptureStartup::MAX_ATTEMPTS {
+            let mut sample = VideoSample::default();
+            let result = startup.open::<()>(
+                &mut sample,
+                |previous| {
+                    assert_eq!(previous, None);
+                    anyhow::bail!("no capture")
+                },
+                |_| Some(attempt),
+            );
+            assert_eq!(sample.init_attempt, attempt);
+            if attempt == CaptureStartup::MAX_ATTEMPTS {
+                assert!(result.is_err());
+                assert_eq!(sample.stage(), VideoStage::CaptureInitError);
+            } else {
+                assert!(result.unwrap().is_none());
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+    }
+
+    #[test]
+    fn video_probe_is_opt_in_and_stops_after_first_frame() {
+        let mut probe = VideoProbe::default();
+        let mut sample = VideoSample::default();
+        sample.set_stage(VideoStage::NoFrame);
+        assert!(probe.observe(sample, 7, 1).is_none());
+        probe.enabled = true;
+        let packet = probe.observe(sample, 7, 1).unwrap();
+        assert_eq!(
+            (packet.kind(), packet.session, packet.epoch),
+            (Kind::VideoNote, 7, 1)
+        );
+        assert!(packet.video.is_empty() && packet.input.is_none());
+        assert!(probe.observe(sample, 7, 1).is_none());
+        sample.set_stage(VideoStage::Encoded);
+        assert!(probe.observe(sample, 7, 1).is_some());
+        assert!(probe.observe(sample, 7, 1).is_none());
+        sample.set_stage(VideoStage::CaptureDenied);
+        assert!(VideoProbe::default().observe(sample, 7, 1).is_none());
+        assert!(probe.observe(sample, 7, 1).is_some());
+        assert!(probe.observe(sample, 7, 1).is_none());
+    }
+
+    // Stand in for LockWorkStation without affecting the developer's desktop.
+    thread_local! {
+        static LOCK_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    impl Drop for LockOnEnd {
+        fn drop(&mut self) {
+            LOCK_REQUESTS.set(LOCK_REQUESTS.get() + 1);
+        }
+    }
+
+    #[test]
+    fn repeated_capture_and_resume_only_lock_at_session_end() {
+        for stop in [true, false] {
+            LOCK_REQUESTS.set(0);
+            let mut worker = Worker::default();
+            worker.gate.start(11, 1);
+            worker.gate.consent(11);
+            for _ in 0..3 {
+                worker.arm_lock(6, 11, 1, true);
+                assert_eq!(LOCK_REQUESTS.get(), 0);
+            }
+            worker.pause();
+            worker.gate.start(11, 2);
+            assert!(worker.gate.allows(11, 2));
+            worker.arm_lock(6, 11, 2, true);
+            assert_eq!(LOCK_REQUESTS.get(), 0);
+            if stop {
+                worker.lock_on_end = None;
+                assert_eq!(LOCK_REQUESTS.get(), 1);
+            }
+            drop(worker);
+            assert_eq!(LOCK_REQUESTS.get(), 1);
+        }
+    }
 
     #[test]
     fn disconnect_locks_only_the_approved_control_desktop() {
@@ -421,6 +822,71 @@ mod tests {
         assert!(!guard.matches(Some(7)));
         assert!(guard.matches(Some(6)));
         assert!(worker.lock_on_end.is_none());
+    }
+
+    #[test]
+    fn lost_live_check_discards_the_old_epoch_before_reporting() -> Result<()> {
+        let mut worker = Worker {
+            started: true,
+            scope: Scope::Secure,
+            ..Default::default()
+        };
+        worker.gate.start(11, 1);
+        worker.gate.consent(11);
+        let report = worker.interrupted_report(42)?;
+        assert!(!report.status.unwrap().desktop_available);
+        assert!(!worker.started && worker.waiting_for_pause);
+        assert!(!worker.gate.allows(11, 1));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn denied_read_stops_the_epoch_until_a_real_desktop_change() -> Result<()> {
+        let mut worker = Worker {
+            started: true,
+            scope: Scope::Secure,
+            ..Default::default()
+        };
+        worker.gate.start(11, 1);
+        worker.gate.consent(11);
+        let ready = worker.deny_read();
+        assert!(!ready.status.unwrap().desktop_available);
+        assert!(worker.waiting_for_pause && !worker.started);
+        assert!(!worker.gate.allows(11, 1));
+        // A Pause ack and a heartbeat still seeing Winlogon do not grant access.
+        worker.waiting_for_pause = false;
+        assert!(worker.waiting_for_change(false)?);
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert!(!worker.waiting_for_change(true)?);
+        assert!(!worker.gate.allows(11, 1));
+        assert!(!worker.waiting_for_change(false)?);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persistent_read_denial_is_bounded() {
+        let mut worker = Worker {
+            started: true,
+            scope: Scope::Secure,
+            ..Default::default()
+        };
+        worker.deny_read();
+        tokio::time::advance(crate::bridge::CONSOLE_RECHECK).await;
+        assert!(worker.waiting_for_change(false).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_console_sample_is_bounded_and_requires_an_exact_match() -> Result<()> {
+        let mut worker = Worker::default();
+        assert!(!worker.check_attachment(42, None)?);
+        tokio::time::advance(Duration::from_millis(500)).await;
+        assert!(worker.check_attachment(42, Some(42))?);
+        assert!(worker.check_attachment(42, Some(43)).is_err());
+        assert!(!worker.check_attachment(42, None)?);
+        tokio::time::advance(crate::bridge::CONSOLE_RECHECK).await;
+        assert!(worker.check_attachment(42, None).is_err());
+        assert!(worker.check_attachment(42, Some(42)).is_err());
+        Ok(())
     }
 
     #[test]
@@ -486,8 +952,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn no_consent_never_creates_native_handles() -> Result<()> {
+    #[tokio::test]
+    async fn no_consent_never_creates_native_handles() -> Result<()> {
         let mut worker = Worker::default();
         worker.gate.start(7, 1);
         for kind in [Kind::Capture, Kind::Input] {
@@ -496,7 +962,14 @@ mod tests {
                 epoch: 1,
                 ..Packet::new(kind)
             };
-            assert!(worker.process(msg, 5)?.is_none());
+            let mut sample = VideoSample::default();
+            assert!(
+                worker
+                    .process(msg, 5, &mut sample, &mut tokio::io::sink())
+                    .await?
+                    .is_none()
+            );
+            assert_eq!(sample.stage(), VideoStage::Deferred);
             assert!(worker.input.is_none() && worker.video.is_none());
         }
         Ok(())

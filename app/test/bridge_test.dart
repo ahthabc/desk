@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 
@@ -65,6 +66,58 @@ void main() {
     expect(remote.value.reason, 'CONNECT_FAILED');
     await remote.close();
     expect(calls, isEmpty);
+  });
+
+  // The controller library is the only way to trust a CA on the signaling
+  // connection. What would be handed to it is checked at the seam.
+  Future<(List<String>, List<Uint8List?>)> connect(
+    Future<Uint8List?> Function(String origin) caFor,
+  ) async {
+    final asked = <String>[], given = <Uint8List?>[];
+    final remote = NativeRemote(
+      // The library is loaded before anything is asked of it; no entry
+      // point of it is used here.
+      load: DynamicLibrary.process,
+      caFor: (origin) async {
+        asked.add(origin);
+        return caFor(origin);
+      },
+      open: (lib, origin, ca) {
+        given.add(ca);
+        throw StateError('no controller library in this test');
+      },
+    );
+    await remote.start(
+      'https://desk.example:8443',
+      (_, _) async => fail('no ticket is asked for here'),
+    );
+    // No session, so no texture either.
+    expect(remote.value.reason, 'CONNECT_FAILED');
+    await remote.close();
+    expect(calls, isEmpty);
+    return (asked, given);
+  }
+
+  test('the session opens with the CA chosen for its server', () async {
+    const pem =
+        '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n';
+    final (asked, given) = await connect((_) async => utf8.encode(pem));
+    // Asked about the server of this session, and nothing else.
+    expect(asked, ['https://desk.example:8443']);
+    expect(given, hasLength(1));
+    expect(given.single, utf8.encode(pem));
+  });
+
+  test('without a CA to use, the session opens on the system trust', () async {
+    // No CA chosen for the server; and one that cannot be read.
+    for (final caFor in [
+      (String _) async => null,
+      (String _) async => throw PlatformException(code: 'unreadable'),
+    ]) {
+      final (asked, given) = await connect(caFor);
+      expect(asked, hasLength(1));
+      expect(given, [null]);
+    }
   });
 
   test(

@@ -137,6 +137,134 @@ async fn read_end(rx: &mut mpsc::Receiver<Body>) -> Reason {
     .unwrap_or(Reason::ChannelLost)
 }
 
+// One bounded trace per desktop epoch. Keep only counts and fixed error labels,
+// never a packet, decoded pixels, an error string or the complete session ID.
+struct FirstFrame {
+    log: fn(&str),
+    prefix: String,
+    start: tokio::time::Instant,
+    next_report: tokio::time::Instant,
+    streams: u64,
+    frames: u64,
+    deferred: u64,
+    rejected: u64,
+    decode_errors: u64,
+    requests: u64,
+    last: &'static str,
+}
+
+impl FirstFrame {
+    const INTERVAL: Duration = Duration::from_secs(5);
+
+    fn new(log: fn(&str), sid: &str, epoch: u32) -> Self {
+        let start = tokio::time::Instant::now();
+        let trace = Self {
+            log,
+            prefix: format!("video sid={} epoch={epoch}", crate::video_sid(sid)),
+            start,
+            next_report: start + Self::INTERVAL,
+            streams: 0,
+            frames: 0,
+            deferred: 0,
+            rejected: 0,
+            decode_errors: 0,
+            requests: 0,
+            last: "none",
+        };
+        trace.line("rx_start", format_args!(""));
+        trace
+    }
+
+    fn line(&self, stage: &str, fields: std::fmt::Arguments<'_>) {
+        (self.log)(&format!(
+            "{} stage={stage} elapsed_ms={} {fields}",
+            self.prefix,
+            self.start.elapsed().as_millis()
+        ));
+    }
+
+    fn report(&self, stage: &str) {
+        self.line(
+            stage,
+            format_args!(
+                "streams={} frames={} deferred={} rejected={} decode_errors={} requests={} last={}",
+                self.streams,
+                self.frames,
+                self.deferred,
+                self.rejected,
+                self.decode_errors,
+                self.requests,
+                self.last
+            ),
+        );
+    }
+
+    fn tick(&mut self) {
+        let now = tokio::time::Instant::now();
+        if now >= self.next_report {
+            self.report("rx_wait");
+            self.next_report = now + Self::INTERVAL;
+        }
+    }
+
+    fn stream(&mut self) {
+        self.streams += 1;
+        if self.streams == 1 {
+            self.line("rx_stream", format_args!(""));
+        }
+    }
+
+    fn received(&mut self, frame: &Received, epoch: u32, error: Option<&'static str>) {
+        self.last = match frame {
+            Received::Frame(h, data) if h.desktop_epoch == epoch => {
+                self.frames += 1;
+                if self.frames == 1 {
+                    self.line(
+                        "rx_frame",
+                        format_args!(
+                            "seq={} key={} bytes={} width={} height={}",
+                            h.seq,
+                            h.keyframe,
+                            data.len(),
+                            h.width,
+                            h.height
+                        ),
+                    );
+                }
+                return;
+            }
+            Received::Frame(h, _) if epoch.checked_add(1) == Some(h.desktop_epoch) => {
+                self.deferred += 1;
+                self.last = "future_epoch";
+                return;
+            }
+            Received::Frame(h, _) if h.desktop_epoch > epoch => "invalid_epoch",
+            Received::Frame(..) => "old_epoch",
+            Received::Reset(_) => error.unwrap_or("incomplete"),
+            Received::Ignore => "ignored",
+        };
+        self.rejected += 1;
+        if self.rejected == 1 {
+            self.report("rx_error");
+        }
+    }
+
+    fn decode_error(&mut self, seq: u64, reason: &'static str) {
+        self.last = reason;
+        self.decode_errors += 1;
+        if self.decode_errors == 1 {
+            self.line("decode_error", format_args!("seq={seq} reason={reason}"));
+        }
+    }
+
+    fn request(&mut self) {
+        self.requests += 1;
+        if self.requests == 1 {
+            self.report("request_keyframe");
+        }
+    }
+}
+
 pub struct Controller {
     connection: quinn::Connection,
     tx: quinn::SendStream,
@@ -144,7 +272,7 @@ pub struct Controller {
     held: BTreeMap<(u8, u32), Event>,
     ctrl: mpsc::Receiver<Body>,
     reader: JoinSet<Result<()>>,
-    streams: JoinSet<Received>,
+    streams: JoinSet<(Received, Option<&'static str>)>,
     order: Order,
     decoder: Vp9Decoder,
     ack: HelloAck,
@@ -154,6 +282,8 @@ pub struct Controller {
     ended: bool,
     previous: Option<String>,
     decoded_size: Option<(u32, u32)>,
+    video_logger: Option<fn(&str)>,
+    first_frame: Option<FirstFrame>,
 }
 
 impl Controller {
@@ -197,6 +327,8 @@ impl Controller {
             ended: false,
             previous: Some(link.session_id),
             decoded_size: None,
+            video_logger: None,
+            first_frame: None,
         })
     }
     /// 仅在 next 返回 ChannelLost 后可调用一次。issue 用原会话编号和新公钥
@@ -227,7 +359,34 @@ impl Controller {
             }
         })
         .await?;
-        Self::new(link)
+        let mut next = Self::new(link)?;
+        if let Some(log) = self.video_logger {
+            next.set_video_logger(log);
+        }
+        Ok(next)
+    }
+
+    /// Install a nonblocking sink for first-frame diagnostics only.
+    pub fn set_video_logger(&mut self, logger: fn(&str)) {
+        self.video_logger = Some(logger);
+        self.reset_trace();
+    }
+
+    pub fn video_label(&self) -> &str {
+        crate::video_sid(self.previous.as_deref().unwrap_or_default())
+    }
+
+    fn reset_trace(&mut self) {
+        self.first_frame = self
+            .video_logger
+            .filter(|_| self.order.available)
+            .map(|log| {
+                FirstFrame::new(
+                    log,
+                    self.previous.as_deref().unwrap_or_default(),
+                    self.epoch(),
+                )
+            });
     }
 
     pub fn path(&self) -> ConnectionPath {
@@ -315,21 +474,67 @@ impl Controller {
         wire::control(&mut self.tx, Body::RequestKeyframe(RequestKeyframe {})).await
     }
 
+    fn receive(&mut self, frame: Received, error: Option<&'static str>) -> Batch<Video> {
+        let epoch = self.order.epoch;
+        let current = matches!(&frame, Received::Frame(h, _) if h.desktop_epoch == epoch);
+        if let Some(trace) = &mut self.first_frame {
+            trace.received(&frame, epoch, error);
+        }
+        let batch = self.order.accept(frame, Instant::now());
+        if let Some(trace) = self
+            .first_frame
+            .as_mut()
+            .filter(|_| current && batch.ready.is_empty())
+        {
+            trace.deferred += 1;
+            if trace.deferred == 1 {
+                trace.report("reorder_wait");
+            }
+        }
+        batch
+    }
+
     async fn decode(&mut self, batch: Batch<Video>) -> Result<()> {
         let mut request = batch.request_keyframe;
         for (head, data) in batch.ready {
             if !matches_size(&head, self.decoded_size) {
+                if let Some(trace) = &mut self.first_frame {
+                    trace.decode_error(head.seq, "missing_reference_or_size_change");
+                }
                 self.order.queue.lost();
                 self.decoded_size = None;
                 request = true;
                 break;
             }
+            let decoding = self.first_frame.as_ref().map(|_| Instant::now());
             match self.decoder.decode(&data) {
                 Ok(image) if image.width == head.width && image.height == head.height => {
+                    if let Some(trace) = self.first_frame.take() {
+                        trace.line(
+                            "decoded",
+                            format_args!(
+                                "seq={} width={} height={} decode_us={}",
+                                head.seq,
+                                image.width,
+                                image.height,
+                                decoding.map_or(0, |start| start.elapsed().as_micros())
+                            ),
+                        );
+                    }
                     self.decoded_size = Some((head.width, head.height));
                     self.latest = Some(Update::Frame(head, image));
                 }
-                _ => {
+                result => {
+                    if let Some(trace) = &mut self.first_frame {
+                        trace.decode_error(
+                            head.seq,
+                            if result.is_err() {
+                                "vp9"
+                            } else {
+                                "size_mismatch"
+                            },
+                        );
+                    }
                     self.order.queue.lost();
                     self.decoded_size = None;
                     request = true;
@@ -338,12 +543,18 @@ impl Controller {
             }
         }
         if request {
+            if let Some(trace) = &mut self.first_frame {
+                trace.request();
+            }
             self.keyframe().await?;
         }
         Ok(())
     }
 
     fn finish(&mut self, reason: Reason) -> Reason {
+        if let Some(trace) = self.first_frame.take() {
+            trace.report("rx_end");
+        }
         self.ended = true;
         self.reader.abort_all();
         self.streams.abort_all();
@@ -374,8 +585,13 @@ impl Controller {
                         self.latest = None;
                         self.decoded_size = None;
                         self.held.clear();
-                        for frame in self.order.state(state)? {
-                            let batch = self.order.accept(frame, Instant::now());
+                        let pending = self.order.state(state)?;
+                        if let Some(trace) = self.first_frame.take() {
+                            trace.report("rx_pause");
+                        }
+                        self.reset_trace();
+                        for frame in pending {
+                            let batch = self.receive(frame, None);
                             self.decode(batch).await?;
                         }
                         return Ok(Update::Desktop(state));
@@ -390,18 +606,26 @@ impl Controller {
                 },
                 _ = std::future::ready(()), if self.latest.is_some() => return Ok(self.latest.take().unwrap()),
                 _ = self.ticker.tick() => {
+                    if let Some(trace) = &mut self.first_frame {
+                        trace.tick();
+                    }
                     let batch = self.order.queue.poll(Instant::now());
                     self.decode(batch).await?;
                 }
                 result = self.streams.join_next(), if !self.streams.is_empty() => {
-                    let batch = self.order.accept(result.unwrap()?, Instant::now());
+                    let (frame, error) = result.unwrap()?;
+                    let batch = self.receive(frame, error);
                     self.decode(batch).await?;
                 }
                 Ok(rx) = self.connection.accept_uni(), if self.streams.len() < 8 => {
+                    if let Some(trace) = &mut self.first_frame {
+                        trace.stream();
+                    }
                     self.streams.spawn(async move {
                         match timeout(Duration::from_secs(60), wire::receive_frame(rx)).await {
-                            Ok(Ok(f)) => f,
-                            _ => Received::Reset(None),
+                            Ok(Ok(f)) => (f, None),
+                            Ok(Err(_)) => (Received::Reset(None), Some("read_error")),
+                            Err(_) => (Received::Reset(None), Some("timeout")),
                         }
                     });
                 }
@@ -412,6 +636,64 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        static VIDEO_LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn record(line: &str) {
+        VIDEO_LOG.with_borrow_mut(|log| log.push(line.to_owned()));
+    }
+
+    fn messages() -> Vec<String> {
+        VIDEO_LOG.take()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_frame_trace_reports_silence_once_per_interval_and_redacts_id() {
+        let mut trace = FirstFrame::new(record, "unsafe\nvalue", 1);
+        assert!(messages()[0].starts_with("video sid=unknown epoch=1 stage=rx_start"));
+        tokio::time::advance(Duration::from_millis(4999)).await;
+        trace.tick();
+        assert!(messages().is_empty());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        trace.tick();
+        trace.tick();
+        let lines = messages();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("stage=rx_wait elapsed_ms=5000 streams=0 frames=0"));
+        tokio::time::advance(Duration::from_secs(30)).await;
+        trace.tick();
+        trace.tick();
+        assert_eq!(messages().len(), 1);
+    }
+
+    #[test]
+    fn first_frame_trace_bounds_retries_and_distinguishes_read_from_decode() {
+        let mut trace = FirstFrame::new(record, "abcdef0123456789abcdef0123456789", 4);
+        for _ in 0..100 {
+            trace.stream();
+            trace.received(&Received::Reset(None), 4, Some("timeout"));
+            trace.received(&frame(4, 8), 4, None);
+            trace.decode_error(8, "vp9");
+            trace.request();
+        }
+        trace.report("rx_end");
+        let lines = messages();
+        assert_eq!(lines.len(), 7);
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.starts_with("video sid=abcdef01 epoch=4 "))
+        );
+        assert!(lines[2].contains("last=timeout"));
+        assert!(lines[3].contains("seq=8 key=true bytes=3"));
+        assert!(lines[4].contains("reason=vp9"));
+        assert!(lines[5].contains("stage=request_keyframe"));
+        assert!(
+            lines[6].contains("frames=100 deferred=0 rejected=100 decode_errors=100 requests=100")
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn only_busy_retries_once_with_the_same_parent() {

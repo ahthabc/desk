@@ -2,8 +2,19 @@
 use anyhow::{Result, ensure};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-use std::{fs, io::Write, path::PathBuf};
+use std::{
+    fs,
+    io::Write,
+    path::PathBuf,
+    sync::{Mutex, PoisonError},
+    time::{SystemTime, UNIX_EPOCH},
+};
 use tempfile::NamedTempFile;
+
+/// The notes start over past this size, keeping one earlier copy.
+const NOTES_LIMIT: u64 = 64 * 1024;
+/// How many of them `desk-agent log` prints.
+const NOTES_SHOWN: usize = 80;
 
 pub struct Store(pub PathBuf);
 
@@ -54,6 +65,8 @@ impl Store {
     }
 
     pub fn clear(&self) -> Result<()> {
+        #[cfg(windows)]
+        crate::windows::approval::remove(self)?;
         if self.0.join("status").try_exists()? {
             fs::remove_file(self.0.join("status"))?;
         }
@@ -96,121 +109,118 @@ impl Store {
         let data = crate::windows::dpapi(&data, false)?;
         Ok(data)
     }
-}
-/// 本机管理员的安全桌面开关，见安全桌面设计 4.2 节。缺失、损坏或不安全时一律视为关闭。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Switch {
-    Off,
-    On,
-    Invalid(&'static str),
-}
 
-impl Switch {
-    #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn enabled(self) -> bool {
-        self == Switch::On
-    }
-    pub fn label(self) -> &'static str {
-        match self {
-            Switch::Off => "off",
-            Switch::On => "on",
-            Switch::Invalid(_) => "invalid",
+    /// One line for an administrator to read later with `desk-agent log`: what the
+    /// service could not tell anyone at the time. The same line in a row is written
+    /// once. Past the limit the file starts over and keeps one earlier copy.
+    pub fn note(&self, text: &str) {
+        // The last line of one process. A poisoned lock still holds it.
+        static LAST: Mutex<Option<String>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.as_deref() == Some(text) {
+            return;
         }
+        *last = Some(text.to_owned());
+        let _ = self.write_note(&format!("{} {text}\n", stamp()));
     }
-}
 
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SwitchRecord {
-    version: u32,
-    enabled: bool,
-    changed_at_ms: i64,
-}
+    fn write_note(&self, line: &str) -> std::io::Result<()> {
+        let path = self.0.join("notes.log");
+        if fs::metadata(&path).is_ok_and(|m| m.len() > NOTES_LIMIT) {
+            fs::rename(&path, self.0.join("notes.1.log"))?;
+        }
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?
+            .write_all(line.as_bytes())
+    }
 
-const SWITCH: &str = "secure-desktop";
-const AUDIT: &str = "audit.log";
-const AUDIT_LIMIT: u64 = 1 << 20;
-
-impl Store {
-    pub fn secure_switch(&self) -> Switch {
-        let path = self.0.join(SWITCH);
-        let m = match path.symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Switch::Off,
-            Err(_) => return Switch::Invalid("unreadable"),
-            Ok(m) => m,
+    /// The last lines noted, oldest first. Nothing noted is an empty answer.
+    pub fn notes(&self) -> Result<Vec<String>> {
+        let text = match fs::read_to_string(self.0.join("notes.log")) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
         };
-        if self.verify().is_err() || !m.is_file() || m.len() > 4096 {
-            return Switch::Invalid("unsafe");
-        }
-        #[cfg(unix)]
-        if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o777 != 0o600 || m.nlink() != 1 {
-            return Switch::Invalid("unsafe");
-        }
-        let Ok(data) = fs::read(&path) else {
-            return Switch::Invalid("unreadable");
-        };
-        match serde_json::from_slice::<SwitchRecord>(&data) {
-            Ok(r) if r.version == 1 && r.enabled => Switch::On,
-            Ok(r) if r.version == 1 => Switch::Off,
-            _ => Switch::Invalid("malformed"),
-        }
+        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        Ok(lines.split_off(lines.len().saturating_sub(NOTES_SHOWN)))
+    }
+}
+
+/// Now, in UTC, to the millisecond: a worker and its service write of the same moment.
+fn stamp() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    format!("{}.{:03} UTC", civil(now.as_secs()), now.subsec_millis())
+}
+
+/// Seconds since the epoch as `YYYY-MM-DD HH:MM:SS`, in UTC: the same on every machine
+/// an administrator reads, and no library of calendars for one line.
+fn civil(seconds: u64) -> String {
+    let (days, rest) = (seconds / 86_400, seconds % 86_400);
+    let z = days as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        year + i64::from(month <= 2),
+        month,
+        day,
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60
+    )
+}
+
+#[cfg(test)]
+mod notes {
+    use super::*;
+
+    #[test]
+    fn the_time_is_the_calendar_and_not_the_clock_of_this_machine() {
+        assert_eq!(civil(0), "1970-01-01 00:00:00");
+        assert_eq!(civil(1_797_379_200), "2026-12-16 00:00:00");
+        assert_eq!(civil(1_797_379_199), "2026-12-15 23:59:59");
+        // To the millisecond: a worker and its service tell the same moment apart.
+        let now = stamp();
+        assert_eq!(now.len(), "2026-12-16 00:00:00.000 UTC".len(), "{now}");
+        assert!(
+            now.starts_with("20") && now.ends_with(" UTC") && now.as_bytes()[19] == b'.',
+            "{now}"
+        );
     }
 
-    /// Enabling is refused unless it is audited. Disabling always takes effect
-    /// first and only then reports a failed audit record.
-    pub fn set_secure_switch(&self, enabled: bool, actor: &str, now_ms: i64) -> Result<()> {
-        self.verify()?;
-        self.write_switch(enabled, now_ms)?;
-        let action = if enabled {
-            "secure_desktop.on"
-        } else {
-            "secure_desktop.off"
-        };
-        if let Err(err) = self.audit(action, actor, now_ms) {
-            if enabled {
-                self.write_switch(false, now_ms)?;
-            }
-            return Err(err.context("本机审计记录写入失败"));
+    #[test]
+    fn a_line_is_written_once_in_a_row_and_old_ones_make_room() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store(dir.path().to_owned());
+        // Nothing noted is no failure and no line.
+        assert!(store.notes()?.is_empty());
+        let text = format!("note {}", std::process::id());
+        store.note(&text);
+        store.note(&text);
+        let lines = store.notes()?;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].ends_with(&format!(" UTC {text}")), "{}", lines[0]);
+        // Past the limit the file starts over and keeps one earlier copy.
+        for i in 0..4000 {
+            store.note(&format!("line {i:04} {}", "x".repeat(16)));
         }
-        Ok(())
-    }
-
-    fn write_switch(&self, enabled: bool, now_ms: i64) -> Result<()> {
-        let mut file = NamedTempFile::new_in(&self.0)?;
-        #[cfg(unix)]
-        file.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
-        serde_json::to_writer(
-            &mut file,
-            &SwitchRecord {
-                version: 1,
-                enabled,
-                changed_at_ms: now_ms,
-            },
-        )?;
-        file.as_file().sync_all()?;
-        file.persist(self.0.join(SWITCH))?;
-        #[cfg(unix)]
-        fs::File::open(&self.0)?.sync_all()?;
-        Ok(())
-    }
-
-    fn audit(&self, action: &str, actor: &str, now_ms: i64) -> Result<()> {
-        let path = self.0.join(AUDIT);
-        if path
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_file() && m.len() > AUDIT_LIMIT)
-        {
-            fs::rename(&path, self.0.join("audit.log.1"))?;
-        }
-        let mut options = fs::File::options();
-        options.append(true).create(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&path)?;
-        let line = serde_json::json!({"atMs": now_ms, "action": action, "actor": actor});
-        writeln!(file, "{line}")?;
-        file.sync_all()?;
+        assert!(store.0.join("notes.1.log").is_file());
+        let lines = store.notes()?;
+        assert!(lines.len() <= NOTES_SHOWN, "{}", lines.len());
+        assert!(
+            lines.last().is_some_and(|last| last.contains("line 3999 ")),
+            "{lines:?}"
+        );
         Ok(())
     }
 }
@@ -247,94 +257,6 @@ mod tests {
         assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
         assert!(store.load().is_err());
-        Ok(())
-    }
-
-    fn audit(dir: &std::path::Path) -> Vec<serde_json::Value> {
-        fs::read_to_string(dir.join("audit.log"))
-            .unwrap_or_default()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
-    }
-
-    #[test]
-    fn secure_switch_defaults_off_and_is_private() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = Store(dir.path().to_owned());
-        assert_eq!(store.secure_switch(), Switch::Off);
-        store.set_secure_switch(true, "admin", 10)?;
-        assert_eq!(store.secure_switch(), Switch::On);
-        let mode = fs::metadata(dir.path().join("secure-desktop"))?
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
-        store.set_secure_switch(false, "admin", 20)?;
-        assert_eq!(store.secure_switch(), Switch::Off);
-        let log = audit(dir.path());
-        assert_eq!(log.len(), 2);
-        assert_eq!(log[0]["action"], "secure_desktop.on");
-        assert_eq!(log[0]["actor"], "admin");
-        assert_eq!(log[0]["atMs"], 10);
-        assert_eq!(log[1]["action"], "secure_desktop.off");
-        Ok(())
-    }
-
-    #[test]
-    fn damaged_or_unsafe_switch_fails_closed() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = Store(dir.path().to_owned());
-        let path = dir.path().join("secure-desktop");
-        let write = |data: &[u8]| -> Result<()> {
-            let _ = fs::remove_file(&path);
-            fs::write(&path, data)?;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-            Ok(())
-        };
-        for data in [
-            &b"{"[..],
-            br#"{"version":1,"enabled":"yes","changedAtMs":1}"#,
-            br#"{"version":2,"enabled":true,"changedAtMs":1}"#,
-            br#"{"version":1,"enabled":true,"changedAtMs":1,"extra":1}"#,
-        ] {
-            write(data)?;
-            assert!(
-                matches!(store.secure_switch(), Switch::Invalid(_)),
-                "{data:?}"
-            );
-        }
-        write(&vec![b' '; 8192])?;
-        assert!(matches!(store.secure_switch(), Switch::Invalid(_)));
-        store.set_secure_switch(true, "admin", 1)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
-        assert!(matches!(store.secure_switch(), Switch::Invalid(_)));
-        fs::remove_file(&path)?;
-        let elsewhere = dir.path().join("elsewhere");
-        fs::write(
-            &elsewhere,
-            br#"{"version":1,"enabled":true,"changedAtMs":1}"#,
-        )?;
-        fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o600))?;
-        symlink(&elsewhere, &path)?;
-        assert!(matches!(store.secure_switch(), Switch::Invalid(_)));
-        assert!(!store.secure_switch().enabled());
-        Ok(())
-    }
-
-    #[test]
-    fn enabling_needs_an_audit_record_but_disabling_never_waits_for_one() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = Store(dir.path().to_owned());
-        // An unwritable audit log: a directory in its place.
-        fs::create_dir(dir.path().join("audit.log"))?;
-        assert!(store.set_secure_switch(true, "admin", 1).is_err());
-        assert_eq!(store.secure_switch(), Switch::Off);
-        fs::remove_dir(dir.path().join("audit.log"))?;
-        store.set_secure_switch(true, "admin", 2)?;
-        fs::remove_file(dir.path().join("audit.log"))?;
-        fs::create_dir(dir.path().join("audit.log"))?;
-        assert!(store.set_secure_switch(false, "admin", 3).is_err());
-        assert_eq!(store.secure_switch(), Switch::Off);
         Ok(())
     }
 

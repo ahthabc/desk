@@ -130,7 +130,7 @@ relays:
 
 ## 客户端设备和系统服务
 
-桌面账号登录成功后，客户端自动登记本机，后台按设备签名认证后的信令连接显示在线状态。设备在线、审批通过和允许远控是三个独立状态。客户端开关默认关闭，使用方法见[本机设备](app/README.md#本机设备)。管理员另行部署的系统服务仍使用独立的入网命令与设备身份。
+桌面账号登录成功后，客户端自动登记本机（本机的系统服务已入网时不再登记），后台按设备签名认证后的信令连接显示在线状态。设备在线、审批通过和允许远控是三个独立状态。客户端开关默认关闭，使用方法见[本机设备](app/README.md#本机设备)。系统服务有独立的设备身份：Windows 上在客户端登录页的「连接设置」里入网和退网，每次都经管理员确认；其他平台用 `desk-agent enroll` 命令。服务器使用私有 CA 时，客户端在同一个「连接设置」里选择 CA 证书，不需要 `certutil` 或命令行。
 
 ## 构建设备端
 
@@ -139,10 +139,12 @@ relays:
 | 命令 | 运行身份与效果 |
 |---|---|
 | `desk-agent desktop` | 客户端以普通用户启动，通过父子进程管道接收登记回执和开关指令，退出时停止。无需手工启动 |
-| `desk-agent enroll --server https://HOST [--ca FILE.pem] [--token TOKEN]` | 管理员入网。无令牌时按服务端设置等待审批。私有 CA 使用 PEM 格式。命令行参数可能留在 shell 历史中，避免在共享环境传入令牌 |
-| `desk-agent status` | 管理员读取本机身份、信令、worker 状态和安全桌面开关 |
-| `desk-agent config secure-desktop on\|off` | Windows 本机管理员设置安全桌面访问开关，默认关闭，写入本机审计。须与后台开关同时开启；当前版本仅保存和审计，尚未提供登录界面远控 |
-| `desk-agent unenroll` | 管理员删除本机入网记录，保留服务端历史审计 |
+| `desk-agent enroll --server https://HOST [--ca FILE.pem] [--token TOKEN] [--gui]` | 管理员入网。无令牌时按服务端设置等待审批。私有 CA 使用 PEM 格式。Windows 的 `--gui` 由客户端「连接设置」调用：先经 Windows 管理员确认，再在弹出的窗口里列出服务器和 CA 证书的 SHA-256，按 `Y` 才执行；不接受 `--token`。只有本机 Administrators 组的账户能发起，Windows 11 的「管理员保护」同样适用。命令行参数可能留在 shell 历史中，避免在共享环境传入令牌 |
+| `desk-agent status [--gui]` | 管理员读取本机身份、信令、worker 状态，以及被控端是否支持安全桌面访问。Windows 的 `--gui` 把状态显示在弹出的管理员窗口里 |
+| `desk-agent unenroll [--gui]` | 管理员删除本机入网记录，保留服务端历史审计。Windows 的 `--gui` 同样经管理员确认后执行 |
+| `desk-agent service-status` | 任何账户都能运行，不触发管理员确认。输出一行 `installed=0|1 running=0|1 enrolled=0|1`，客户端据此在「连接设置」里显示设备服务，并在系统服务已入网时不再登记客户端自己的本机设备 |
+| `desk-agent account` | Windows，任何账户都能运行，不触发管理员确认。输出一行 `elevated=0|1 linked=0|1 listed=0|1 standing=elevated\|administrator\|standard`：当前进程是否已是管理员令牌、是否有 UAC 关联的提升令牌、账户是否在 Administrators 组，以及因此能否发起管理员确认 |
+| `desk-agent log` | 管理员运行。显示系统服务最近记下的 80 行，时间为 UTC，精确到毫秒：每个会话的预留用时、与主控建立通道的路径（直连或中继）和用时、结束原因；每次申请桌面失败的原因（票据没有安全桌面权限；等了 4 秒也没有桌面时，票据的权限、控制台连接、是否该启动安全 worker、两个 worker 最后上报的状态）、每次启动安全 worker 的耗时和结果、登录 worker 启动失败的原因、worker 自己的报错，以及服务循环异常结束的原因。连接登录界面或锁屏失败、主控显示「远端桌面暂不可用」时先看这里 |
 | `desk-agent service` | Windows 由服务管理器调用，Unix 以 root 运行。持有设备身份，管理信令、授权和 QUIC |
 | `desk-agent worker` | 运行在活动用户的图形会话中。Windows 由服务创建，Unix 由用户会话启动。与服务使用同一可执行文件 |
 

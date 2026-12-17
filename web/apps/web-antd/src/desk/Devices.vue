@@ -62,7 +62,7 @@ const impact = {
   disable: '禁用将断开当前会话，并阻止新的连接。',
   delete: '这将断开当前会话并移除设备的组成员关系。删除后需重新入网。',
   secureOn:
-    '开启后，拥有完全控制权限的用户可在 Windows 登录界面、锁屏和 UAC 提示上远程操作，无需本机确认。设备端还需本机管理员开启才会生效。',
+    '开启后，拥有完全控制权限的用户可在 Windows 登录界面、锁屏和 UAC 提示上远程操作，无需本机确认。被控端需为支持此功能的独立服务版本。',
   secureOff: '关闭后立即断开使用安全桌面许可的会话，锁屏和 UAC 提示恢复为暂停。',
 };
 
@@ -277,7 +277,10 @@ function submit() {
           >{{ detail.secureDesktopAccess ? '关闭' : '开启' }}</Button
         >
       </DescriptionsItem>
-      <DescriptionsItem label="入网方式">{{ enrollmentLabels[detail.method] }}</DescriptionsItem>
+      <!-- 经待审批流程登记的客户端本机设备，登记方式与独立服务相同；在线时按它实际是什么标。 -->
+      <DescriptionsItem label="入网方式">{{
+        enrollmentLabels[detail.desktopClient ? 'desktop' : detail.method]
+      }}</DescriptionsItem>
       <DescriptionsItem label="入网时间">{{ formatTime(detail.enrolledAtMs) }}</DescriptionsItem>
       <DescriptionsItem label="最后在线">{{ formatTime(detail.lastOnlineMs) }}</DescriptionsItem>
       <DescriptionsItem label="屏幕录制">{{

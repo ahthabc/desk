@@ -61,7 +61,8 @@ type Device struct {
 	Method        string `json:"method"`
 	EnrolledAtMS  int64  `gorm:"column:enrolled_at_ms" json:"enrolledAtMs"`
 	LastOnlineMS  int64  `gorm:"column:last_online_ms" json:"lastOnlineMs"`
-	// 后台的安全桌面访问开关，默认关闭。还需设备端本机管理员开启才生效。
+	// 后台的安全桌面访问开关，默认关闭，是唯一的钥匙。打开后，拥有完全控制权限的
+	// 账号可以远程打开这台设备的登录界面、锁屏和 UAC 提示。
 	SecureDesktopAccess bool `gorm:"not null;default:false" json:"secureDesktopAccess"`
 }
 
@@ -99,4 +100,14 @@ type AdminAuditLog struct {
 	Before  string `gorm:"type:text" json:"before"`
 	After   string `gorm:"type:text" json:"after"`
 	AtMS    int64  `gorm:"column:at_ms;index" json:"atMs"`
+}
+
+// SessionFact 是被控端在远控期间报告的事实：进入或离开安全桌面、控制台上的新登录。
+// 每个会话内一个序号只入库一次，补报和重放不重复。detail 是桌面名或 WTS 用户名，不含凭据。
+type SessionFact struct {
+	SessionID string `gorm:"size:32;primaryKey" json:"-"`
+	Seq       uint32 `gorm:"primaryKey" json:"seq"`
+	Type      string `gorm:"size:32" json:"type"`
+	AtMS      int64  `gorm:"column:at_ms" json:"atMs"`
+	Detail    string `gorm:"size:256" json:"detail"`
 }

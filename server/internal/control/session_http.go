@@ -16,6 +16,7 @@ import (
 func (s *Server) sessionRoutes(r *http.ServeMux) {
 	s.route(r, "POST /api/client/sessions", "login", issueSession)
 	s.route(r, "GET /api/admin/sessions", "staff", listSessions)
+	s.route(r, "GET /api/admin/sessions/{id}/events", "staff", listSessionEvents)
 	s.route(r, "POST /api/admin/sessions/{id}/terminate", "manage", terminateSession)
 }
 
@@ -162,6 +163,19 @@ func listSessions(c *Call) (any, error) {
 		}
 	}
 	return list[Session](c, q.Order("issued_at_ms DESC"))
+}
+
+// 远控期间进入和离开安全桌面、控制台上的新登录，按被控端给出的次序。
+func listSessionEvents(c *Call) (any, error) {
+	id := c.R.PathValue("id")
+	if !lowerHex(id, 16) {
+		return nil, fail(400, "invalid session id")
+	}
+	var rows []SessionFact
+	if err := c.DB.Where("session_id = ?", id).Order("seq").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	return rows, nil
 }
 
 func terminateSession(c *Call) (any, error) {

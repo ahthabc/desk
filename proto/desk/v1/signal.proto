@@ -109,6 +109,11 @@ enum SessionEventType {
   SESSION_EVENT_TYPE_ESTABLISHED = 2;
   SESSION_EVENT_TYPE_ENDED = 3;
   SESSION_EVENT_TYPE_FAILED = 4;
+  // 远控期间进入或离开安全桌面（登录界面、锁屏、UAC 提示），以及控制台上的新登录。
+  // 可重复，按 seq 去重。设计第 7 节。
+  SESSION_EVENT_TYPE_SECURE_DESKTOP_ENTERED = 5;
+  SESSION_EVENT_TYPE_SECURE_DESKTOP_LEFT = 6;
+  SESSION_EVENT_TYPE_LOGON = 7;
 }
 
 enum ConnectionPath {
@@ -125,6 +130,10 @@ message SessionEvent {
   int64 at_ms = 3;
   ConnectionPath path = 4;
   Reason reason = 5;
+  // SECURE_DESKTOP_ENTERED 起的序号，每个会话内从 1 递增。生命周期事件为 0。
+  uint32 seq = 6;
+  // 安全桌面的名称（如 Winlogon），或新登录用户的用户名。来自系统，不含凭据。
+  string detail = 7;
 }
 
 enum SessionEventRejectReason {
@@ -199,11 +208,15 @@ message AgentStatus {
   optional bool remote_control_allowed = 5;
   // 仅由支持桌面选择的 Windows 系统服务上报。
   repeated WindowsDesktop windows_desktops = 6;
-  // 本机管理员已开启安全桌面访问，且服务能启动安全 worker。旧版不发送。
+  // 独立服务的 Windows 能启动安全 worker。是否有权使用由服务端的设备策略决定，
+  // 本机没有开关。旧版不发送。
   bool supports_secure_desktop = 7;
   // Windows 已明确报告当前用户会话锁定。仅用于显示，不授予访问权限。
   // 未知、UAC 或显示器不可用时不设置，旧版仍按 unavailable_reason 处理。
   bool windows_session_locked = 8;
+  // 控制台停在登录界面，没有用户登录。仅用于显示，不授予访问权限。
+  // 没有控制台或无法判断时不设置，旧版不发送。
+  optional bool windows_logon_screen = 9;
 }
 
 message WindowsDesktop {
@@ -214,6 +227,7 @@ message WindowsDesktop {
   bool locked = 4;
   // 仅物理控制台的系统服务可以请求 Windows 安全界面。
   bool can_request_sas = 5;
-  // 控制台无用户登录，停在 Windows 登录界面。只在开启安全桌面访问时上报。
+  // 控制台无用户登录，停在 Windows 登录界面。由独立服务的 Windows 上报；
+  // 服务端只把它列给票据带安全桌面许可的账号。
   bool logon_screen = 6;
 }

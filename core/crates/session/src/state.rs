@@ -306,4 +306,51 @@ mod tests {
         q.ack(&ack);
         assert_eq!(q.next().unwrap().r#type(), SessionEventType::Ended);
     }
+
+    #[test]
+    fn facts_share_the_queue_and_are_confirmed_one_at_a_time() {
+        let mut q = Audit::default();
+        for (kind, seq, detail) in [
+            (SessionEventType::SecureDesktopEntered, 1, "Winlogon"),
+            (SessionEventType::Logon, 2, "alice"),
+            (SessionEventType::SecureDesktopEntered, 3, "Screen-saver"),
+        ] {
+            q.push(SessionEvent {
+                session_id: "s".into(),
+                r#type: kind as i32,
+                at_ms: 100,
+                seq,
+                detail: detail.into(),
+                ..Default::default()
+            });
+        }
+        let mut ack = SessionEventAck::default();
+        // Only the head is on the wire, and an ack names it by session and type.
+        let first = q.next().unwrap();
+        assert_eq!((first.seq, first.detail.as_str()), (1, "Winlogon"));
+        assert!(q.next().is_none());
+        ack.session_id = "s".into();
+        ack.r#type = SessionEventType::Logon as i32;
+        assert!(q.ack(&ack).is_none(), "not the head");
+        assert!(q.next().is_none(), "still waiting for the first one");
+        ack.r#type = first.r#type;
+        assert!(q.ack(&ack).is_some());
+        let second = q.next().unwrap();
+        assert_eq!((second.r#type(), second.seq), (SessionEventType::Logon, 2));
+        // A repeated confirmation of the first entry cannot take the third one along.
+        ack.r#type = first.r#type;
+        assert!(q.ack(&ack).is_none(), "another type is not the head");
+        ack.r#type = second.r#type;
+        assert!(q.ack(&ack).is_some());
+        let third = q.next().unwrap();
+        assert_eq!(
+            (third.r#type(), third.seq, third.detail.as_str()),
+            (SessionEventType::SecureDesktopEntered, 3, "Screen-saver")
+        );
+        // A server that knows no such event rejects it. The queue moves on regardless.
+        ack.r#type = third.r#type;
+        ack.reject_reason = 1;
+        assert!(q.ack(&ack).is_some());
+        assert!(q.next().is_none());
+    }
 }

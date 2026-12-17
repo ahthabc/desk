@@ -178,6 +178,68 @@ fn graceful_stop_cancels_outstanding_issue_before_handle_disposal() {
 }
 
 #[test]
+fn a_chosen_private_ca_opens_a_session_and_a_file_without_one_fails_closed() {
+    let origin = "https://127.0.0.1";
+    let open = |ca: &[u8]| unsafe {
+        desk_open_ca(
+            origin.as_ptr(),
+            origin.len() as u32,
+            ca.as_ptr(),
+            ca.len() as u32,
+        )
+    };
+    assert_eq!(open(b"not a certificate"), 0);
+    assert_eq!(
+        unsafe { desk_open_ca(origin.as_ptr(), origin.len() as u32, std::ptr::null(), 1) },
+        0
+    );
+    let ca = ca::test_support::ca_params()
+        .self_signed(&rcgen::KeyPair::generate().unwrap())
+        .unwrap();
+    // Without a CA, and with one: both open; neither reaches a server here.
+    for ca in [&[][..], &ca::test_support::pem(ca.der())] {
+        let id = open(ca);
+        assert!(id > 0);
+        desk_stop(id);
+        desk_close(id);
+    }
+}
+
+#[test]
+fn ca_info_reports_each_certificate_for_the_user_to_compare() {
+    let ca = ca::test_support::ca_params()
+        .self_signed(&rcgen::KeyPair::generate().unwrap())
+        .unwrap();
+    let file = ca::test_support::pem(ca.der());
+    let info = |data: &[u8], dst: *mut u8, capacity: u32| unsafe {
+        desk_ca_info(data.as_ptr(), data.len() as u32, dst, capacity)
+    };
+    assert_eq!(info(b"", std::ptr::null_mut(), 0), 0);
+    assert_eq!(info(b"not a certificate", std::ptr::null_mut(), 0), 0);
+    let needed = info(&file, std::ptr::null_mut(), 0);
+    assert!(needed > 0);
+    let mut buffer = vec![0; needed as usize - 1];
+    assert_eq!(info(&file, buffer.as_mut_ptr(), buffer.len() as u32), -1);
+    buffer.push(0);
+    assert_eq!(
+        info(&file, buffer.as_mut_ptr(), buffer.len() as u32),
+        needed
+    );
+    let value: Value = serde_json::from_slice(&buffer).unwrap();
+    let certificates = value["certificates"].as_array().unwrap();
+    assert_eq!(certificates.len(), 1);
+    assert_eq!(certificates[0]["subject"], "CN=Desk Test CA");
+    assert_eq!(certificates[0]["issuer"], "CN=Desk Test CA");
+    use sha2::{Digest, Sha256};
+    let fingerprint: String = Sha256::digest(ca.der())
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(":");
+    assert_eq!(certificates[0]["sha256"], fingerprint);
+}
+
+#[test]
 fn windows_login_rejects_bad_addresses_and_does_not_echo_credentials() {
     let open = |host: &str| {
         let data = serde_json::json!({"host":host, "username":"local-test-user", "password":"local-test-secret"}).to_string();

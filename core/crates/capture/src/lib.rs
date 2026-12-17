@@ -70,10 +70,21 @@ pub struct Capture {
 }
 impl Capture {
     pub fn new(scope: Scope) -> Result<Self> {
+        Self::open(scope, None)
+    }
+
+    /// A new attempt in the same desktop epoch. The caller may supply a
+    /// previous driver error once its initial retry budget has been spent.
+    #[cfg(windows)]
+    pub fn retry_init(scope: Scope, previous_hr: Option<u32>) -> Result<Self> {
+        Self::open(scope, previous_hr)
+    }
+
+    fn open(scope: Scope, _previous_hr: Option<u32>) -> Result<Self> {
         let session = active_session(scope)?;
         // Only Windows has a secure desktop; the check above refused the scope elsewhere.
         #[cfg(windows)]
-        let source = platform::Source::for_scope(scope)?;
+        let source = platform::Source::for_scope(scope, _previous_hr)?;
         #[cfg(not(windows))]
         let source = platform::Source::new()?;
         Ok(Self {
@@ -105,10 +116,10 @@ mod windows_session;
 pub use platform::console_session;
 #[cfg(windows)]
 pub use platform::{
-    attach_secure, current_login, filetime, follow_secure, login, logins, output_changed,
-    session_state,
+    attach_secure, attached_secure, capture_denied, capture_hresult, current_login, filetime,
+    follow_secure, login, logins, logon_user, output_changed, session_state,
 };
 #[cfg(windows)]
 pub use windows_session::{
-    Console, ConsoleEvent, ConsoleState, Follow, Login, describe, transition,
+    Console, ConsoleEvent, ConsoleState, Follow, Login, describe, describe_logins, transition,
 };

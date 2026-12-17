@@ -1,11 +1,17 @@
+import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show Uint8List, visibleForTesting;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import 'design.dart';
 import 'desk_session.dart';
+import 'server_settings_dialog.dart';
+import 'server_trust.dart';
+import 'service_enrollment.dart';
 
 class Login extends StatefulWidget {
   const Login({super.key, required this.account});
@@ -14,12 +20,94 @@ class Login extends StatefulWidget {
   State<Login> createState() => _LoginState();
 }
 
+/// The device service section of the settings, for a server and its CA.
+/// Tests replace it so that no desk-agent is started.
+@visibleForTesting
+Widget Function(String? server, Uint8List? ca)? serviceSection;
+
+/// What needs no account: the server and its private CA, and on Windows this
+/// computer's system service. Gives back the address the dialog closed with.
+/// The sign-in form and the settings page both open it.
+Future<String?> showConnectionSettings(
+  BuildContext context, {
+  required DeskSession account,
+  required String server,
+}) => showDialog<String>(
+  context: context,
+  builder: (_) => ServerSettingsDialog(
+    account: account,
+    server: server,
+    service: !Platform.isWindows
+        ? null
+        : serviceSection ??
+              (server, ca) => ServiceEnrollment(
+                server: server,
+                ca: ca,
+                // Enrolled or removed: the client looks again whether this
+                // machine is served by the service.
+                onChanged: account.localDevice?.refresh,
+              ),
+  ),
+);
+
 class _LoginState extends State<Login> {
   late final _server = TextEditingController(text: widget.account.origin);
   late final _user = TextEditingController(text: widget.account.username);
   final _password = TextEditingController(), _code = TextEditingController();
-  String? _error;
+  String? _error, _caLabel;
   bool _busy = false, _hidden = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _server.addListener(_showCa);
+    _showCa();
+  }
+
+  /// A custom CA is a trust decision. Keep it visible, under the address it
+  /// applies to, while the address is being edited.
+  Future<void> _showCa() async {
+    final String origin;
+    try {
+      origin = serverOrigin(_server.text);
+    } on DeskError {
+      if (_caLabel != null) setState(() => _caLabel = null);
+      return;
+    }
+    ServerCa? ca;
+    String label = '已信任自定义 CA 证书';
+    try {
+      ca = await ServerTrust(widget.account.trustKey).caFor(origin);
+      final info = ca == null ? const <CaInfo>[] : describeCa(ca.pem);
+      if (info.isNotEmpty) label = '已信任自定义 CA · ${info.first.short}';
+    } catch (_) {
+      // No controller library or unreadable storage: the label stays plain.
+    }
+    if (!mounted || origin != _originNow) return;
+    setState(() => _caLabel = ca == null ? null : label);
+  }
+
+  String? get _originNow {
+    try {
+      return serverOrigin(_server.text);
+    } on DeskError {
+      return null;
+    }
+  }
+
+  Future<void> _settings() async {
+    final server = await showConnectionSettings(
+      context,
+      account: widget.account,
+      server: _server.text,
+    );
+    if (!mounted) return;
+    setState(() {
+      _error = null;
+      if (server != null) _server.text = server;
+    });
+    await _showCa();
+  }
 
   @override
   void dispose() {
@@ -70,6 +158,29 @@ class _LoginState extends State<Login> {
         hintText: 'https://desk.example.com',
       ),
     ),
+    if (_caLabel != null)
+      Padding(
+        padding: const EdgeInsets.only(top: 6),
+        child: Row(
+          children: [
+            const Icon(Icons.shield_outlined, size: 15, color: ocean),
+            const SizedBox(width: 6),
+            Expanded(
+              child: Text(
+                _caLabel!,
+                style: const TextStyle(fontSize: 12, color: muted),
+              ),
+            ),
+            GestureDetector(
+              onTap: _busy ? null : _settings,
+              child: const Text(
+                '更改',
+                style: TextStyle(fontSize: 12, color: ocean),
+              ),
+            ),
+          ],
+        ),
+      ),
     const SizedBox(height: 16),
     const FieldLabel('用户名'),
     TextField(
@@ -217,6 +328,14 @@ class _LoginState extends State<Login> {
                           _error = null;
                         }),
                   child: const Text('返回登录'),
+                ),
+              // The server's address and the CA it is trusted by are set before
+              // any account signs in, so this is reachable from the empty form.
+              if (pending == null)
+                TextButton.icon(
+                  onPressed: _busy ? null : _settings,
+                  icon: const Icon(Icons.tune_rounded, size: 18),
+                  label: const Text('连接设置'),
                 ),
             ],
           ),

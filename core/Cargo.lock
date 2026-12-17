@@ -680,6 +680,7 @@ dependencies = [
  "libc",
  "prost",
  "rand 0.9.5",
+ "rcgen",
  "rustls",
  "rustls-native-certs",
  "serde",

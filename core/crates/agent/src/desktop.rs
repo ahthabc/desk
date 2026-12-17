@@ -29,6 +29,9 @@ enum Request {
     },
     Start {
         server: String,
+        /// The PEM of the private CA the user chose for this server, if any.
+        #[serde(default)]
+        ca: Option<String>,
         #[serde(flatten)]
         reply: Reply,
     },
@@ -68,7 +71,12 @@ fn start(input: &mut impl BufRead, mut output: impl Write) -> Result<Option<Iden
     )?;
     output.flush()?;
     match read(input)? {
-        Request::Start { server, reply } => Ok(Some(Identity::new(reply, server, vec![], *bytes)?)),
+        Request::Start { server, ca, reply } => Ok(Some(Identity::new(
+            reply,
+            server,
+            ca.map_or_else(Vec::new, String::into_bytes),
+            *bytes,
+        )?)),
         Request::Stop => Ok(None),
         _ => bail!("需要 start"),
     }
@@ -239,6 +247,33 @@ mod tests {
         assert!(read(&mut b"{\"op\":\"allow\",\"value\":true}".as_slice()).is_err());
         assert!(read(&mut vec![b'x'; 1 << 16].as_slice()).is_err());
         assert!(matches!(read(&mut b"".as_slice())?, Request::Stop));
+        Ok(())
+    }
+
+    #[test]
+    fn the_start_message_carries_the_private_ca_of_its_server() -> Result<()> {
+        let pem = String::from_utf8(crate::enroll::test_support::server().ca)?;
+        let start = |ca: Option<&str>| -> Result<Identity> {
+            let mut receipt = json!({
+                "op":"start", "server":"https://desk.example.org", "state":"active",
+                "deviceId":"d", "keyId":"s",
+                "ticketPublicKey":hex::encode(DeviceKey::from_seed([7; 32]).public_key_bytes()),
+            });
+            if let Some(ca) = ca {
+                receipt["ca"] = json!(ca);
+            }
+            let input = format!(
+                "{}\n{receipt}\n",
+                json!({"op":"init", "seed":hex::encode([7; 32])})
+            );
+            start(&mut input.as_bytes(), &mut Vec::new())?
+                .ok_or_else(|| anyhow::anyhow!("no identity"))
+        };
+        // Without a CA nothing changes for the parent's older versions.
+        assert!(start(None)?.ca().is_empty());
+        assert_eq!(start(Some(pem.as_str()))?.ca(), pem.as_bytes());
+        // A file that holds no certificate never becomes the helper's trust.
+        assert!(start(Some("not a certificate")).is_err());
         Ok(())
     }
 

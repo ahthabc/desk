@@ -102,7 +102,89 @@ class LocalDeviceCard extends StatelessWidget {
   }
 
   @override
-  Widget build(BuildContext context) => Container(
+  Widget build(BuildContext context) =>
+      device.served ? _served(context) : _registered(context);
+
+  Widget _modeButton(BuildContext context) => Tooltip(
+    message: '设置远控模式',
+    child: TextButton.icon(
+      onPressed: device.canToggle && device.connectedUsername == null
+          ? () => showDialog<void>(
+              context: context,
+              builder: (_) => RemoteModeDialog(device: device),
+            )
+          : null,
+      style: TextButton.styleFrom(
+        padding: const EdgeInsets.symmetric(horizontal: 6),
+        visualDensity: VisualDensity.compact,
+      ),
+      icon: const Icon(Icons.tune_rounded, size: 17),
+      label: Text('模式 · ${RemoteMode.labelOf(device)}'),
+    ),
+  );
+
+  /// The enrolled service owns its mode independently of client registration.
+  Widget _served(BuildContext context) => Container(
+    padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 18),
+    decoration: BoxDecoration(
+      color: Colors.white,
+      borderRadius: BorderRadius.circular(14),
+      border: Border.all(color: ocean),
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            const Icon(Icons.computer_rounded, size: 20, color: ocean),
+            const SizedBox(width: 8),
+            const Text('本机', style: TextStyle(fontWeight: FontWeight.w700)),
+            const SizedBox(width: 8),
+            Flexible(
+              child: Text(
+                device.name,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontWeight: FontWeight.w500),
+              ),
+            ),
+            const SizedBox(width: 12),
+            const Icon(Icons.circle, size: 8, color: Color(0xff149775)),
+            const SizedBox(width: 5),
+            const Text('由系统服务提供', style: TextStyle(fontSize: 13, color: ocean)),
+          ],
+        ),
+        Wrap(
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            _modeButton(context),
+            IconButton(
+              tooltip: '刷新远控模式',
+              onPressed: device.changing ? null : device.refreshServiceMode,
+              visualDensity: VisualDensity.compact,
+              icon: const Icon(Icons.refresh, size: 17),
+            ),
+          ],
+        ),
+        Text(
+          device.modeError ??
+              (device.changing
+                  ? '正在核对系统服务设置…'
+                  : switch (device.serviceMode) {
+                      ServiceMode.unattended =>
+                        '后台授予完全控制和安全桌面权限的账号可在当前 Windows 用户登录后自动进入本地控制台。',
+                      ServiceMode.limited => '仅原指定账号可在登录换号后自动接续。点击模式可更改或撤销。',
+                      ServiceMode.other => '无人值守绑定到另一位 Windows 用户，请使用原用户登录后管理。',
+                      ServiceMode.assistance =>
+                        '新的用户桌面连接需要本机确认。锁屏和登录界面访问由后台授权。',
+                      null => '系统服务已入网，客户端无需保持运行。',
+                    }),
+          style: TextStyle(fontSize: 13, color: muted),
+        ),
+      ],
+    ),
+  );
+
+  Widget _registered(BuildContext context) => Container(
     padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 18),
     decoration: BoxDecoration(
       color: Colors.white,
@@ -188,24 +270,7 @@ class LocalDeviceCard extends StatelessWidget {
               runSpacing: 4,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                Tooltip(
-                  message: '设置远控模式',
-                  child: TextButton.icon(
-                    onPressed:
-                        device.canToggle && device.connectedUsername == null
-                        ? () => showDialog<void>(
-                            context: context,
-                            builder: (_) => RemoteModeDialog(device: device),
-                          )
-                        : null,
-                    style: TextButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 6),
-                      visualDensity: VisualDensity.compact,
-                    ),
-                    icon: const Icon(Icons.tune_rounded, size: 17),
-                    label: Text('模式 · ${RemoteMode.of(device).label}'),
-                  ),
-                ),
+                _modeButton(context),
                 if (device.allowed && device.windowsSession != null)
                   Text(switch (device.windowsSession) {
                     'console' => '本地控制台',

@@ -1,11 +1,18 @@
 use crate::ipc::{Kind, Packet};
+#[cfg(any(windows, test))]
+use crate::ipc::{VideoSample, VideoStage};
 use anyhow::{Context, Result, ensure};
 use desk_codec::Encoded;
 use desk_net::Desktop;
 use desk_proto::v1::{AgentStatus, DeviceState, MacosPermissionStatus, Reason, VideoCodec};
-use desk_session::{Backend, Command};
+use desk_session::{Backend, Command, Fact};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, mpsc, watch};
+// Only the console's session bookkeeping and its audit use these.
+#[cfg(any(test, windows))]
+use desk_proto::v1::SessionEventType;
+#[cfg(any(test, windows))]
+use std::collections::{HashMap, VecDeque};
 
 #[cfg(any(test, windows))]
 mod handover;
@@ -13,6 +20,26 @@ mod handover;
 pub(crate) mod windows_targets;
 #[cfg(any(test, windows))]
 pub(crate) use handover::SecureTarget;
+
+/// The Windows desktop owner opts into server-managed access. Older,
+/// narrower approvals never acquire additional rights on upgrade.
+#[cfg(any(windows, test))]
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ServiceMode {
+    pub owner: String,
+    pub scope: ServiceScope,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum ServiceScope {
+    ServerPolicy,
+    LegacyLogin(String),
+}
+
+/// Bound the time an already paused console can wait for a fresh WTS snapshot.
+#[cfg(any(windows, test))]
+pub(crate) const CONSOLE_RECHECK: Duration = Duration::from_secs(5);
 
 #[derive(Default, Clone)]
 pub struct Hub(Arc<Mutex<State>>, Arc<Notify>);
@@ -58,16 +85,94 @@ struct State {
     state: Option<&'static str>,
     worker: Option<Worker>,
     secure: Option<Worker>,
+    /// What each worker last reported, kept after it is gone: the service's notes tell
+    /// an administrator why a desktop was not there.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    last_report: [Option<String>; 2],
     #[cfg(any(windows, test))]
     directory: windows_targets::Directory,
-    /// The remote session, the console attachment and the local switch, as the service
-    /// last saw them. The desktop client has no console and keeps no session.
+    /// The remote session and the console attachment, as the service last saw them. The
+    /// desktop client has no console and keeps no session.
     #[cfg(any(windows, test))]
     session: Option<handover::Session>,
     #[cfg(any(windows, test))]
+    service_mode: Option<ServiceMode>,
+    #[cfg(windows)]
+    service_store: Option<(crate::Store, String)>,
+    #[cfg(any(windows, test))]
+    pending_login: Option<handover::ConsoleChange>,
+    #[cfg(any(windows, test))]
     console: Option<(u32, u64)>,
+    /// Set by the first console reading: this Hub is the Windows service, which can run
+    /// the secure worker. The server's policy decides who may use it.
     #[cfg(any(windows, test))]
     secure_support: bool,
+    /// Whether the console sits at the logon screen, as the service last read it. Reported
+    /// to every account: it informs and grants nothing.
+    #[cfg(any(windows, test))]
+    logon_screen: Option<bool>,
+    /// Audit facts of the session, waiting for the session loop, oldest first (design 7).
+    #[cfg(any(windows, test))]
+    facts: VecDeque<Fact>,
+    /// Why a reservation found no desktop, one line each, waiting for the service to note
+    /// it for an administrator: the remote is told only that the desktop is unavailable.
+    #[cfg(any(windows, test))]
+    notes: VecDeque<String>,
+    #[cfg(any(windows, test))]
+    video_probe: Option<CaptureTrace>,
+}
+
+#[cfg(any(windows, test))]
+struct CaptureTrace {
+    tag: String,
+    epoch: u32,
+    start: Instant,
+    seen: u32,
+    received: bool,
+}
+
+#[cfg(any(windows, test))]
+impl CaptureTrace {
+    fn observe(&mut self, sample: VideoSample) -> Option<String> {
+        let stage = sample.stage();
+        let bit = 1 << (stage as u32);
+        if self.seen & bit != 0 {
+            return None;
+        }
+        let label = match stage {
+            VideoStage::Off | VideoStage::Requested => return None,
+            VideoStage::Deferred => "capture_deferred",
+            VideoStage::Unavailable => "source_unavailable",
+            VideoStage::CaptureInitError => "capture_init_error",
+            VideoStage::CaptureInitRetry => "capture_init_retry",
+            VideoStage::CaptureInitRecovered => "capture_init_recovered",
+            VideoStage::EncoderInitError => "encoder_init_error",
+            VideoStage::Capturing => "capturing",
+            VideoStage::Captured => "captured",
+            VideoStage::CaptureError => "capture_error",
+            VideoStage::CaptureDenied => "capture_denied_pause",
+            VideoStage::NoFrame => "capture_empty",
+            VideoStage::EncodeError => "encode_error",
+            VideoStage::FrameDiscarded => "encoded_discarded",
+            VideoStage::Encoded => "encoded",
+        };
+        self.seen |= bit;
+        let mut line = format!(
+            "video sid={} epoch={} stage={label} elapsed_ms={} capture_us={} encode_us={}",
+            self.tag,
+            self.epoch,
+            self.start.elapsed().as_millis(),
+            sample.capture_us,
+            sample.encode_us
+        );
+        if sample.init_attempt > 0 {
+            line.push_str(&format!(" attempt={}", sample.init_attempt));
+            if let Some(hr) = sample.init_hresult {
+                line.push_str(&format!(" hresult=0x{hr:08X}"));
+            }
+        }
+        Some(line)
+    }
 }
 
 /// The two workers that may share one remote session on the console (design 3.1): the
@@ -130,6 +235,10 @@ impl State {
     }
     /// No desktop and no session: the device is disabled, offline or rejected.
     fn release(&mut self) {
+        #[cfg(any(windows, test))]
+        {
+            self.pending_login = None;
+        }
         self.worker = None;
         self.secure = None;
         #[cfg(any(windows, test))]
@@ -197,6 +306,8 @@ impl Epoch {
 }
 
 struct Worker {
+    #[cfg(any(windows, test))]
+    owner_sid: Option<String>,
     #[cfg(windows)]
     dxgi_result: Option<u32>,
     desktop: Desktop,
@@ -211,6 +322,9 @@ struct Worker {
     approved_frame: bool,
     #[cfg(any(windows, test))]
     last_sas: Option<Instant>,
+    /// The secure desktop the worker is attached to, as it last reported (design 7).
+    #[cfg(any(windows, test))]
+    desktop_name: String,
     capturing: bool,
     force: bool,
     last_keyframe: Option<Instant>,
@@ -228,6 +342,24 @@ impl Worker {
             .desktop_available
             .then_some(self.desktop)
             .ok_or(self.status.unavailable_reason())
+    }
+
+    /// What it last said, in one line for the service's notes.
+    fn describe(&self) -> String {
+        #[cfg(not(any(windows, test)))]
+        let attached = String::new();
+        // The secure desktop it is on, as it last named it (design 7).
+        #[cfg(any(windows, test))]
+        let attached = format!(" attached={:?}", self.desktop_name);
+        format!(
+            "available={} reason={:?} pending={} size={}x{} capturing={}{attached}",
+            self.status.desktop_available,
+            self.status.unavailable_reason(),
+            self.display_pending,
+            self.desktop.width,
+            self.desktop.height,
+            self.capturing,
+        )
     }
 }
 
@@ -314,6 +446,19 @@ impl Hub {
     pub fn deleted_by_server(&self) -> bool {
         self.0.lock().unwrap().deleted
     }
+    /// Whether the console sits at the logon screen, as the service last read it. Reported
+    /// to every account, so that a controller can tell a sign-in screen from a device
+    /// without a desktop. It informs only and grants nothing.
+    #[cfg(any(windows, test))]
+    pub(crate) fn logon_screen(&self, logon_screen: Option<bool>) {
+        self.0.lock().unwrap().logon_screen = logon_screen;
+    }
+    /// The account names of the logins the service is about to list, by the stamp of
+    /// their session. Read outside the Hub's lock, where Windows is asked (design 7).
+    #[cfg(any(windows, test))]
+    pub(crate) fn logon_users(&self, users: impl IntoIterator<Item = (u64, String)>) {
+        self.0.lock().unwrap().directory.users = users.into_iter().collect();
+    }
     pub fn snapshot<'a>(&self, initial: &'a str) -> Snapshot<'a> {
         let s = self.0.lock().unwrap();
         let present = s.present();
@@ -358,11 +503,22 @@ impl Hub {
     fn attach(&self, session: u64) -> Result<mpsc::Receiver<Packet>> {
         self.attach_side(Side::Login, session)
     }
+    #[cfg(test)]
     fn attach_side(&self, side: Side, session: u64) -> Result<mpsc::Receiver<Packet>> {
+        self.attach_peer(side, session, None)
+    }
+    fn attach_peer(
+        &self,
+        side: Side,
+        session: u64,
+        _owner: Option<String>,
+    ) -> Result<mpsc::Receiver<Packet>> {
         let mut s = self.0.lock().unwrap();
         ensure!(s.can_activate() && s.side(side).is_none());
         let (commands, rx) = mpsc::channel(128);
         let worker = Worker {
+            #[cfg(any(windows, test))]
+            owner_sid: _owner,
             #[cfg(windows)]
             dxgi_result: None,
             desktop: Desktop {
@@ -386,6 +542,8 @@ impl Hub {
             approved_frame: false,
             #[cfg(any(windows, test))]
             last_sas: None,
+            #[cfg(any(windows, test))]
+            desktop_name: String::new(),
             capturing: false,
             force: false,
             last_keyframe: None,
@@ -401,18 +559,47 @@ impl Hub {
     fn receive_side(&self, side: Side, msg: Packet) -> Result<()> {
         let mut s = self.0.lock().unwrap();
         #[cfg(any(windows, test))]
+        if msg.kind() == Kind::VideoNote {
+            // A diagnostic never acknowledges a command or changes the active worker.
+            if !s
+                .side(side)
+                .is_some_and(|w| w.run == Some(msg.session) && w.epoch == Epoch::Active(msg.epoch))
+            {
+                return Ok(());
+            }
+            if let Some(line) = s
+                .video_probe
+                .as_mut()
+                .filter(|trace| trace.epoch == msg.epoch)
+                .and_then(|trace| trace.observe(msg.sample?))
+            {
+                s.notes.push_back(line);
+            }
+            return Ok(());
+        }
+        #[cfg(any(windows, test))]
         if msg.kind() == Kind::Ready {
+            if side == Side::Secure && s.rechecking_console() {
+                // A heartbeat can race the service's WTS poll. Require a new
+                // Ready after the original attachment has been verified.
+                return Ok(());
+            }
             s.reported(side, msg.status.as_ref().context("missing status")?);
         }
         let w = s.side_mut(side).context("worker disconnected")?;
         match msg.kind() {
             Kind::Ready => {
                 let status = msg.status.context("missing status")?;
+                #[cfg(any(windows, test))]
+                {
+                    w.desktop_name = msg.desktop.chars().take(64).collect();
+                }
                 ensure!(
                     status.windows_desktops.is_empty(),
                     "worker cannot advertise sessions"
                 );
-                // Only the service reports support, from the local administrator's switch.
+                // Only the service reports support. Whether a ticket may use it is the
+                // server's decision (design 4.2).
                 ensure!(
                     !status.supports_secure_desktop,
                     "worker cannot advertise secure desktop support"
@@ -457,6 +644,8 @@ impl Hub {
                 if w.run == Some(msg.session) && msg.keyframe {
                     w.last_keyframe = Some(Instant::now());
                 }
+                #[cfg(any(windows, test))]
+                let bytes = msg.video.len();
                 if w.epoch == Epoch::Active(msg.epoch)
                     && w.run == Some(msg.session)
                     && w.status.desktop_available
@@ -478,6 +667,30 @@ impl Hub {
                             ))
                             .is_ok()
                         });
+                    }
+                    #[cfg(any(windows, test))]
+                    {
+                        let dropped = w.force;
+                        if let Some(trace) = s
+                            .video_probe
+                            .as_mut()
+                            .filter(|t| msg.epoch == t.epoch && !t.received)
+                        {
+                            trace.received = true;
+                            let backend = match msg.dxgi_result {
+                                Some(0) => "DXGI".to_owned(),
+                                Some(code) => format!("GDI dxgi_hresult=0x{code:08X}"),
+                                None => "unknown".to_owned(),
+                            };
+                            let line = format!(
+                                "video sid={} epoch={} stage=ipc_frame elapsed_ms={} key={} bytes={bytes} dropped={dropped} backend={backend}",
+                                trace.tag,
+                                trace.epoch,
+                                trace.start.elapsed().as_millis(),
+                                msg.keyframe
+                            );
+                            s.notes.push_back(line);
+                        }
                     }
                 }
             }
@@ -506,7 +719,18 @@ impl Hub {
         io: impl AsyncRead + AsyncWrite + Unpin,
         session: impl FnMut() -> Option<u64>,
     ) -> Result<()> {
-        self.bridge_side(Side::Login, io, session).await
+        self.bridge_side(Side::Login, io, None, session).await
+    }
+
+    #[cfg(windows)]
+    pub async fn bridge_login(
+        &self,
+        io: impl AsyncRead + AsyncWrite + Unpin,
+        owner: String,
+        session: impl FnMut() -> Option<u64>,
+    ) -> Result<()> {
+        self.bridge_side(Side::Login, io, Some(owner), session)
+            .await
     }
 
     /// The secure worker's pipe. It lives while the session that asked for the worker
@@ -519,7 +743,7 @@ impl Hub {
         target: SecureTarget,
         running: impl Fn() -> bool,
     ) -> Result<()> {
-        self.bridge_side(Side::Secure, io, || {
+        self.bridge_side(Side::Secure, io, None, || {
             self.secure_needed(target)
                 .then_some(target.stamp)
                 .filter(|_| running())
@@ -531,10 +755,11 @@ impl Hub {
         &self,
         side: Side,
         io: impl AsyncRead + AsyncWrite + Unpin,
+        owner: Option<String>,
         mut session: impl FnMut() -> Option<u64>,
     ) -> Result<()> {
         let sid = session().context("no local session")?;
-        let mut commands = self.attach_side(side, sid)?;
+        let mut commands = self.attach_peer(side, sid, owner)?;
         let (mut r, mut w) = tokio::io::split(io);
         let ack = tokio::sync::Notify::new();
         let reader = async {
@@ -591,8 +816,26 @@ impl Hub {
             }
         };
         let result: Result<()> = tokio::select! { r=reader=>r, w=writer=>w };
+        // Kept for `last_report`: the next line forgets the worker itself.
+        {
+            let mut s = self.0.lock().unwrap();
+            let reported = s.side(side).map(Worker::describe);
+            s.last_report[side as usize] = reported;
+        }
+        #[cfg(windows)]
+        if side == Side::Secure {
+            let attachment = desk_capture::console_session().map(|c| (c.number, c.stamp()));
+            self.0.lock().unwrap().secure_exit(attachment);
+            return result;
+        }
         self.detach_side(side);
         result
+    }
+
+    /// What the worker on `side` last reported, also after it is gone.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub(crate) fn last_report(&self, side: Side) -> Option<String> {
+        self.0.lock().unwrap().last_report[side as usize].clone()
     }
 }
 
@@ -607,6 +850,10 @@ impl Backend for Hub {
                 s.unattended = false;
             }
             s.state = Some(if s.enabled { "active" } else { "pending" });
+        }
+        #[cfg(any(windows, test))]
+        if !s.online {
+            s.invalidate_login_approval();
         }
         if !s.enabled || (s.allowed.is_some() && !s.online) {
             s.release();
@@ -644,10 +891,12 @@ impl Backend for Hub {
         status.windows_desktops.clear();
         #[cfg(any(windows, test))]
         {
-            // The local switch alone decides support (design 4.2). The server holds the
-            // other key and signs it into tickets.
+            // The Windows service can run the secure worker. The server's device policy
+            // is the only key, and it signs the permission into tickets (design 4.2,
+            // revised 2026-12-15).
             status.supports_secure_desktop = s.secure_support;
-            status.windows_desktops = s.directory.advertised(s.secure_support);
+            status.windows_desktops = s.directory.advertised();
+            status.windows_logon_screen = s.logon_screen;
         }
         status
     }
@@ -672,6 +921,13 @@ impl Backend for Hub {
             .available()
     }
     async fn initial_desktop(&self, target: &str) -> Result<Desktop, Reason> {
+        #[cfg(windows)]
+        {
+            let s = self.0.lock().unwrap();
+            if s.service_store.is_some() && s.session.is_none() {
+                return Err(Reason::DeviceBusy);
+            }
+        }
         #[cfg(any(windows, test))]
         {
             self.for_target(target).await
@@ -684,15 +940,9 @@ impl Backend for Hub {
             self.probe(Side::Login).await
         }
     }
-    fn secure_grant(&self, granted: bool) {
+    fn verified_grant(&self, _target: &desk_net::TicketTarget) {
         #[cfg(any(windows, test))]
-        {
-            self.reserve(granted);
-        }
-        #[cfg(not(any(windows, test)))]
-        {
-            let _ = granted;
-        }
+        self.reserve(_target.secure_desktop, Some(_target.clone()));
     }
     fn handover(&self, previous: &Desktop, next: &Desktop) -> bool {
         #[cfg(any(windows, test))]
@@ -714,6 +964,44 @@ impl Backend for Hub {
         {
             false
         }
+    }
+    fn facts(&self) -> Vec<Fact> {
+        #[cfg(any(windows, test))]
+        return self.0.lock().unwrap().facts.drain(..).collect();
+        #[cfg(not(any(windows, test)))]
+        Vec::new()
+    }
+    fn noted(&self, text: String) {
+        // In with the reservations' lines: the service writes both, each once.
+        #[cfg(any(windows, test))]
+        {
+            let mut s = self.0.lock().unwrap();
+            // The desktop companion has no service loop draining notes.
+            if s.allowed.is_none() {
+                s.notes.push_back(text);
+            }
+        }
+        #[cfg(not(any(windows, test)))]
+        let _ = text;
+    }
+    fn video_epoch(&self, tag: &str, epoch: u32) {
+        #[cfg(any(windows, test))]
+        {
+            let mut s = self.0.lock().unwrap();
+            if s.allowed.is_none() && tag.len() == 8 && tag.bytes().all(|c| c.is_ascii_hexdigit()) {
+                s.video_probe = Some(CaptureTrace {
+                    tag: tag.to_owned(),
+                    epoch,
+                    start: Instant::now(),
+                    seen: 0,
+                    received: false,
+                });
+            } else {
+                s.video_probe = None;
+            }
+        }
+        #[cfg(not(any(windows, test)))]
+        let _ = (tag, epoch);
     }
     fn command(&self, cmd: Command) -> Result<()> {
         let mut s = self.0.lock().unwrap();
@@ -737,9 +1025,19 @@ impl Backend for Hub {
         let side = Side::Login;
         #[cfg(any(windows, test))]
         let consented = match &cmd {
-            Command::Start { desktop, epoch, .. } => s.takeover(side, desktop, *epoch)?,
+            Command::Start {
+                desktop,
+                epoch,
+                control,
+                ..
+            } => {
+                let inherited = s.takeover(side, desktop, *epoch)?;
+                inherited || s.approve_login(side, desktop, *epoch, *control)
+            }
             _ => false,
         };
+        #[cfg(any(windows, test))]
+        let probing = s.video_probe.as_ref().map(|trace| trace.epoch);
         let w = s.side_mut(side).context("worker disconnected")?;
         let mut pkt = match cmd {
             Command::Start {
@@ -775,6 +1073,11 @@ impl Backend for Hub {
                     height: desktop.height,
                     #[cfg(any(windows, test))]
                     consented,
+                    #[cfg(any(windows, test))]
+                    sample: (probing == Some(epoch)).then_some(VideoSample {
+                        stage: VideoStage::Requested as i32,
+                        ..Default::default()
+                    }),
                     ..Packet::new(Kind::Start)
                 }
             }
@@ -983,6 +1286,62 @@ mod tests {
             username: username.into(),
             control: true,
         }
+    }
+
+    #[test]
+    fn video_notes_are_bounded_and_drop_stale_or_untrusted_details() -> Result<()> {
+        let hub = Hub::default();
+        hub.signal(Some(DeviceState::Active));
+        let mut rx = hub.attach(7)?;
+        hub.receive(ready())?;
+        hub.video_epoch("0123abcd", 1);
+        hub.command(start_as(hub.desktop().unwrap(), 1, "private-user"))?;
+        let cmd = rx.try_recv()?;
+        assert_eq!(cmd.sample.unwrap().stage(), VideoStage::Requested);
+        let mut pkt = Packet {
+            epoch: 2,
+            session: cmd.session,
+            sample: Some(VideoSample {
+                stage: VideoStage::NoFrame as _,
+                capture_us: 11,
+                encode_us: 0,
+                ..Default::default()
+            }),
+            desktop: "never logged".to_owned(),
+            ..Packet::new(Kind::VideoNote)
+        };
+        hub.receive(pkt.clone())?;
+        assert!(hub.take_notes().is_empty());
+        pkt.epoch = 1;
+        for stage in [
+            VideoStage::NoFrame,
+            VideoStage::NoFrame,
+            VideoStage::Encoded,
+        ] {
+            pkt.sample.as_mut().unwrap().set_stage(stage);
+            hub.receive(pkt.clone())?;
+        }
+        let mut frames = hub.subscribe();
+        pkt.kind = Kind::Frame as i32;
+        pkt.keyframe = true;
+        pkt.video = vec![1, 2, 3];
+        pkt.dxgi_result = Some(0x887A0027);
+        hub.receive(pkt)?;
+        assert_eq!(frames.try_recv()?.1.data, [1, 2, 3]);
+        let notes = hub.take_notes();
+        assert_eq!(notes.len(), 3);
+        assert!(notes[0].contains("stage=capture_empty"));
+        assert!(notes[1].contains("stage=encoded"));
+        assert!(notes[2].contains("stage=ipc_frame") && notes[2].contains("bytes=3 dropped=false"));
+        assert!(notes[2].contains("backend=GDI dxgi_hresult=0x887A0027"));
+        assert!(
+            notes
+                .iter()
+                .all(|line| line.starts_with("video sid=0123abcd epoch=1 ")
+                    && !line.contains("never logged")
+                    && !line.contains("private-user"))
+        );
+        Ok(())
     }
 
     #[test]

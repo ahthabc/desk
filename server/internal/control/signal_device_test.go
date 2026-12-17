@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -301,6 +302,42 @@ func TestDeviceSignalAcknowledgesCommittedEvents(t *testing.T) {
 		t.Fatalf("missing late audit details %+v", got)
 	}
 	signalClosed(t, ws)
+}
+
+// 安全桌面事实走同一条审计通道：入库后确认，重放再确认一次，后台按次序读到。
+func TestDeviceSignalAcknowledgesSessionFacts(t *testing.T) {
+	s, row, admin, ws := signalSession(t)
+	if err := s.DB.Model(&Session{}).Where("id = ?", row.ID).Update("secure_desktop", true).Error; err != nil {
+		t.Fatal(err)
+	}
+	entered := &deskv1.SessionEvent{SessionId: row.ID, Type: eventEntered, AtMs: row.IssuedAtMS + 5_000, Seq: 1, Detail: "Winlogon"}
+	for range 2 {
+		signalWrite(t, ws, &deskv1.SignalMessage{Body: &deskv1.SignalMessage_SessionEvent{SessionEvent: entered}})
+		if ack := signalRead(t, ws).GetSessionEventAck(); ack.GetRejectReason() != 0 || ack.GetSessionId() != row.ID || ack.GetType() != eventEntered {
+			t.Fatalf("fact not acknowledged %v", ack)
+		}
+	}
+	// 许可收回后，同一会话报不出事实。
+	if err := s.DB.Model(&Session{}).Where("id = ?", row.ID).Update("secure_desktop", false).Error; err != nil {
+		t.Fatal(err)
+	}
+	logon := &deskv1.SessionEvent{SessionId: row.ID, Type: eventLogon, AtMs: row.IssuedAtMS + 8_000, Seq: 2, Detail: "alice"}
+	signalWrite(t, ws, &deskv1.SignalMessage{Body: &deskv1.SignalMessage_SessionEvent{SessionEvent: logon}})
+	if ack := signalRead(t, ws).GetSessionEventAck(); ack.GetType() != eventLogon ||
+		ack.GetRejectReason() != deskv1.SessionEventRejectReason_SESSION_EVENT_REJECT_REASON_INVALID_EVENT {
+		t.Fatalf("a fact without the grant was acknowledged %v", ack)
+	}
+	_, w := requestWithRecorder(t, s, "GET", "/api/admin/sessions/"+row.ID+"/events", admin, nil, 200)
+	var out struct{ Data []map[string]any }
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || len(out.Data) != 1 {
+		t.Fatalf("events %v %v", out.Data, err)
+	}
+	if out.Data[0]["type"] != "SECURE_DESKTOP_ENTERED" || out.Data[0]["detail"] != "Winlogon" || out.Data[0]["seq"] != float64(1) {
+		t.Fatalf("event %+v", out.Data[0])
+	}
+	request(t, s, "GET", "/api/admin/sessions/"+randomID()+"/events", admin, nil, 200)
+	request(t, s, "GET", "/api/admin/sessions/not-an-id/events", admin, nil, 400)
+	ws.CloseNow()
 }
 
 func TestDeviceSignalTerminationThenDisable(t *testing.T) {

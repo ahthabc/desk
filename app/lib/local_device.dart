@@ -15,30 +15,75 @@ String _deviceText(String raw, int limit) {
   return utf8.decode(bytes.sublist(0, limit));
 }
 
-Future<Process> _launchAgent() {
-  final root = File(Platform.resolvedExecutable).parent;
-  final path = switch (Platform.operatingSystem) {
-    'macos' => '${root.parent.path}/Helpers/desk-agent',
-    'windows' => '${root.path}\\desk-agent.exe',
-    'linux' => '${root.path}/desk-agent',
-    _ => throw UnsupportedError('desktop platform required'),
-  };
-  return Process.start(path, ['desktop']);
+String get _agentCommand => switch (Platform.operatingSystem) {
+  'macos' =>
+    '${File(Platform.resolvedExecutable).parent.parent.path}/Helpers/desk-agent',
+  'windows' =>
+    '${File(Platform.resolvedExecutable).parent.path}\\desk-agent.exe',
+  'linux' => '${File(Platform.resolvedExecutable).parent.path}/desk-agent',
+  _ => throw UnsupportedError('desktop platform required'),
+};
+
+Future<Process> _launchAgent() => Process.start(_agentCommand, ['desktop']);
+
+enum ServiceMode { assistance, unattended, limited, other }
+
+Future<ProcessResult> agentMode(String action) => Process.run(
+  _agentCommand,
+  ['unattended', action],
+  stdoutEncoding: utf8,
+  stderrEncoding: utf8,
+);
+
+/// No system service to ask, as where the client has none beside it.
+Future<bool?> _noService() async => null;
+
+/// Whether this machine's system service is enrolled, as desk-agent says. Null
+/// where there is none to ask or it does not answer: nothing is known.
+Future<bool?> agentService() async {
+  if (!Platform.isWindows) return null;
+  try {
+    final result = await Process.run(
+      _agentCommand,
+      const ['service-status'],
+      stdoutEncoding: utf8,
+      stderrEncoding: utf8,
+    ).timeout(const Duration(seconds: 5));
+    final status = RegExp(
+      r'^installed=[01] running=[01] enrolled=([01])$',
+      multiLine: true,
+    ).firstMatch('${result.stdout}');
+    if (result.exitCode == 0 && status != null) return status[1] == '1';
+  } catch (_) {
+    // No desk-agent beside the app, or no answer.
+  }
+  return null;
 }
 
 // Kept in the session library so only the authenticated session can initiate
 // registration. Neither the seed nor the user's credentials cross into the UI.
 class LocalDevice extends ChangeNotifier {
-  LocalDevice({Future<Process> Function()? launch})
-    : _launch = launch ?? _launchAgent;
+  LocalDevice({
+    Future<Process> Function()? launch,
+    Future<bool?> Function()? service,
+    this._serviceMode,
+  }) : _launch = launch ?? _launchAgent,
+       _service = service ?? _noService;
 
   final Future<Process> Function() _launch;
+
+  /// Whether the system service of this machine is enrolled, see `agentService`.
+  /// Null where there is none to ask.
+  final Future<bool?> Function() _service;
+  final Future<ProcessResult> Function(String)? _serviceMode;
+  ServiceMode? _mode;
+  ServiceMode? get serviceMode => _mode;
   Process? _process;
   StreamIterator<String>? _events;
   int _run = 0;
   DeskSession? _session;
   String _signer = '';
-  bool _busy = false, _supportsModes = false;
+  bool _busy = false, _supportsModes = false, _served = false;
   int _requestId = 0;
   Completer<bool>? _pending;
   bool _target = false;
@@ -54,9 +99,16 @@ class LocalDevice extends ChangeNotifier {
 
   bool get showMacPermissions => defaultTargetPlatform == TargetPlatform.macOS;
 
+  /// 本机的系统服务已入网：远程控制由它提供，客户端不再单独登记这台电脑。
+  bool get served => _served;
+
   bool get changing => _busy;
-  bool get canToggle => !changing && (state == 'active' || state == 'pending');
-  bool get registering => state.isEmpty && error == null;
+  bool get canToggle =>
+      !changing &&
+      (_served
+          ? _mode != null && _mode != ServiceMode.other
+          : state == 'active' || state == 'pending');
+  bool get registering => !_served && state.isEmpty && error == null;
 
   Future<Json> _identity(String key) async {
     const storage = DeskSession._storage;
@@ -165,6 +217,89 @@ class LocalDevice extends ChangeNotifier {
     }
   }
 
+  /// The system service of this machine was enrolled or removed, see
+  /// 「连接设置」: look again, and leave a device that stays as it is alone.
+  Future<void> refresh() async {
+    final session = _session;
+    if (session == null || !session.signedIn) return;
+    final run = _run;
+    final enrolled = await _service();
+    if (run != _run || _session == null || !session.signedIn) return;
+    if (enrolled == true) {
+      if (!_served) _stepAside(session);
+      await refreshServiceMode();
+    } else if (enrolled == false && _served) {
+      unawaited(_start(session));
+    }
+  }
+
+  /// The service of this machine is enrolled: it serves this machine, and a
+  /// device of the client's own would be a second entry for the same computer.
+  void _stepAside(DeskSession session) {
+    _forgetPolicy(session);
+    _shutdown();
+    _session = session;
+    id = state = '';
+    modeError = null;
+    _served = true;
+    notifyListeners();
+  }
+
+  Future<void> refreshServiceMode() => _syncServiceMode();
+
+  Future<void> setServiceUnattended(bool enabled) async {
+    if (!_served || !canToggle) return;
+    await _syncServiceMode(enable: enabled);
+  }
+
+  /// The service owns the only approval for its enrollment. Only its reported
+  /// state is authoritative, including after the administrator accepts UAC.
+  Future<void> _syncServiceMode({bool? enable}) async {
+    final invoke = _serviceMode;
+    if (!_served || _busy || invoke == null || _session?.signedIn != true) {
+      return;
+    }
+    final run = _run;
+    _busy = true;
+    modeError = null;
+    notifyListeners();
+    try {
+      if (enable != null) {
+        final change = await invoke(enable ? 'enable' : 'disable');
+        if (run != _run) return;
+        if (change.exitCode != 0) {
+          modeError = '未能更改远控模式，请核对管理员确认和系统服务状态。';
+        }
+      }
+      final status = await invoke('status').timeout(const Duration(seconds: 5));
+      if (run != _run) return;
+      _mode = status.exitCode == 0
+          ? ServiceMode.values
+                .where(
+                  (mode) =>
+                      status.stdout.toString().trim() == 'mode=${mode.name}',
+                )
+                .singleOrNull
+          : null;
+      if (_mode == null) {
+        modeError = '无法读取远控模式，请检查系统服务是否已更新并正在运行。';
+      } else if (enable != null &&
+          _mode != (enable ? ServiceMode.unattended : ServiceMode.assistance)) {
+        modeError ??= '系统服务尚未确认模式变更，请刷新后核对。';
+      }
+    } catch (_) {
+      if (run != _run) return;
+      _mode = null;
+      modeError = '无法核实远控模式，请检查系统服务后重试。';
+    } finally {
+      if (run == _run) {
+        unattended = _mode == ServiceMode.unattended;
+        _busy = false;
+        notifyListeners();
+      }
+    }
+  }
+
   Future<void> _start(DeskSession session) async {
     _shutdown();
     final run = _run;
@@ -179,6 +314,14 @@ class LocalDevice extends ChangeNotifier {
       name = _deviceText(Platform.localHostname, 128);
       if (name.isEmpty) name = Platform.operatingSystem;
       notifyListeners();
+      // One device per machine: its system service serves it once enrolled.
+      final enrolled = await _service();
+      if (run != _run || !session.signedIn) return;
+      if (enrolled == true) {
+        _stepAside(session);
+        await refreshServiceMode();
+        return;
+      }
       final identity = await _identity(key);
       if (run != _run) return;
       final process = await _launch();
@@ -215,8 +358,16 @@ class LocalDevice extends ChangeNotifier {
         notifyListeners();
         return;
       }
+      // A server with a private CA needs the helper to trust it as well.
+      final ca = await session.caFor(origin);
+      if (run != _run || !session.signedIn) return;
       process.stdin.writeln(
-        jsonEncode({'op': 'start', 'server': origin, ...receipt}),
+        jsonEncode({
+          'op': 'start',
+          'server': origin,
+          if (ca != null) 'ca': utf8.decode(ca),
+          ...receipt,
+        }),
       );
       var restore = session._unattended != null;
       while (run == _run) {
@@ -435,7 +586,8 @@ class LocalDevice extends ChangeNotifier {
     _retry?.cancel();
     _ack?.cancel();
     _session = null;
-    _busy = _supportsModes = unattended = false;
+    _busy = _supportsModes = unattended = _served = false;
+    _mode = null;
     _pending?.complete(false);
     _pending = null;
     _targetUnattended = false;

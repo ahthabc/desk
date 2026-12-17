@@ -29,6 +29,13 @@ fn thread_desktop() -> Option<String> {
     desktop_name(desktop)
 }
 
+/// The name of the secure desktop this thread is attached to, for the service's audit
+/// of a session that enters it (secure desktop design 7). `Winlogon` unless another
+/// desktop, a screen saver for example, receives input.
+pub fn attached_secure() -> Option<String> {
+    ATTACHED.with(|attached| attached.borrow().as_ref().map(|(name, _)| name.clone()))
+}
+
 fn input_desktop() -> Option<String> {
     // Only the name is read. The input desktop is never switched or written to here.
     let desktop =

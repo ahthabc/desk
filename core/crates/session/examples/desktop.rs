@@ -96,6 +96,12 @@ struct Fake {
     ack: mpsc::UnboundedSender<(SessionEvent, i32)>,
 }
 impl Backend for Fake {
+    fn noted(&self, text: String) {
+        if text.starts_with("video ") {
+            eprintln!("{text}");
+        }
+    }
+
     fn signal(&self, status: Option<DeviceState>) {
         let mut s = self.state.lock().unwrap();
         if status == Some(DeviceState::Active) && !s.ready {

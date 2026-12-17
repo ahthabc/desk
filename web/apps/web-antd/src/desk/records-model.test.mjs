@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   actionLabel,
   canTerminate,
+  factLabel,
   identityId,
   identityOptions,
   reasonLabel,
@@ -80,4 +81,12 @@ test('中文审计名、状态、失败原因和原始快照可读，未知编�
   assert.equal(snapshot('null'), '—');
   assert.equal(snapshot('{"enabled":false}'), '{\n  "enabled": false\n}');
   assert.equal(snapshot('<label>'), '<label>');
+});
+
+test('安全桌面访问的审计名和会话事实的类型名可读，未知类型原样展示', () => {
+  assert.equal(actionLabel('device.secure_desktop'), '修改安全桌面访问');
+  assert.equal(factLabel('SECURE_DESKTOP_ENTERED'), '进入安全桌面');
+  assert.equal(factLabel('SECURE_DESKTOP_LEFT'), '离开安全桌面');
+  assert.equal(factLabel('LOGON'), '远控期间登录');
+  assert.equal(factLabel('FUTURE_FACT'), 'FUTURE_FACT');
 });

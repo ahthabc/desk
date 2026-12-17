@@ -1,6 +1,6 @@
 //! 长期设备信令。媒体任务独立维护授权截止时间，网络重试不能延长租期。
 use crate::{
-    Backend,
+    Backend, Fact,
     state::{Audit, Gate},
     stream,
 };
@@ -26,6 +26,8 @@ struct Active {
     lease: watch::Sender<Result<Instant, Reason>>,
     start: Instant,
     at_ms: i64,
+    /// The number of the last fact reported, see `SessionEvent::seq`.
+    seq: u32,
 }
 
 impl Active {
@@ -73,6 +75,20 @@ impl Active {
             at_ms: self
                 .at_ms
                 .saturating_add(when.saturating_duration_since(self.start).as_millis() as i64),
+            ..Default::default()
+        }
+    }
+    /// A fact the backend observed is the next numbered event of this session (design 7).
+    fn fact(&self, fact: Fact, seq: u32) -> SessionEvent {
+        SessionEvent {
+            session_id: self.id.clone(),
+            r#type: fact.kind as i32,
+            at_ms: self
+                .at_ms
+                .saturating_add(fact.at.saturating_duration_since(self.start).as_millis() as i64),
+            seq,
+            detail: fact.detail,
+            ..Default::default()
         }
     }
 }
@@ -134,11 +150,23 @@ impl<B: Backend + 'static> Runtime<B> {
         let initial = match self.device.verified_target(&req) {
             Ok(target) => {
                 // The signed permission reaches the local backend before it reserves anything.
-                self.backend.secure_grant(target.secure_desktop);
+                self.backend.verified_grant(&target);
                 self.backend.initial_desktop(&target.desktop_id).await
             }
             Err(reason) => Err(reason),
         };
+        self.backend.noted(match &initial {
+            Ok(_) => format!(
+                "session {}: desktop reserved after {} ms",
+                short(&id),
+                received.elapsed().as_millis()
+            ),
+            Err(reason) => format!(
+                "session {}: no desktop for the reservation, {} ms: {reason:?}",
+                short(&id),
+                received.elapsed().as_millis()
+            ),
+        });
         let desktop = || match (initial, self.backend.desktop()) {
             (Err(e), _) => Err(e),
             (Ok(a), Ok(b)) if a.worker != b.worker || a.session != b.session => {
@@ -187,20 +215,32 @@ impl<B: Backend + 'static> Runtime<B> {
                 let reason = e
                     .downcast_ref::<Rejected>()
                     .map_or(Reason::ConnectFailed, |r| r.0);
+                self.backend.noted(format!(
+                    "session {}: no channel to the controller, {} ms after its reservation: {reason:?}",
+                    short(&id),
+                    received.elapsed().as_millis()
+                ));
                 self.audit.push(failed(
                     id,
-                    at_ms.saturating_add(start.elapsed().as_millis() as i64),
+                    at_ms.saturating_add(start.duration_since(received).as_millis() as i64),
                     reason,
                 ));
                 return Ok(());
             }
         };
+        self.backend.noted(format!(
+            "session {}: channel to the controller {:?}, {} ms after its reservation",
+            short(&id),
+            link.path,
+            received.elapsed().as_millis()
+        ));
         let (lease, rx) = watch::channel(Ok(confirmed));
         let live = Active {
             id,
             lease,
             start,
             at_ms,
+            seq: 0,
         };
         self.audit.push(live.event(
             SessionEventType::Established,
@@ -224,11 +264,23 @@ impl<B: Backend + 'static> Runtime<B> {
         Ok(())
     }
 
+    /// The facts the backend raised reach the audit queue before the event that ends
+    /// their session (design 7).
+    fn drain(&mut self) {
+        collect(self.active.as_mut(), self.backend.facts(), &mut self.audit);
+    }
+
     fn finish(&mut self, ended: Option<Result<(Reason, Instant), tokio::task::JoinError>>) {
+        self.drain();
         if let Some(live) = self.active.take() {
             let (reason, when) = ended
                 .and_then(Result::ok)
                 .unwrap_or((Reason::LocalSessionChanged, Instant::now()));
+            self.backend.noted(format!(
+                "session {}: ended after {} ms: {reason:?}",
+                short(&live.id),
+                live.start.elapsed().as_millis()
+            ));
             self.device.end(reason);
             self.audit.push(live.event(
                 SessionEventType::Ended,
@@ -248,6 +300,7 @@ impl<B: Backend + 'static> Runtime<B> {
         reports.tick().await;
         let mut previous = None;
         loop {
+            self.drain();
             if let Some(event) = self.audit.next() {
                 wire.send(Body::SessionEvent(event)).await?;
             }
@@ -307,6 +360,28 @@ fn failed(id: String, at_ms: i64, reason: Reason) -> SessionEvent {
         r#type: SessionEventType::Failed as i32,
         reason: reason as i32,
         ..Default::default()
+    }
+}
+
+/// The first characters of a session's id: enough to find it in the server's records.
+fn short(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+/// The facts a backend raised become the session's next numbered events, in the order
+/// they happened. Without a running session there is nothing to report them for.
+fn collect(live: Option<&mut Active>, facts: impl IntoIterator<Item = Fact>, audit: &mut Audit) {
+    let Some(live) = live else {
+        return;
+    };
+    for fact in facts {
+        match live.seq.checked_add(1) {
+            Some(seq) => {
+                live.seq = seq;
+                audit.push(live.fact(fact, seq));
+            }
+            None => break,
+        }
     }
 }
 
@@ -380,6 +455,7 @@ mod tests {
             id: "s".into(),
             start,
             at_ms: 2000,
+            seq: 0,
             lease,
         };
         tokio::time::advance(Duration::from_secs(100)).await;
@@ -413,5 +489,91 @@ mod tests {
             reason: 0,
         });
         assert_eq!(*rx.borrow(), Err(Reason::Revoked));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn facts_are_numbered_and_ahead_of_the_event_that_ends_their_session() {
+        let start = Instant::now();
+        let (lease, _rx) = watch::channel(Ok(start));
+        let mut live = Active {
+            id: "s".into(),
+            start,
+            at_ms: 2000,
+            seq: 0,
+            lease,
+        };
+        let mut audit = Audit::default();
+        let fact = |kind: SessionEventType, detail: &str| Fact {
+            kind,
+            detail: detail.into(),
+            at: Instant::now(),
+        };
+        // No session runs: a fact is not kept for a later one.
+        collect(None, [fact(SessionEventType::Logon, "nobody")], &mut audit);
+        assert!(audit.next().is_none());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        collect(
+            Some(&mut live),
+            [
+                fact(SessionEventType::SecureDesktopEntered, "Winlogon"),
+                fact(SessionEventType::Logon, "alice"),
+            ],
+            &mut audit,
+        );
+        // The session ends a while after the facts happened.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        audit.push(live.event(
+            SessionEventType::Ended,
+            ConnectionPath::Unspecified,
+            Reason::Bye,
+            Instant::now(),
+        ));
+        let mut ack = SessionEventAck {
+            session_id: "s".into(),
+            ..Default::default()
+        };
+        let first = audit.next().unwrap();
+        assert_eq!(
+            (
+                first.r#type(),
+                first.seq,
+                first.at_ms,
+                first.detail.as_str()
+            ),
+            (SessionEventType::SecureDesktopEntered, 1, 3000, "Winlogon")
+        );
+        ack.r#type = first.r#type;
+        assert!(audit.ack(&ack).is_some());
+        let second = audit.next().unwrap();
+        assert_eq!(
+            (
+                second.r#type(),
+                second.seq,
+                second.at_ms,
+                second.detail.as_str()
+            ),
+            (SessionEventType::Logon, 2, 3000, "alice")
+        );
+        ack.r#type = second.r#type;
+        assert!(audit.ack(&ack).is_some());
+        let ended = audit.next().unwrap();
+        assert_eq!(
+            (ended.r#type(), ended.seq, ended.at_ms),
+            (SessionEventType::Ended, 0, 4000),
+            "lifecycle events stay unnumbered and come last"
+        );
+    }
+}
+
+#[cfg(test)]
+mod noted {
+    use super::*;
+
+    #[test]
+    fn a_session_is_named_by_the_first_characters_of_its_id_whatever_they_are() {
+        assert_eq!(short("1a2b3c4d-5e6f-4a7b"), "1a2b3c4d");
+        assert_eq!(short("1a2b"), "1a2b");
+        assert_eq!(short("会话"), "会话");
+        assert_eq!(short(""), "");
     }
 }

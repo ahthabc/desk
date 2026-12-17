@@ -1,20 +1,44 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:desk_app/desk_app.dart';
 import 'package:desk_app/desk_session.dart';
+import 'package:desk_app/login.dart' show serviceSection;
 import 'package:desk_app/remote.dart';
+import 'package:desk_app/server_trust.dart';
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import 'fixtures.dart';
-import 'remote_test.dart' show FakeRemote;
+import 'remote_test.dart' show FakeRemote, active;
 
 class _SelectingRemote extends FakeRemote {
   @override
   Future<void> start(String origin, IssueTicket issue) async {
     await issue('controller', '');
     await issue('controller', 'original');
+  }
+}
+
+class _HandoffRemote extends FakeRemote {
+  _HandoffRemote(this.publicKey) {
+    value = const RemoteInfo();
+  }
+
+  final String publicKey;
+  bool authorized = false;
+
+  @override
+  Future<void> start(String origin, IssueTicket issue) async {
+    final grant = await issue(publicKey, '');
+    authorized = grant.containsKey('ticket') && grant['error'] == null;
+    if (closed) return;
+    value = authorized
+        ? active
+        : RemoteInfo(phase: RemotePhase.ended, reason: grant['error'] ?? '');
   }
 }
 
@@ -212,6 +236,282 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  group('Windows console handoff', () {
+    const ended = RemoteInfo(
+      phase: RemotePhase.ended,
+      reason: 'LOCAL_SESSION_CHANGED',
+    );
+    Future<({List<_HandoffRemote> remotes, List<Map> requests})> switchConsole(
+      WidgetTester tester, {
+      Map<String, Object?> device = const {},
+      Map<String, Object?> desktop = const {},
+      bool replaceKey = false,
+      bool interacted = true,
+      bool paused = true,
+      bool resumed = false,
+      bool reuseSession = false,
+      int staleReads = 0,
+      bool changeCandidate = false,
+      Completer<void>? refresh,
+    }) async {
+      final remotes = <_HandoffRemote>[];
+      final requests = <Map>[];
+      var switched = false;
+      var refreshes = 0;
+      final account = session((r) async {
+        if (r.url.path == '/api/auth/login') return reply(tokens);
+        if (r.url.path == '/api/client/sessions') {
+          requests.add(payload(r));
+          return reply({
+            ...ticket,
+            'sessionId': (switched && !reuseSession ? '2' : '1') * 32,
+            'devicePublicKey': (switched && replaceKey ? 'f' : 'e') * 64,
+          });
+        }
+        expectSync(r.url.path, '/api/client/devices');
+        if (switched && refresh != null) await refresh.future;
+        final updated = switched && ++refreshes > staleReads;
+        final firstCandidate =
+            changeCandidate && updated && refreshes == staleReads + 1;
+        final id = !updated
+            ? 'a'
+            : firstCandidate
+            ? 'f'
+            : 'b';
+        return reply({
+          'items': [
+            {
+              ...mac,
+              'os': 'windows',
+              'windowsSecureDesktop': 'granted',
+              'windowsDesktopState': 'selectable',
+              'windowsLogonScreen': !updated,
+              'windowsDesktops': [
+                {
+                  'id': id * 32,
+                  'sessionNumber': updated ? 2 : 5,
+                  'transport': 'console',
+                  'logonScreen': !updated,
+                  'locked': firstCandidate,
+                  'canRequestSas': true,
+                  if (switched) ...desktop,
+                },
+              ],
+              if (switched) ...device,
+            },
+          ],
+          'total': 1,
+        });
+      });
+      await open(
+        tester,
+        account,
+        create: () {
+          remotes.add(_HandoffRemote((remotes.isEmpty ? 'c' : 'd') * 64));
+          return remotes.last;
+        },
+      );
+      await tester.tap(find.text('连接'));
+      await tester.pumpAndSettle();
+      expect(requests.single['desktopId'], 'a' * 32);
+      final original = remotes.single;
+      if (interacted) {
+        await tester.tap(find.byType(Texture));
+        await tester.pump();
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        expect(original.events, contains(('key', 40, true)));
+      }
+      if (paused) {
+        original.value = const RemoteInfo(
+          phase: RemotePhase.paused,
+          reason: 'DESKTOP_UNAVAILABLE',
+        );
+        await tester.pump();
+      }
+      if (resumed) {
+        original.value = active;
+        await tester.pump();
+        original.value = const RemoteInfo(
+          phase: RemotePhase.paused,
+          reason: 'DESKTOP_UNAVAILABLE',
+        );
+        await tester.pump();
+      }
+      switched = true;
+      original.value = ended;
+      await tester.pump();
+      return (remotes: remotes, requests: requests);
+    }
+
+    Future<void> waitForRecovery(WidgetTester tester) async {
+      for (var i = 0; i < 14; i++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
+    }
+
+    testWidgets('requests one fresh grant for the new console', (tester) async {
+      final (:remotes, :requests) = await switchConsole(tester);
+      await waitForRecovery(tester);
+      expect(remotes, hasLength(2));
+      expect(remotes.first.closed, isTrue);
+      expect(remotes.first.closeCount, 1);
+      expect(remotes.last.authorized, isTrue);
+      expect(requests, hasLength(2));
+      expect(requests.last['deviceId'], requests.first['deviceId']);
+      expect(requests.last['desktopId'], 'b' * 32);
+      expect(requests.last['controllerPubkey'], remotes.last.publicKey);
+      expect(requests.last['permission'], 'control');
+      expect(requests.last.containsKey('reconnectOf'), isFalse);
+      expect(find.text('本地控制台 · 会话 2'), findsOneWidget);
+      expect(find.byType(Texture), findsOneWidget);
+      remotes.last.value = ended;
+      await waitForRecovery(tester);
+      expect(requests, hasLength(2));
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('can recover when pause and end share a poll', (tester) async {
+      final (:remotes, :requests) = await switchConsole(tester, paused: false);
+      await waitForRecovery(tester);
+      expect(requests, hasLength(2));
+      expect(remotes.last.authorized, isTrue);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('does not follow a sign-in without remote interaction', (
+      tester,
+    ) async {
+      final (:remotes, :requests) = await switchConsole(
+        tester,
+        interacted: false,
+      );
+      await waitForRecovery(tester);
+      expect(requests, hasLength(1));
+      expect(remotes, hasLength(1));
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('waits for a stale sign-in listing to be replaced', (
+      tester,
+    ) async {
+      final (:remotes, :requests) = await switchConsole(tester, staleReads: 2);
+      expect(requests, hasLength(1));
+      expect(find.text('正在切换 Windows 桌面'), findsOneWidget);
+      await waitForRecovery(tester);
+      expect(remotes.last.authorized, isTrue);
+      expect(requests, hasLength(2));
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('a later user switch cannot follow an in-place resume', (
+      tester,
+    ) async {
+      final (:remotes, :requests) = await switchConsole(tester, resumed: true);
+      await waitForRecovery(tester);
+      expect(remotes, hasLength(1));
+      expect(requests, hasLength(1));
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('a second replacement during unlock cancels recovery', (
+      tester,
+    ) async {
+      final (:remotes, :requests) = await switchConsole(
+        tester,
+        changeCandidate: true,
+      );
+      await waitForRecovery(tester);
+      expect(remotes, hasLength(1));
+      expect(requests, hasLength(1));
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('does not accept the previous session ID', (tester) async {
+      final (:remotes, :requests) = await switchConsole(
+        tester,
+        reuseSession: true,
+      );
+      await waitForRecovery(tester);
+      expect(requests, hasLength(2));
+      expect(remotes.last.authorized, isFalse);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    for (final (name, device, desktop) in [
+      ('downgrade', {'permission': 'view'}, <String, Object?>{}),
+      (
+        'policy withdrawal',
+        {'windowsSecureDesktop': 'policy'},
+        <String, Object?>{},
+      ),
+      ('RDP', <String, Object?>{}, {'transport': 'rdp'}),
+      ('locked desktop', <String, Object?>{}, {'locked': true}),
+      ('same number', <String, Object?>{}, {'sessionNumber': 5}),
+      (
+        'multiple desktops',
+        {
+          'windowsDesktops': [
+            for (final number in [2, 3])
+              {
+                'id': '$number' * 32,
+                'sessionNumber': number,
+                'transport': 'console',
+                'locked': false,
+                'canRequestSas': true,
+              },
+          ],
+        },
+        <String, Object?>{},
+      ),
+    ]) {
+      testWidgets('refuses a new ticket after $name', (tester) async {
+        final (:remotes, :requests) = await switchConsole(
+          tester,
+          device: device,
+          desktop: desktop,
+        );
+        await waitForRecovery(tester);
+        expect(remotes.single.closed, isTrue);
+        expect(requests, hasLength(1));
+        expect(find.byType(Texture), findsNothing);
+        await tester.pumpWidget(const SizedBox());
+      });
+    }
+
+    testWidgets('never supplies a changed device key to the new transport', (
+      tester,
+    ) async {
+      final (:remotes, :requests) = await switchConsole(
+        tester,
+        replaceKey: true,
+      );
+      await waitForRecovery(tester);
+      expect(requests, hasLength(2));
+      expect(remotes.where((r) => r.authorized), [remotes.first]);
+      expect(find.byType(Texture), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('disconnect cancels an outstanding desktop refresh', (
+      tester,
+    ) async {
+      final refresh = Completer<void>();
+      final (:remotes, :requests) = await switchConsole(
+        tester,
+        refresh: refresh,
+      );
+      await tester.pump(const Duration(seconds: 1));
+      await tester.tap(find.text('断开'));
+      await tester.pump();
+      refresh.complete();
+      await waitForRecovery(tester);
+      expect(remotes.single.closed, isTrue);
+      expect(requests, hasLength(1));
+      expect(find.text('连接'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+  });
+
   testWidgets('the logon screen can be chosen like any other desktop', (
     tester,
   ) async {
@@ -261,6 +561,248 @@ void main() {
     expect(requests.first['desktopId'], 'c' * 32);
     await tester.pumpWidget(const SizedBox());
   });
+
+  Map<String, Object?> unlockableConsole() => {
+    'id': 'a' * 32,
+    'sessionNumber': 1,
+    'transport': 'console',
+    'locked': true,
+    // The server sets it only when the tickets it signs carry the permission.
+    'canRequestSas': true,
+  };
+
+  testWidgets('a locked console the device can unlock is a desktop to choose', (
+    tester,
+  ) async {
+    final requests = <Map>[];
+    final account = session((r) async {
+      if (r.url.path == '/api/auth/login') return reply(tokens);
+      if (r.url.path == '/api/client/sessions') {
+        requests.add(payload(r));
+        return reply(ticket);
+      }
+      return reply({
+        'items': [
+          {
+            ...mac,
+            'os': 'windows',
+            'windowsDesktops': [
+              unlockableConsole(),
+              {
+                'id': 'b' * 32,
+                'sessionNumber': 4,
+                'transport': 'rdp',
+                'locked': false,
+              },
+            ],
+          },
+        ],
+        'total': 1,
+      });
+    });
+    await open(tester, account, create: _SelectingRemote.new);
+    await tester.tap(find.text('连接'));
+    await tester.pumpAndSettle();
+    // The lock is no reason to wait: the device serves it through its secure worker.
+    expect(find.text('选择 Windows 桌面'), findsOneWidget);
+    expect(find.textContaining('Windows 已锁定'), findsNothing);
+    final row = find.widgetWithText(ListTile, '本地控制台 · 会话 1');
+    expect(
+      find.descendant(of: row, matching: find.byIcon(Icons.lock_outline)),
+      findsOneWidget,
+    );
+    expect(find.text('已锁屏 · 可远程解锁'), findsOneWidget);
+    await tester.tap(row);
+    await tester.pumpAndSettle();
+    expect(requests.first['desktopId'], 'a' * 32);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+    'a sole locked console with the permission connects from the list',
+    (tester) async {
+      final requests = <Map>[];
+      final account = session((r) async {
+        if (r.url.path == '/api/auth/login') return reply(tokens);
+        if (r.url.path == '/api/client/sessions') {
+          requests.add(payload(r));
+          return reply(ticket);
+        }
+        return reply({
+          'items': [
+            {
+              ...mac,
+              'os': 'windows',
+              'windowsDesktops': [unlockableConsole()],
+            },
+          ],
+          'total': 1,
+        });
+      });
+      await open(tester, account, create: _SelectingRemote.new);
+      // The list names the lock, and that the remote can open it, instead of
+      // promising a desktop that is not there.
+      expect(find.text('Windows · 已锁屏 · 可远程解锁'), findsOneWidget);
+      await tester.tap(find.text('连接'));
+      await tester.pumpAndSettle();
+      expect(find.text('等待 Windows 桌面'), findsNothing);
+      expect(requests.first['desktopId'], 'a' * 32);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets('a locked console says which key is missing', (tester) async {
+    final account = session((r) async {
+      if (r.url.path == '/api/auth/login') return reply(tokens);
+      if (r.url.path != '/api/client/devices') fail('unexpected session');
+      return reply({
+        'items': [
+          {
+            ...mac,
+            'os': 'windows',
+            // The administrator has not enabled the device for secure desktops.
+            'windowsSecureDesktop': 'policy',
+            'windowsDesktops': [
+              {
+                'id': 'e' * 32,
+                'sessionNumber': 1,
+                'transport': 'console',
+                'locked': true,
+              },
+            ],
+          },
+        ],
+        'total': 1,
+      });
+    });
+    await open(tester, account);
+    expect(find.text('Windows · 已锁屏 · 管理员未开启安全桌面访问'), findsOneWidget);
+    await tester.tap(find.text('连接'));
+    await tester.pumpAndSettle();
+    expect(find.text('等待 Windows 桌面'), findsOneWidget);
+    expect(
+      find.text('Windows 已锁定，管理员未开启安全桌面访问，无法远程解锁。请在被控电脑上解锁。'),
+      findsOneWidget,
+    );
+    expect(find.text('已锁屏 · 管理员未开启安全桌面访问'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+    'an older device program is named when it reports no desktop at all',
+    (tester) async {
+      // It cannot report the sign-in screen, so the server sees no desktop.
+      // All the server can add is that the program cannot do secure desktops.
+      final account = session((r) async {
+        if (r.url.path == '/api/auth/login') return reply(tokens);
+        if (r.url.path != '/api/client/devices') fail('unexpected session');
+        return reply({
+          'items': [
+            {
+              ...mac,
+              'os': 'windows',
+              'windowsDesktopState': 'inactive',
+              'windowsSecureDesktop': 'device',
+            },
+          ],
+          'total': 1,
+        });
+      });
+      await open(tester, account);
+      await tester.tap(find.text('连接'));
+      await tester.pumpAndSettle();
+      expect(find.text('等待 Windows 桌面'), findsOneWidget);
+      expect(
+        find.text(
+          '设备在线，Desk 未检测到活动桌面。请在被控电脑上登录或解锁 Windows。若 RDP 已断开，请重新连接并保持会话。'
+          '被控端的 Desk 版本不支持安全桌面访问，停在登录界面时这里只会显示无活动桌面。升级被控端后才能在登录界面和锁屏上远控。',
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets("a client's own device says what it needs, not that it is old", (
+    tester,
+  ) async {
+    // Enrolled through the approval flow, it reads like a service in the list.
+    // Only the server knows that the program online is Desk's own local device,
+    // which never serves a sign-in screen, however new it is.
+    final account = session((r) async {
+      if (r.url.path == '/api/auth/login') return reply(tokens);
+      if (r.url.path != '/api/client/devices') fail('unexpected session');
+      return reply({
+        'items': [
+          {
+            ...mac,
+            'os': 'windows',
+            'windowsDesktopState': 'inactive',
+            'windowsSecureDesktop': 'device',
+            'desktopClient': true,
+          },
+        ],
+        'total': 1,
+      });
+    });
+    await open(tester, account);
+    await tester.tap(find.text('连接'));
+    await tester.pumpAndSettle();
+    expect(find.text('等待 Windows 桌面'), findsOneWidget);
+    expect(
+      find.text(
+        '这是 Desk 客户端的本机设备，不是系统服务：只有那台电脑上有人登录、Desk 保持运行并开启「允许远程控制」，且远程桌面保持连接时才能连接。'
+        '要在没人登录或锁屏时连接，请用安装包为那台电脑的系统服务入网。',
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('版本不支持'), findsNothing);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+    'a sign-in screen without the permission is not a device without a desktop',
+    (tester) async {
+      // The device reports its logon screen even to an account without the permission.
+      var logonScreen = false;
+      final account = session((r) async {
+        if (r.url.path == '/api/auth/login') return reply(tokens);
+        if (r.url.path != '/api/client/devices') fail('unexpected session');
+        return reply({
+          'items': [
+            {
+              ...mac,
+              'os': 'windows',
+              'permission': 'view',
+              'windowsDesktopState': 'inactive',
+              'windowsSecureDesktop': 'view',
+              'windowsLogonScreen': logonScreen,
+            },
+          ],
+          'total': 1,
+        });
+      });
+      await open(tester, account);
+      expect(find.text('Windows · 无活动会话'), findsOneWidget);
+      logonScreen = true;
+      await tester.tap(find.text('连接'));
+      await tester.pumpAndSettle();
+      expect(find.text('等待 Windows 桌面'), findsOneWidget);
+      expect(
+        find.text('Windows 停在登录界面，没有用户登录。需要完全控制权限，无法远程登录。请在被控电脑上登录。'),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 
   testWidgets(
     'inactive Windows waits for a usable desktop before issuing a new ticket',
@@ -614,6 +1156,43 @@ void main() {
     expect(find.text('登录'), findsOneWidget);
     expect(account.signedIn, isFalse);
   });
+
+  testWidgets('连接设置 is one step from a signed-in account too', (tester) async {
+    // The system service is enrolled from there. It must not take a sign-out.
+    final asked = <String?>[];
+    serviceSection = (server, ca) {
+      asked.add(server);
+      return const Text('the device service');
+    };
+    addTearDown(() => serviceSection = null);
+    final account = session(
+      (r) async => switch (r.url.path) {
+        '/api/auth/login' => reply(tokens),
+        '/api/client/devices' => reply({'items': <Object?>[], 'total': 0}),
+        _ => fail(r.url.path),
+      },
+    );
+    await open(tester, account);
+    await tester.tap(find.text('设置'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('连接设置'));
+    await tester.pumpAndSettle();
+    expect(find.text('保存并关闭'), findsOneWidget);
+    expect(find.text('the device service'), findsOneWidget);
+    expect(asked, isNotEmpty);
+    // Closed with the same address: the account stays, nothing is switched.
+    await tester.tap(find.text('保存并关闭'));
+    await tester.pumpAndSettle();
+    expect(find.text('连接设置'), findsOneWidget);
+    expect(account.signedIn, isTrue);
+    expect(
+      tester
+          .widget<FilledButton>(find.widgetWithText(FilledButton, '保存并切换'))
+          .onPressed,
+      isNull,
+    );
+    await tester.pumpWidget(const SizedBox());
+  });
   testWidgets('compact desktop can connect and disconnect to return to list', (
     tester,
   ) async {
@@ -684,4 +1263,114 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  // The settings need no account. What they decide is where the form signs
+  // in and which CA it trusts on the way there.
+  Future<DeskSession> form(
+    WidgetTester tester, {
+    Map<String, String> saved = const {},
+  }) async {
+    FlutterSecureStorage.setMockInitialValues(saved);
+    final account = session(
+      (r) async => fail('nothing is sent before sign-in'),
+    );
+    tester.view.physicalSize = const Size(1400, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      DeskApp(account: account, createRemote: FakeRemote.new),
+    );
+    await tester.pumpAndSettle();
+    addTearDown(account.dispose);
+    return account;
+  }
+
+  testWidgets('连接设置 opens on the empty form, before any sign-in', (
+    tester,
+  ) async {
+    final built = <String?>[];
+    serviceSection = (server, ca) {
+      built.add(server);
+      return const Text('the device service');
+    };
+    addTearDown(() => serviceSection = null);
+    await form(tester);
+    expect(find.text('连接设置'), findsOneWidget);
+    expect(find.text('已信任自定义 CA 证书'), findsNothing);
+    expect(find.text('更改'), findsNothing);
+
+    await tester.tap(find.text('连接设置'));
+    await tester.pumpAndSettle();
+    expect(find.text('保存并关闭'), findsOneWidget);
+    expect(
+      find.text('请先填写 HTTPS 服务器地址，例如 https://desk.example.com:8443'),
+      findsOneWidget,
+    );
+    expect(find.text('the device service'), findsOneWidget);
+    expect(built.last, isNull);
+
+    // The address typed here becomes the form's address.
+    final field = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byWidgetPredicate(
+        (widget) =>
+            widget is TextField &&
+            widget.decoration?.hintText == 'https://desk.example.com:8443',
+      ),
+    );
+    await tester.enterText(field, origin);
+    await tester.pumpAndSettle();
+    expect(built.last, origin);
+    await tester.tap(find.text('保存并关闭'));
+    await tester.pumpAndSettle();
+    expect(find.text('保存并关闭'), findsNothing);
+    expect(find.text('the device service'), findsNothing);
+    expect(
+      tester.widget<TextField>(find.byType(TextField).first).controller!.text,
+      origin,
+    );
+    // An address alone trusts nobody but the system.
+    expect(find.text('已信任自定义 CA 证书'), findsNothing);
+  });
+
+  testWidgets('a CA chosen for the server is named under its address, only', (
+    tester,
+  ) async {
+    const pem =
+        '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n';
+    await form(
+      tester,
+      saved: {
+        // Signed out last time on this server.
+        ServerTrust.standardProfile: jsonEncode({'origin': origin}),
+        '${ServerTrust.standardProfile}.trust': jsonEncode({
+          origin: {'ca': base64Encode(utf8.encode(pem)), 'name': 'ca.pem'},
+        }),
+      },
+    );
+    expect(find.text('已信任自定义 CA 证书'), findsOneWidget);
+
+    // The CA belongs to the address; another address shows nothing.
+    final field = find.byType(TextField).first;
+    await tester.enterText(field, 'https://other.example:8443');
+    await tester.pumpAndSettle();
+    expect(find.text('已信任自定义 CA 证书'), findsNothing);
+    expect(find.text('更改'), findsNothing);
+    await tester.enterText(field, origin);
+    await tester.pumpAndSettle();
+    expect(find.text('已信任自定义 CA 证书'), findsOneWidget);
+
+    // 更换 opens the CA's own page; clearing it there clears it here.
+    await tester.tap(find.text('更改'));
+    await tester.pumpAndSettle();
+    expect(find.text('ca.pem'), findsOneWidget);
+    await tester.tap(find.text('清除'));
+    await tester.pumpAndSettle();
+    expect(find.text('ca.pem'), findsNothing);
+    await tester.tap(find.text('保存并关闭'));
+    await tester.pumpAndSettle();
+    expect(find.text('已信任自定义 CA 证书'), findsNothing);
+    expect(find.text('更改'), findsNothing);
+    expect(await ServerTrust.standardCa(origin), isNull);
+  });
 }

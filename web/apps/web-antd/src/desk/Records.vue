@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, shallowRef } from 'vue';
+import { computed, onMounted, reactive, ref, shallowRef, watch } from 'vue';
 import {
   Alert,
   AutoComplete,
@@ -23,6 +23,7 @@ import {
   actionLabel,
   actionOptions,
   canTerminate,
+  factLabel,
   identityId,
   identityOptions,
   reasonLabel,
@@ -33,6 +34,7 @@ import {
   type RecordFilters,
   type RecordKind,
   type Session,
+  type SessionFact,
 } from './records-model';
 
 const props = defineProps<{ kind: RecordKind }>();
@@ -158,6 +160,22 @@ onMounted(() => {
 });
 
 const detail = shallowRef<Row>();
+// 只有票据带安全桌面许可的会话才有这些事件，按被控端报告的次序显示。
+const events = shallowRef<SessionFact[]>([]);
+const eventsError = ref('');
+let eventRequest = 0;
+watch(detail, async (row) => {
+  const request = ++eventRequest;
+  events.value = [];
+  eventsError.value = '';
+  if (!row || !('state' in row) || !row.secureDesktop) return;
+  try {
+    const result = await api<SessionFact[]>(`/admin/sessions/${row.id}/events`);
+    if (request === eventRequest) events.value = result;
+  } catch (err) {
+    if (request === eventRequest) eventsError.value = (err as Error).message;
+  }
+});
 const selected = shallowRef<Session>();
 const saving = ref(false);
 async function terminate() {
@@ -274,9 +292,10 @@ async function terminate() {
           <template v-else-if="column.key === 'device'">{{
             record.deviceName || record.deviceId
           }}</template>
-          <template v-else-if="column.key === 'permission'">{{
-            record.permission === 'control' ? '控制' : '查看'
-          }}</template>
+          <template v-else-if="column.key === 'permission'">
+            {{ record.permission === 'control' ? '控制' : '查看' }}
+            <Tag v-if="record.secureDesktop" color="purple">安全桌面</Tag>
+          </template>
           <template v-else-if="column.key === 'path'">{{ pathLabel(record.path) }}</template>
           <template v-else-if="column.key === 'state'">
             <Tag :color="colors[record.state]">{{ stateLabel(record.state) }}</Tag>
@@ -334,6 +353,9 @@ async function terminate() {
         <DescriptionsItem label="权限">{{
           detail.permission === 'control' ? '控制' : '查看'
         }}</DescriptionsItem>
+        <DescriptionsItem v-if="detail.secureDesktop" label="安全桌面">
+          票据带许可，可进入 Windows 登录界面、锁屏和 UAC 提示
+        </DescriptionsItem>
         <DescriptionsItem label="主控端 IP">{{ detail.controllerIp }}</DescriptionsItem>
         <DescriptionsItem label="连接方式">{{ pathLabel(detail.path) }}</DescriptionsItem>
         <DescriptionsItem v-if="detail.relayAddr" label="分配的中继">{{
@@ -378,6 +400,18 @@ async function terminate() {
         </DescriptionsItem>
       </template>
     </Descriptions>
+    <template v-if="'state' in detail && detail.secureDesktop">
+      <h3 class="events-title">安全桌面事件</h3>
+      <Alert v-if="eventsError" type="error" show-icon :message="eventsError" />
+      <ol v-else-if="events.length" class="events">
+        <li v-for="fact in events" :key="fact.seq">
+          <time class="muted">{{ formatTime(fact.atMs) }}</time>
+          <strong>{{ factLabel(fact.type) }}</strong>
+          <span class="muted">{{ fact.detail || '—' }}</span>
+        </li>
+      </ol>
+      <p v-else class="muted">该会话没有进入过安全桌面。</p>
+    </template>
   </Modal>
 
   <Modal
@@ -437,5 +471,24 @@ pre {
 }
 strong {
   overflow-wrap: anywhere;
+}
+.events-title {
+  margin: 16px 0 8px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.events {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+}
+.events time {
+  margin-right: 12px;
+}
+.events strong {
+  margin-right: 8px;
 }
 </style>

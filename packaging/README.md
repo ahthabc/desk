@@ -38,6 +38,8 @@ python packaging/package.py windows --development --version 0.1.0 `
 - 在原生 Windows 上使用 WiX 5 和同版本 Util 扩展。例如在已装 .NET SDK 的构建机上执行 `dotnet tool install --global wix --version 5.0.2` 和 `wix extension add -g WixToolset.Util.wixext/5.0.2`。请用与该 WiX 工具兼容的 .NET 运行时。WiX 的[目录校验](https://github.com/wixtoolset/wix/blob/v5.0.2/src/wix/WixToolset.Core/ExtensibilityServices/BundleValidator.cs#L145-L162)使用 Windows 盘符，在 Unix 上会报 WIX0389。
 - 目录包含 `desk-app.exe`、`desk_ffi.dll`、Flutter 运行库、插件和 data。agent 与 FFI 使用静态 libvpx。部署前检查目标系统具备对应架构的 Microsoft Visual C++ 运行库。支持 x64 和 ARM64，MSI 版本三个字段上限依次为 255、255、65535。
 - MSI 将文件安装到 Program Files 下的 Desk 目录，创建开始菜单入口，注册自动启动、故障后重启的 `DeskAgent` 系统服务。服务按入网状态启动 worker。升级时暂停并重新安装服务，卸载时删除服务。
+- 入网不用命令行。客户端登录页的[连接设置](../app/README.md#连接设置)里有「本机设备服务」一节，提供「入网」「查看状态」和「退网」。每次操作先经 Windows 管理员确认，随后弹出的窗口列出服务器地址和 CA 证书的 SHA-256，按 `Y` 才执行（只按回车等于取消）。结果和失败原因直接显示在客户端里，不用去翻那个窗口。便携版没有系统服务，不显示这些按钮。
+- 新包总是替换已安装的 Desk，同版本的开发包也一样，并排安装留下的多条旧记录会一并清掉。升级前先从托盘退出 Desk。此前同版本的包是并排安装的，Windows Installer 会保留版本号相同的 `desk-app.exe`，于是新的 `app.so` 配着没有注册新插件的旧外壳；装上带本条的包即可修复。
 - 发布机在 PATH 准备 Windows SDK 的 `signtool`，在当前用户的个人证书存储中预配企业代码签名证书。将 `DESK_CERT_SHA1` 设为无空格的 40 位证书指纹，`DESK_TIMESTAMP_URL` 设为企业许可的 HTTPS RFC 3161 时间戳地址。`--release` 先对全部 EXE、DLL 使用 SHA-256 签名及验签，生成并解包核对 MSI 后再签署和验证 MSI。
 
 ### Linux
@@ -55,6 +57,6 @@ python packaging/package.py windows --development --version 0.1.0 `
 在获准的测试机上另外验收以下行为。
 
 1. 全新安装后以管理员身份运行 `desk-agent status`。macOS 使用 `/Applications/desk-app.app/Contents/Helpers/desk-agent`，Windows 使用 `%ProgramFiles%\Desk\desk-agent.exe`。应显示未入网、离线；服务不连接服务器，macOS 不弹出录屏或辅助功能授权。只做主控时无需入网。
-2. 登录客户端，核对本机 ID 与后台一致、默认关闭远控且显示在线。审批并授权后开启远控，检查本地确认、系统权限和关闭开关后的会话终止。退出登录应下线。仅需要独立系统服务时另行执行 `desk-agent enroll --server https://HOST` 并完成审批。`desk-agent status` 查询该系统服务，不代表登录用户的设备状态。
+2. 登录客户端，核对本机 ID 与后台一致、默认关闭远控且显示在线。审批并授权后开启远控，检查本地确认、系统权限和关闭开关后的会话终止。退出登录应下线。需要独立系统服务时，Windows 在客户端登录页的「连接设置」里点「入网」，macOS 和 Linux 以管理员身份执行 `desk-agent enroll --server https://HOST`，两者都要完成审批。`desk-agent status` 查询该系统服务，不代表登录用户的设备状态。
 3. 验证服务崩溃重启、系统重启、版本升级与移除。macOS 额外用两版同一签名身份的已公证安装包验证升级后系统授权仍然有效。开发包无法证明权限保留。
 4. 对外分发前核对公司证书、产品许可、第三方许可文本和实际随包分发的 libvpx 等依赖。

@@ -2,7 +2,11 @@
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
   <Package Name="Desk" Manufacturer="Desk" Version="$(var.Version)"
            Scope="perMachine" UpgradeCode="F03D3C59-7CFC-4D77-A7A0-23EF066A70EF">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of Desk is installed." />
+    <!-- A package replaces what is installed even at its own version. Beside an
+         older installation, Windows Installer keeps a versioned file of equal
+         version, and desk-app.exe registers the plugins of its build. -->
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Desk is installed."
+                  AllowSameVersionUpgrades="yes" />
     <MediaTemplate EmbedCab="yes" />
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Desk" />

@@ -14,8 +14,19 @@ enum RemoteMode {
 
   static RemoteMode of(LocalDevice device) {
     if (device.unattended) return unattended;
+    if (device.served) return assistance;
     return device.allowed ? assistance : off;
   }
+
+  static String labelOf(LocalDevice device) => !device.served
+      ? of(device).label
+      : switch (device.serviceMode) {
+          ServiceMode.assistance => assistance.label,
+          ServiceMode.unattended => unattended.label,
+          ServiceMode.limited => '无人值守（限原账号接续）',
+          ServiceMode.other => '其他 Windows 用户已设置',
+          null => '待核实',
+        };
 }
 
 class RemoteModeDialog extends StatefulWidget {
@@ -27,13 +38,29 @@ class RemoteModeDialog extends StatefulWidget {
 }
 
 class _RemoteModeDialogState extends State<RemoteModeDialog> {
-  late RemoteMode _mode = RemoteMode.of(widget.device);
+  late final _service = widget.device.served;
+  late final _original = widget.device.serviceMode;
+  late RemoteMode? _selection = _original == ServiceMode.limited
+      ? null
+      : RemoteMode.of(widget.device);
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: widget.device,
     builder: (context, _) {
       final device = widget.device;
+      if (_service != device.served || _original != device.serviceMode) {
+        return AlertDialog(
+          title: const Text('本机远控模式已变化'),
+          content: const Text('请重新打开设置并核对当前模式。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('关闭'),
+            ),
+          ],
+        );
+      }
       final user = device.connectedUsername;
       if (user != null) {
         return AlertDialog(
@@ -56,12 +83,14 @@ class _RemoteModeDialogState extends State<RemoteModeDialog> {
           ],
         );
       }
-      final ready = device.online && device.state == 'active';
-      final unattended = _mode == RemoteMode.unattended;
+      final ready = _service || (device.online && device.state == 'active');
+      final unattended = _selection == RemoteMode.unattended;
+      final limited = _original == ServiceMode.limited;
       final canSave =
           device.canToggle &&
+          _selection != null &&
           (!unattended || ready) &&
-          RemoteMode.of(device) != _mode;
+          (limited || RemoteMode.of(device) != _selection);
       return AlertDialog(
         scrollable: true,
         insetPadding: const EdgeInsets.all(16),
@@ -75,26 +104,38 @@ class _RemoteModeDialogState extends State<RemoteModeDialog> {
                 spacing: 8,
                 children: [
                   for (final mode in RemoteMode.values)
-                    ChoiceChip(
-                      label: Text(mode.label),
-                      selected: mode == _mode,
-                      onSelected: (selected) {
-                        if (!selected) return;
-                        setState(() => _mode = mode);
-                      },
-                    ),
+                    if (!_service || mode != RemoteMode.off)
+                      ChoiceChip(
+                        label: Text(mode.label),
+                        selected: mode == _selection,
+                        onSelected: (selected) {
+                          if (!selected) return;
+                          setState(() => _selection = mode);
+                        },
+                      ),
                 ],
               ),
               const SizedBox(height: 14),
               if (defaultTargetPlatform == TargetPlatform.windows &&
-                  _mode != RemoteMode.off)
+                  _selection != RemoteMode.off)
                 const Text(
                   '完全控制会话结束时，Desk 会请求 Windows 锁定本机。仅查看不会触发锁屏。',
                   style: TextStyle(color: muted, fontSize: 13),
                 ),
-              if (!unattended)
+              if (_service) ...[
+                if (limited)
+                  const Notice('当前仅允许原指定账号在登录后自动接续。选择远程协助可撤销，开启无人值守将替换原范围。'),
+                if (unattended) ...[
+                  const Notice(
+                    '后台授予完全控制和安全桌面权限的账号（含今后新增的账号）可直接控制当前 Windows 用户的本地控制台，登录换号后可自动接续，无需本机再次确认。',
+                  ),
+                  const SizedBox(height: 12),
+                  const Text('请先结束当前远程连接。此设置由系统服务保存，退网后清除，不适用于 RDP 桌面。'),
+                ] else if (_selection == RemoteMode.assistance)
+                  const Text('关闭此用户的无人值守。新的用户桌面连接需要本机确认，系统服务和后台安全桌面权限保持不变。'),
+              ] else if (!unattended)
                 Text(
-                  _mode == RemoteMode.off
+                  _selection == RemoteMode.off
                       ? '禁止远程连接并停用无人值守。本机仍保持在线。'
                       : '每次连接都需要在本机确认。重启客户端后关闭远控。',
                 )
@@ -118,10 +159,12 @@ class _RemoteModeDialogState extends State<RemoteModeDialog> {
           FilledButton(
             onPressed: canSave
                 ? () {
-                    if (unattended) {
+                    if (_service) {
+                      device.setServiceUnattended(unattended);
+                    } else if (unattended) {
                       device.setUnattended();
                     } else {
-                      device.allow(_mode == RemoteMode.assistance);
+                      device.allow(_selection == RemoteMode.assistance);
                     }
                     Navigator.pop(context);
                   }

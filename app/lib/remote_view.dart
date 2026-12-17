@@ -52,6 +52,8 @@ class RemoteView extends StatefulWidget {
     required this.onExit,
     this.onReselect,
     this.onWindowsLogin,
+    this.onConsoleChange,
+    this.afterLogon = false,
   });
   final Device device;
   final WindowsDesktop? desktop;
@@ -62,6 +64,8 @@ class RemoteView extends StatefulWidget {
   final VoidCallback onExit;
   final VoidCallback? onReselect;
   final VoidCallback? onWindowsLogin;
+  final Future<bool> Function(bool Function() active)? onConsoleChange;
+  final bool afterLogon;
   @override
   State<RemoteView> createState() => _RemoteViewState();
 }
@@ -80,6 +84,9 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
   Offset _wheelRemainder = Offset.zero;
   Future<void>? _closing;
   bool _leaving = false;
+  Stopwatch? _logonInteraction;
+  bool _changingConsole = false;
+  bool _initialScreen = true;
 
   bool get _visible =>
       _info.phase == RemotePhase.active &&
@@ -121,13 +128,68 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
   void _changed() {
     final wasEnabled = _enabled;
     final previousGeneration = _info.generation;
-    setState(() => _info = widget.remote.value);
+    final next = widget.remote.value;
+    // Only the original sign-in screen can initiate this one-time request.
+    // A later lock, UAC prompt or user switch must not start a new connection.
+    if (next.phase == RemotePhase.reconnecting ||
+        (_info.phase == RemotePhase.paused &&
+            next.phase != RemotePhase.paused &&
+            next.phase != RemotePhase.ended) ||
+        (_info.phase == RemotePhase.active &&
+            (next.phase == RemotePhase.waiting ||
+                (next.phase == RemotePhase.active &&
+                    previousGeneration != next.generation)))) {
+      _initialScreen = false;
+    }
+    final change = widget.onConsoleChange;
+    final recover =
+        change != null &&
+        _initialScreen &&
+        _logonInteraction != null &&
+        _logonInteraction!.elapsed < const Duration(seconds: 15) &&
+        !_leaving &&
+        _foreground &&
+        // The native session can pause and end between two UI polls.
+        (_info.phase == RemotePhase.active ||
+            (_info.phase == RemotePhase.paused &&
+                _info.reason == 'DESKTOP_UNAVAILABLE')) &&
+        next.phase == RemotePhase.ended &&
+        next.reason == 'LOCAL_SESSION_CHANGED';
+    setState(() {
+      _changingConsole = recover;
+      _info = recover
+          ? const RemoteInfo(phase: RemotePhase.reconnecting)
+          : next;
+    });
     _syncKeyboard();
     // Polling can observe two active frames on either side of a pause.
     if (wasEnabled && (!_enabled || previousGeneration != _info.generation)) {
       _release();
     }
-    if (_info.phase == RemotePhase.ended) unawaited(_close());
+    if (recover) {
+      unawaited(_changeConsole(change, next));
+    } else if (_info.phase == RemotePhase.ended) {
+      unawaited(_close());
+    }
+  }
+
+  Future<void> _changeConsole(
+    Future<bool> Function(bool Function() active) change,
+    RemoteInfo ended,
+  ) async {
+    try {
+      await _close();
+      bool active() => mounted && !_leaving && _foreground;
+      if (active() && await change(active)) return;
+    } on DeskError {
+      // Keep manual recovery available if refreshing the inventory failed.
+    }
+    if (mounted && !_leaving) {
+      setState(() {
+        _changingConsole = false;
+        _info = ended;
+      });
+    }
   }
 
   void _release() {
@@ -136,6 +198,13 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     _keys.clear();
     _wheelRemainder = Offset.zero;
     if (widget.device.control && _closing == null) widget.remote.focusLost();
+  }
+
+  // Recency only limits when to refresh the inventory. It proves no identity.
+  void _interacted() {
+    if (widget.onConsoleChange != null && _initialScreen) {
+      (_logonInteraction ??= Stopwatch()..start()).reset();
+    }
   }
 
   // Only the focused video surface owns physical keys. Text fields and
@@ -166,6 +235,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
 
   @override
   Future<AppExitResponse> didRequestAppExit() async {
+    _leaving = true;
     await _close();
     return AppExitResponse.exit;
   }
@@ -207,6 +277,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     // A held key can still generate repeat events after a pause or blur.
     // Only forward repeats and releases for presses in the current desktop.
     if (event is KeyDownEvent && !event.synthesized) {
+      _interacted();
       _keys.add(hid);
     } else if (!_keys.contains(hid)) {
       return KeyEventResult.handled;
@@ -220,6 +291,7 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
     if (!_enabled) return;
     if (event is PointerDownEvent) {
       if (_pressedPointer != null) return;
+      _interacted();
       _pressedPointer = event.pointer;
       _focus.requestFocus();
     } else if (event is! PointerHoverEvent &&
@@ -398,6 +470,10 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
         '正在准备远程桌面',
       ),
       RemotePhase.connecting => ('正在建立连接', '正在验证授权并连接远端设备'),
+      RemotePhase.waiting when widget.afterLogon => (
+        '等待用户桌面',
+        '正在核对无人值守设置和后台权限。验证通过后将自动进入用户桌面。',
+      ),
       RemotePhase.waiting => ('等待远端画面', '如远端出现连接请求，请在设备上确认'),
       RemotePhase.active => ('正在接收画面', '等待远端发送第一帧'),
       RemotePhase.paused
@@ -407,6 +483,10 @@ class _RemoteViewState extends State<RemoteView> with WidgetsBindingObserver {
       RemotePhase.paused => (
         '画面已暂停',
         _explain(_info.reason.isEmpty ? 'DESKTOP_UNAVAILABLE' : _info.reason),
+      ),
+      RemotePhase.reconnecting when _changingConsole => (
+        '正在切换 Windows 桌面',
+        '正在刷新控制台并重新验证设备身份和访问权限',
       ),
       RemotePhase.reconnecting => ('正在重新连接', '网络中断，正在尝试恢复会话'),
       RemotePhase.ended when rdpEnded => (

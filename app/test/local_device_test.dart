@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:desk_app/desk_app.dart';
 import 'package:desk_app/desk_session.dart';
 import 'package:desk_app/local_device_card.dart';
+import 'package:desk_app/server_trust.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -110,7 +111,11 @@ void main() {
   late DeskSession account;
   late List<_Agent> helpers;
 
-  void install(MockClientHandler handle) {
+  void install(
+    MockClientHandler handle, {
+    Future<bool?> Function()? service,
+    Future<ProcessResult> Function(String)? serviceMode,
+  }) {
     helpers = [];
     local = LocalDevice(
       launch: () async {
@@ -118,6 +123,8 @@ void main() {
         helpers.add(agent);
         return agent;
       },
+      service: service,
+      serviceMode: serviceMode,
     );
     account = DeskSession(localDevice: local, client: MockClient(handle));
     addTearDown(account.dispose);
@@ -587,4 +594,271 @@ void main() {
       expect(helpers.last.commands.last['op'], 'stop');
     },
   );
+
+  // What the helper is told when it starts: the server, and the CA chosen for
+  // that server and no other.
+  void signIn() => install(
+    (r) async => switch (r.url.path) {
+      '/api/auth/login' => reply(tokens),
+      '/api/client/register-device' => reply({..._receipt, 'state': 'active'}),
+      _ => fail(r.url.path),
+    },
+  );
+  List<Json> starts() => [
+    for (final helper in helpers)
+      for (final command in helper.commands)
+        if (command['op'] == 'start') command,
+  ];
+
+  testWidgets('the helper is started with the CA chosen for its server', (
+    tester,
+  ) async {
+    const pem =
+        '-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n';
+    final trust = ServerTrust(ServerTrust.standardProfile);
+    // Chosen for another server: this one's helper learns nothing about it.
+    await trust.set(
+      'https://other.example:8443',
+      ServerCa('other.pem', utf8.encode('BBBB')),
+    );
+    signIn();
+    await login(tester);
+    await tester.pumpAndSettle();
+    expect(starts(), hasLength(1));
+    expect(starts().single['server'], origin);
+    expect(starts().single, isNot(contains('ca')));
+    final without = Map.of(starts().single);
+
+    local.stop();
+    await trust.set(origin, ServerCa('ca.pem', utf8.encode(pem)));
+    signIn();
+    await login(tester);
+    await tester.pumpAndSettle();
+    expect(starts(), hasLength(1));
+    expect(starts().single['server'], origin);
+    expect(starts().single['ca'], pem);
+    // The CA is all that differs; the rest of the message is as before.
+    expect({...starts().single}..remove('ca'), without);
+    local.stop();
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  group('system service mode', () {
+    Future<void> open(
+      WidgetTester tester,
+      Future<ProcessResult> Function(String) invoke,
+    ) async {
+      install(
+        (r) async =>
+            r.url.path == '/api/auth/login' ? reply(tokens) : fail(r.url.path),
+        service: () async => true,
+        serviceMode: invoke,
+      );
+      await login(tester);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ListenableBuilder(
+              listenable: local,
+              builder: (_, _) => LocalDeviceCard(device: local, onRetry: () {}),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(helpers, isEmpty);
+      expect(local.served, isTrue);
+    }
+
+    Future<void> tap(WidgetTester tester, String label) async {
+      final target = find.text(label);
+      await tester.ensureVisible(target);
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+    }
+
+    ProcessResult ok(String value) =>
+        ProcessResult(1, 0, 'mode=$value\r\n', '');
+
+    testWidgets(
+      'local mode selects unattended, reads back and revokes without handoff settings',
+      (tester) async {
+        var mode = 'assistance';
+        final calls = <String>[];
+        await open(tester, (action) async {
+          calls.add(action);
+          if (action == 'enable') mode = 'unattended';
+          if (action == 'disable') mode = 'assistance';
+          return ok(mode);
+        });
+        await tap(tester, '模式 · 远程协助');
+        expect(find.text('禁止远控'), findsNothing);
+        await tap(tester, '无人值守');
+        expect(find.textContaining('安全桌面权限'), findsOneWidget);
+        expect(find.textContaining('不适用于 RDP'), findsOneWidget);
+        expect(find.byType(TextField), findsNothing);
+        await tap(tester, '确认开启无人值守');
+        expect(local.unattended, isTrue);
+        await tap(tester, '模式 · 无人值守');
+        await tap(tester, '远程协助');
+        await tap(tester, '保存');
+        expect(local.unattended, isFalse);
+        expect(calls, ['status', 'enable', 'status', 'disable', 'status']);
+        expect(helpers, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'limited approval stays limited until explicitly changed, other users are read-only',
+      (tester) async {
+        var mode = 'limited';
+        final calls = <String>[];
+        await open(tester, (action) async {
+          calls.add(action);
+          if (action == 'disable') mode = 'assistance';
+          return ok(mode);
+        });
+        expect(local.unattended, isFalse);
+        await tap(tester, '模式 · 无人值守（限原账号接续）');
+        expect(find.textContaining('开启无人值守将替换原范围'), findsOneWidget);
+        expect(
+          tester
+              .widget<FilledButton>(find.widgetWithText(FilledButton, '保存'))
+              .onPressed,
+          isNull,
+        );
+        await tap(tester, '远程协助');
+        await tap(tester, '保存');
+        mode = 'other';
+        await local.refresh();
+        await tester.pumpAndSettle();
+        expect(local.canToggle, isFalse);
+        await local.setServiceUnattended(true);
+        expect(calls, ['status', 'disable', 'status', 'status']);
+      },
+    );
+
+    testWidgets(
+      'unverified or rejected service state never claims unattended',
+      (tester) async {
+        var status = 'unattended\nmode=assistance';
+        await open(
+          tester,
+          (action) async =>
+              action == 'status' ? ok(status) : ProcessResult(1, 1, '', ''),
+        );
+        expect(local.canToggle, isFalse);
+        expect(local.serviceMode, isNull);
+        expect(find.textContaining('无法读取远控模式'), findsOneWidget);
+        status = 'assistance';
+        await tester.tap(find.byTooltip('刷新远控模式'));
+        await tester.pumpAndSettle();
+        await local.setServiceUnattended(true);
+        await tester.pumpAndSettle();
+        expect(local.unattended, isFalse);
+        expect(find.textContaining('未能更改远控模式'), findsOneWidget);
+      },
+    );
+
+    testWidgets('late service response is discarded after sign out', (
+      tester,
+    ) async {
+      final pending = Completer<ProcessResult>();
+      final calls = <String>[];
+      await open(tester, (action) async {
+        calls.add(action);
+        return action == 'status' ? ok('assistance') : await pending.future;
+      });
+      final save = local.setServiceUnattended(true);
+      expect(local.changing, isTrue);
+      local.stop();
+      pending.complete(ok('unattended'));
+      await save;
+      expect(local.unattended, isFalse);
+      expect(local.serviceMode, isNull);
+      expect(calls, ['status', 'enable']);
+    });
+  });
+
+  testWidgets('a machine whose system service is enrolled is served by it', (
+    tester,
+  ) async {
+    var enrolled = true;
+    final registered = <String>[];
+    install((r) async {
+      switch (r.url.path) {
+        case '/api/auth/login':
+          return reply(tokens);
+        case '/api/client/register-device':
+          registered.add(r.url.path);
+          return reply({..._receipt, 'state': 'active'});
+        default:
+          return fail(r.url.path);
+      }
+    }, service: () async => enrolled);
+    await login(tester);
+    await tester.pumpAndSettle();
+    // No helper, and no device of the client's own on the server: the service
+    // is this machine's one device.
+    expect(helpers, isEmpty);
+    expect(registered, isEmpty);
+    expect(local.served, isTrue);
+    expect(local.registering, isFalse);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ListenableBuilder(
+            listenable: local,
+            builder: (_, _) => LocalDeviceCard(device: local, onRetry: () {}),
+          ),
+        ),
+      ),
+    );
+    expect(find.text('由系统服务提供'), findsOneWidget);
+    expect(find.text('允许远程控制'), findsNothing);
+
+    // The service is removed: the client registers again.
+    enrolled = false;
+    await local.refresh();
+    await tester.pumpAndSettle();
+    expect(local.served, isFalse);
+    expect(registered, hasLength(1));
+    expect(helpers, hasLength(1));
+
+    // It steps aside the moment the service is enrolled again.
+    enrolled = true;
+    final helper = helpers.single;
+    await local.refresh();
+    await tester.pumpAndSettle();
+    expect(local.served, isTrue);
+    expect(helper.commands.last['op'], 'stop');
+    expect(helpers, hasLength(1));
+    // Nothing changed: a running device is left alone.
+    enrolled = true;
+    await local.refresh();
+    await tester.pumpAndSettle();
+    expect(local.served, isTrue);
+    local.stop();
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('a service that says nothing leaves the client as it was', (
+    tester,
+  ) async {
+    install(
+      (r) async => switch (r.url.path) {
+        '/api/auth/login' => reply(tokens),
+        '/api/client/register-device' => reply(_receipt),
+        _ => fail(r.url.path),
+      },
+      service: () async => null,
+    );
+    await login(tester);
+    await tester.pumpAndSettle();
+    expect(helpers, hasLength(1));
+    expect(local.served, isFalse);
+    expect(local.state, 'pending');
+    local.stop();
+    await tester.pumpWidget(const SizedBox());
+  });
 }

@@ -4,12 +4,7 @@ use super::*;
 use anyhow::Context;
 use windows_sys::Win32::{
     Devices::DeviceAndDriverInstallation::*,
-    System::{
-        Com::{
-            COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize, Urlmon::URLDownloadToFileW,
-        },
-        SystemInformation::GetSystemDirectoryW,
-    },
+    System::{Com::Urlmon::URLDownloadToFileW, SystemInformation::GetSystemDirectoryW},
 };
 
 const INSTANCE: &str = r"ROOT\DeskVirtualDisplay\0000";
@@ -211,31 +206,6 @@ fn remove() -> Result<()> {
     }
 }
 
-fn elevate(action: &str) -> Result<()> {
-    let file = wide(std::env::current_exe()?);
-    let verb = wide("runas");
-    let args = wide(format!("display {action}"));
-    let mut launch = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as _,
-        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
-        lpVerb: verb.as_ptr(),
-        lpFile: file.as_ptr(),
-        lpParameters: args.as_ptr(),
-        nShow: SW_SHOWNORMAL,
-        ..Default::default()
-    };
-    unsafe {
-        check(ShellExecuteExW(&mut launch))?;
-        ensure!(!launch.hProcess.is_null());
-        let process = OwnedHandle::from_raw_handle(launch.hProcess);
-        ensure!(WaitForSingleObject(process.as_raw_handle(), INFINITE) == WAIT_OBJECT_0);
-        let mut exit = 1;
-        check(GetExitCodeProcess(process.as_raw_handle(), &mut exit))?;
-        ensure!(exit == 0, "display configuration failed");
-    }
-    Ok(())
-}
-
 pub fn manage(action: &str) -> Result<&'static str> {
     ensure!(matches!(action, "install" | "remove" | "status"));
     if action == "status" {
@@ -243,21 +213,20 @@ pub fn manage(action: &str) -> Result<&'static str> {
     }
     // The local management command runs on its own thread. Initialize COM
     // before ShellExecuteEx or URLMon and balance it on every error path.
-    struct Apartment;
-    impl Drop for Apartment {
-        fn drop(&mut self) {
-            unsafe {
-                CoUninitialize();
-            }
-        }
-    }
-    ensure!(
-        unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) } >= 0,
-        "COM initialization failed"
-    );
-    let _apartment = Apartment;
-    if unsafe { IsUserAnAdmin() } == 0 {
-        elevate(action)?;
+    let _apartment = super::elevation::Apartment::enter()?;
+    if !super::elevation::elevated() {
+        // The elevated child's window closes with it. Its failure comes back
+        // here instead, through the pipe this process makes for it.
+        let outcome = super::enroll_gui::Outcome::new()?;
+        let (pid, code) =
+            super::elevation::run_elevated(&format!("display {action} {}", outcome.argument()))?;
+        let text = outcome.from(pid);
+        // The child's line starts with the verdict; the app adds its own words.
+        let reason = text
+            .as_deref()
+            .and_then(|text| text.strip_prefix("失败："))
+            .unwrap_or("display configuration failed");
+        ensure!(code == 0, "{reason}");
     } else {
         let store = Store::system()?;
         let _lock = store.lock("display.lock")?;

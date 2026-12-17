@@ -118,13 +118,20 @@ test('安全桌面访问只对独立服务入网的 Windows 设备开放', () =>
   assert.equal(admin.secureDesktopCapable({ os: 'macos', method: 'token' }), false);
 });
 
-test('安全桌面访问的状态区分后台开关和设备端开关', () => {
+test('在线的是客户端本机设备时，没有安全桌面访问', () => {
+  // 经待审批流程登记的旧客户端，登记方式与独立服务相同，只有在线状态能区分。
+  const own = { os: 'windows', method: 'approval', desktopClient: true };
+  assert.equal(admin.secureDesktopCapable(own), false);
+  assert.equal(admin.secureDesktopCapable({ ...own, desktopClient: false }), true);
+});
+
+test('安全桌面访问的状态区分后台开关和被控端是否支持', () => {
   const label = (secureDesktopAccess, supportsSecureDesktop) =>
     admin.secureDesktopLabel({ secureDesktopAccess, supportsSecureDesktop });
   assert.equal(label(false, true), '已关闭');
   assert.equal(label(false, undefined), '已关闭');
   assert.equal(label(true, true), '已生效');
-  assert.equal(label(true, false), '后台已开启，设备端未开启');
-  // 在线的旧版设备与未开启的新版无法区分，均显示设备端未开启。
+  // 本机没有开关：不支持只可能是被控端版本太旧。
+  assert.equal(label(true, false), '后台已开启，被控端版本不支持');
   assert.equal(label(true, undefined), '后台已开启，设备离线');
 });

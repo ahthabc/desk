@@ -57,6 +57,77 @@ async fn controls(mut rx: quinn::RecvStream, tx: mpsc::Sender<Body>) -> Result<(
     }
 }
 
+// A successful write is a transport acknowledgment, never proof of decoding.
+struct Sending<'a> {
+    tag: &'a str,
+    epoch: u32,
+    since: Instant,
+    next: Instant,
+    requested: u64,
+    submitted: u64,
+    skipped: u64,
+    failed: u64,
+    acked: bool,
+}
+
+impl<'a> Sending<'a> {
+    fn new(tag: &'a str, epoch: u32) -> Self {
+        let since = Instant::now();
+        Self {
+            tag,
+            epoch,
+            since,
+            next: since + Duration::from_secs(5),
+            requested: 0,
+            submitted: 0,
+            skipped: 0,
+            failed: 0,
+            acked: false,
+        }
+    }
+
+    fn line(&self, fields: std::fmt::Arguments<'_>) -> String {
+        format!(
+            "video sid={} epoch={} elapsed_ms={} {fields}",
+            self.tag,
+            self.epoch,
+            self.since.elapsed().as_millis()
+        )
+    }
+
+    fn waiting(&mut self, now: Instant) -> Option<String> {
+        if self.acked || now < self.next {
+            return None;
+        }
+        self.next = now + Duration::from_secs(5);
+        Some(self.line(format_args!(
+            "stage=tx_wait requested={} submitted={} skipped={} failed={}",
+            self.requested, self.submitted, self.skipped, self.failed
+        )))
+    }
+
+    fn completed(
+        &mut self,
+        epoch: u32,
+        seq: u64,
+        sent: Result<(), &'static str>,
+    ) -> Option<String> {
+        if epoch != self.epoch {
+            return None;
+        }
+        if let Err(reason) = sent {
+            self.failed += 1;
+            return (!self.acked && self.failed == 1)
+                .then(|| self.line(format_args!("stage=tx_error seq={seq} reason={reason}")));
+        }
+        if self.acked {
+            return None;
+        }
+        self.acked = true;
+        Some(self.line(format_args!("stage=tx_ack seq={seq}")))
+    }
+}
+
 pub(crate) async fn serve<B: Backend>(
     link: Link,
     username: String,
@@ -77,7 +148,9 @@ pub(crate) async fn serve<B: Backend>(
     clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut rate = RateControl::default();
     let mut keys = Keyframes::default();
-    let mut writes = JoinSet::new();
+    let mut writes = JoinSet::<(u32, u64, Result<(), &'static str>)>::new();
+    let tag = crate::video_sid(&link.session_id);
+    let mut trace = Sending::new(tag, gate.epoch);
     let mut bytes = 0usize;
     let mut sent = conn.stats().udp_tx.bytes;
     let mut sample = start;
@@ -85,13 +158,27 @@ pub(crate) async fn serve<B: Backend>(
     let mut next = start;
     let mut seq = 0;
     let result = async {
+        // Use fixed labels only. Neither command payloads nor backend errors
+        // belong in session logs.
+        let changed = |source: &'static str| {
+            backend.noted(format!("video sid={tag} stage=local_session_changed source={source}"));
+            Reason::LocalSessionChanged
+        };
         let local = |cmd| {
-            backend
-                .command(cmd)
-                .map_err(|_| Reason::LocalSessionChanged)
+            let source = match &cmd {
+                Command::Start { .. } => "start",
+                Command::Capture { .. } => "capture",
+                Command::Input(_) => "input",
+                Command::Pause => "pause",
+                Command::Stop => "stop",
+            };
+            backend.command(cmd).map_err(|_| changed(source))
         };
         gate.check(Instant::now())?;
         let begin = |gate: &Gate| {
+            backend.video_epoch(tag, gate.epoch);
+            backend.noted(format!("video sid={tag} epoch={} stage=tx_start path={:?} width={} height={}",
+                gate.epoch, link.path, gate.desktop.width, gate.desktop.height));
             local(Command::Start {
                 epoch: gate.epoch,
                 desktop: gate.desktop,
@@ -116,10 +203,14 @@ pub(crate) async fn serve<B: Backend>(
                         && backend.instance()
                             != Some((gate.desktop.session, gate.desktop.worker))
                     {
-                        return Err(Reason::LocalSessionChanged);
+                        return Err(changed("instance_mismatch"));
                     }
                     let change = gate.observe(desktop, now, |previous, next| {
                         backend.handover(previous, next)
+                    }).inspect_err(|reason| {
+                        if *reason == Reason::LocalSessionChanged {
+                            changed(if desktop.is_err() { "no_desktop" } else { "handover_rejected" });
+                        }
                     })?;
                     if change != Change::None {
                         match change {
@@ -129,6 +220,7 @@ pub(crate) async fn serve<B: Backend>(
                                 bytes = 0;
                             }
                             Change::Resume => {
+                                trace = Sending::new(tag, gate.epoch);
                                 keys.request();
                                 next = now;
                                 begin(&gate)?;
@@ -155,6 +247,11 @@ pub(crate) async fn serve<B: Backend>(
                             return Err(Reason::ChannelLost);
                         }
                     }
+                    if gate.running() {
+                        if let Some(line) = trace.waiting(now) {
+                            backend.noted(line);
+                        }
+                    }
                     if now.duration_since(sample) >= Duration::from_secs(1) {
                         if expected > 0 {
                             rate.update(dropped, expected);
@@ -170,7 +267,14 @@ pub(crate) async fn serve<B: Backend>(
                 },
                 _ = conn.closed() => return Err(Reason::ChannelLost),
                 item = writes.join_next(), if !writes.is_empty() => {
-                    if !matches!(item, Some(Ok(true))) {
+                    if let Some(Ok((epoch, seq, sent))) = item {
+                        if let Some(line) = trace.completed(epoch, seq, sent) {
+                            backend.noted(line);
+                        }
+                        if sent.is_err() {
+                            keys.request();
+                        }
+                    } else {
                         keys.request();
                     }
                     if writes.is_empty() {
@@ -200,16 +304,23 @@ pub(crate) async fn serve<B: Backend>(
                         fps: rate.fps(),
                         epoch: gate.epoch,
                     })?;
+                    trace.requested += 1;
+                    if trace.requested == 1 {
+                        backend.noted(trace.line(format_args!("stage=capture_requested")));
+                    }
                 }
                 frame = frames.recv() => {
-                    let (epoch, frame) = frame.ok_or(Reason::LocalSessionChanged)?;
+                    let (epoch, frame) = frame.ok_or_else(|| changed("frame_channel_closed"))?;
                     if !gate.running() || epoch != gate.epoch {
+                        trace.skipped += 1;
                         continue;
                     }
                     if frame.data.is_empty() || frame.data.len() > wire::MAX_VIDEO {
+                        backend.noted(trace.line(format_args!("stage=tx_error reason=invalid_size bytes={}", frame.data.len())));
                         return Err(Reason::DesktopUnavailable);
                     }
                     if keys.pending() && !frame.keyframe {
+                        trace.skipped += 1;
                         continue;
                     }
                     let size = frame.data.len();
@@ -226,7 +337,15 @@ pub(crate) async fn serve<B: Backend>(
                         desktop_epoch: epoch,
                         payload_len: size as u32,
                     };
-                    writes.spawn(wire::send_frame(conn.clone(), head, frame, deadline));
+                    trace.submitted += 1;
+                    if trace.submitted == 1 {
+                        backend.noted(trace.line(format_args!(
+                            "stage=tx_frame seq={seq} bytes={size} key={} deadline_ms={}", frame.keyframe, deadline.as_millis())));
+                    }
+                    let channel = conn.clone();
+                    writes.spawn(async move {
+                        (epoch, seq, wire::send_frame(channel, head, frame, deadline).await)
+                    });
                 }
                 event = input.recv() => {
                     let event = event.ok_or(Reason::ChannelLost)?;
@@ -242,6 +361,10 @@ pub(crate) async fn serve<B: Backend>(
     drop(stop);
     // 审计记录停止桌面操作的时刻，不包含随后等待对端确认结束消息的时间。
     let stopped = Instant::now();
+    backend.noted(trace.line(format_args!(
+        "stage=tx_end reason={reason:?} requested={} submitted={} failed={} first_ack={}",
+        trace.requested, trace.submitted, trace.failed, trace.acked
+    )));
     drop(writes);
     drop(readers);
     let _ = timeout(Duration::from_millis(400), async {
@@ -264,6 +387,39 @@ pub(crate) async fn serve<B: Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn video_wait_distinguishes_no_frame_from_failed_send_and_epoch_changes() {
+        let mut trace = Sending::new("12345678", 2);
+        trace.requested = 17;
+        assert!(trace.waiting(Instant::now()).is_none());
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(
+            trace
+                .waiting(Instant::now())
+                .unwrap()
+                .contains("requested=17 submitted=0")
+        );
+        assert!(trace.waiting(Instant::now()).is_none());
+        assert!(trace.completed(1, 1, Ok(())).is_none());
+        assert!(
+            trace
+                .completed(2, 2, Err("send_timeout"))
+                .unwrap()
+                .contains("tx_error seq=2 reason=send_timeout")
+        );
+        assert!(trace.completed(2, 3, Err("send_timeout")).is_none());
+        assert!(
+            trace
+                .completed(2, 4, Ok(()))
+                .unwrap()
+                .contains("tx_ack seq=4")
+        );
+        assert!(trace.completed(2, 5, Ok(())).is_none());
+        assert!(trace.completed(2, 6, Err("send_timeout")).is_none());
+        assert_eq!(trace.failed, 3);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(trace.waiting(Instant::now()).is_none());
+    }
     #[test]
     fn malformed_input_is_not_forwarded() {
         for x in [f32::NAN, f32::INFINITY, -1., 1.001] {

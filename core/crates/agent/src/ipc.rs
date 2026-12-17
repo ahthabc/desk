@@ -18,6 +18,43 @@ pub enum Kind {
     Stop = 7,
     Frame = 8,
     Ack = 9,
+    VideoNote = 10,
+}
+
+// Diagnostic metadata only. No worker-supplied strings or pixel buffers in the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Enumeration)]
+#[repr(i32)]
+pub enum VideoStage {
+    Off = 0,
+    Requested = 1,
+    Deferred = 2,
+    Unavailable = 3,
+    CaptureInitError = 4,
+    EncoderInitError = 5,
+    CaptureError = 6,
+    NoFrame = 7,
+    EncodeError = 8,
+    FrameDiscarded = 9,
+    Encoded = 10,
+    Capturing = 11,
+    Captured = 12,
+    CaptureDenied = 13,
+    CaptureInitRetry = 14,
+    CaptureInitRecovered = 15,
+}
+
+#[derive(Clone, Copy, Message)]
+pub struct VideoSample {
+    #[prost(enumeration = "VideoStage", tag = "1")]
+    pub stage: i32,
+    #[prost(uint64, tag = "2")]
+    pub capture_us: u64,
+    #[prost(uint64, tag = "3")]
+    pub encode_us: u64,
+    #[prost(uint32, optional, tag = "4")]
+    pub init_hresult: Option<u32>,
+    #[prost(uint32, tag = "5")]
+    pub init_attempt: u32,
 }
 
 #[derive(Clone, Message)]
@@ -57,6 +94,13 @@ pub struct Packet {
     // login that followed the remote's own sign-in on the logon screen (design 4.4).
     #[prost(bool, tag = "15")]
     pub consented: bool,
+    // Windows only, secure worker to service. The secure desktop the worker is attached
+    // to, for the audit of a session that enters it (design 7). Empty elsewhere.
+    #[prost(string, tag = "16")]
+    pub desktop: String,
+    // Opt in on Start. Only the local worker and service exchange these samples.
+    #[prost(message, optional, tag = "17")]
+    pub sample: Option<VideoSample>,
 }
 
 impl Packet {

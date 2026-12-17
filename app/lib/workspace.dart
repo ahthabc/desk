@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'design.dart';
 import 'desk_session.dart';
+import 'login.dart' show showConnectionSettings;
 import 'local_device_card.dart';
 import 'login_startup.dart';
 import 'remote.dart';
@@ -38,6 +39,7 @@ class _WorkspaceState extends State<Workspace> {
   Remote? _remote;
   Device? _selected;
   WindowsDesktop? _desktop;
+  WindowsHandoff? _handoff;
 
   static const _menu = OptionalMethodChannel('desk/menu');
   final _hasTray =
@@ -50,7 +52,7 @@ class _WorkspaceState extends State<Workspace> {
     unawaited(
       _menu.invokeMethod<void>('status', {
         'online': local.online,
-        'mode': RemoteMode.of(local).label,
+        'mode': RemoteMode.labelOf(local),
         'visitor': local.connectedUsername,
         'canChange': local.canToggle,
         'viewing': _selected != null,
@@ -215,6 +217,7 @@ class _WorkspaceState extends State<Workspace> {
     }
     if (login && (!device.control || device.os != 'Windows')) return;
     setState(() {
+      _handoff = WindowsHandoff.forScreen(widget.account, device, desktop);
       _desktop = desktop;
       // Access may be revoked during the session. On return, render only
       // the fresh list, even if a previous poll completes out of order.
@@ -226,8 +229,27 @@ class _WorkspaceState extends State<Workspace> {
     _updateMenu();
   }
 
+  Future<bool> _afterLogon(
+    WindowsHandoff handoff,
+    Remote previous,
+    bool Function() active,
+  ) async {
+    bool current() =>
+        mounted && _remote == previous && _handoff == handoff && active();
+    if (!current()) return false;
+    final next = await handoff.lookup(current);
+    if (next == null || !current()) return false;
+    setState(() {
+      _selected = next.$1;
+      _desktop = next.$2;
+      _remote = widget.createRemote();
+    });
+    return true;
+  }
+
   void _clearRemote() {
     setState(() {
+      _handoff = null;
       _selected = null;
       _desktop = null;
       _remote = null;
@@ -565,14 +587,22 @@ class _WorkspaceState extends State<Workspace> {
     }
     if (_remote != null) {
       final device = _selected!;
+      final remote = _remote!;
+      final desktop = _desktop;
+      final handoff = _handoff;
       return RemoteView(
-        key: ObjectKey(_remote),
+        key: ObjectKey(remote),
         device: device,
-        desktop: _desktop,
+        desktop: desktop,
         origin: widget.account.origin,
-        remote: _remote!,
-        issue: (key, original) =>
-            widget.account.issue(device, key, original, desktop: _desktop),
+        remote: remote,
+        issue: (key, original) => handoff != null && desktop != null
+            ? handoff.issue(device, desktop, key, original)
+            : widget.account.issue(device, key, original, desktop: desktop),
+        onConsoleChange: handoff != null && desktop?.logonScreen == true
+            ? (active) => _afterLogon(handoff, remote, active)
+            : null,
+        afterLogon: handoff != null && desktop?.logonScreen == false,
         onExit: _exit,
         onReselect: _reselect,
         onWindowsLogin: () => _reselect(login: true),
@@ -654,8 +684,13 @@ class _DeviceRow extends StatelessWidget {
           ),
         ],
       );
+      // Locked, at its logon screen or without an active session: the model
+      // says which, and whether this account can open it.
+      final windows = device.windowsLabel;
       final os = Text(
-        device.waitingForWindows
+        windows != null
+            ? 'Windows · $windows'
+            : device.waitingForWindows
             ? 'Windows · 等待桌面'
             : device.desktops.isEmpty
             ? device.os
@@ -785,6 +820,22 @@ class _SettingsState extends State<_Settings> {
     }
   }
 
+  /// The server, its private CA and this computer's system service, as on the
+  /// sign-in form. Another address lands in the field; switching servers stays
+  /// the account's own step.
+  Future<void> _connectionSettings() async {
+    final server = await showConnectionSettings(
+      context,
+      account: widget.account,
+      server: _server.text,
+    );
+    if (!mounted || server == null) return;
+    setState(() {
+      _error = null;
+      _server.text = server;
+    });
+  }
+
   @override
   Widget build(BuildContext context) => SingleChildScrollView(
     child: Column(
@@ -815,7 +866,17 @@ class _SettingsState extends State<_Settings> {
                 ),
               ),
               const SizedBox(height: 24),
-              const FieldLabel('服务器地址'),
+              Row(
+                children: [
+                  const FieldLabel('服务器地址'),
+                  const Spacer(),
+                  TextButton.icon(
+                    onPressed: _busy ? null : _connectionSettings,
+                    icon: const Icon(Icons.tune, size: 18),
+                    label: const Text('连接设置'),
+                  ),
+                ],
+              ),
               TextField(
                 controller: _server,
                 enabled: !_busy,
@@ -832,7 +893,7 @@ class _SettingsState extends State<_Settings> {
               if (widget.account.localDevice != null) ...[
                 const SizedBox(height: 8),
                 const Text(
-                  '本机远控模式仅管理客户端登记的设备。管理员另行入网的系统服务由管理员管理。',
+                  '系统服务入网后，本机由它提供远程控制，客户端不再单独登记这台电脑。入网和退网都在「连接设置」里。',
                   style: TextStyle(fontSize: 13, color: muted),
                 ),
               ],

@@ -45,6 +45,9 @@ func (s *Server) accessRoutes(r *http.ServeMux) {
 				rows[i].WindowsDesktops = grantChoices(desktopChoices(status), secureEligible(rows[i].device, rows[i].Permission, status))
 				if rows[i].OS == "windows" {
 					rows[i].WindowsDesktopState = windowsDesktopState(status, rows[i].WindowsDesktops)
+					rows[i].WindowsSecureDesktop = secureScope(rows[i].device, rows[i].Permission, status)
+					rows[i].WindowsLogonScreen = status.GetWindowsLogonScreen()
+					rows[i].DesktopClient = desktopClient(status)
 				}
 			}
 		}
@@ -180,12 +183,19 @@ func windowsDesktopState(status *deskv1.AgentStatus, choices []desktopChoice) st
 type deviceGrant struct {
 	WindowsDesktopState string          `json:"windowsDesktopState,omitempty"`
 	WindowsDesktops     []desktopChoice `json:"windowsDesktops,omitempty"`
-	ID                  string          `json:"id"`
-	Name                string          `json:"name"`
-	OS                  string          `json:"os"`
-	Online              bool            `json:"online"`
-	Permission          string          `json:"permission"`
-	device              Device
+	// 安全桌面许可的范围，见 secureScope。仅 Windows 在线设备返回，旧版服务端没有。
+	WindowsSecureDesktop string `json:"windowsSecureDesktop,omitempty"`
+	// 控制台停在登录界面，没有用户登录。仅用于显示，不授予访问权限。
+	WindowsLogonScreen bool `json:"windowsLogonScreen,omitempty"`
+	// 在线的是 Desk 客户端的本机设备，不是独立服务：只在有人登录、客户端开着且允许远控时
+	// 才有桌面。仅 Windows 在线设备返回，旧版服务端没有。
+	DesktopClient bool   `json:"desktopClient,omitempty"`
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	OS            string `json:"os"`
+	Online        bool   `json:"online"`
+	Permission    string `json:"permission"`
+	device        Device
 }
 
 // deviceGrants 供列表和单设备判定共用。一次检查账号，每级权限一次批量查询，

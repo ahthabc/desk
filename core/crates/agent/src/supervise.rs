@@ -1,16 +1,8 @@
 //! Local process supervision shared by the user worker and the secure worker: pipe peer
-//! identity, pipe ACLs, retiring a child and the local switch.
+//! identity, pipe ACLs and retiring a child.
 
 use anyhow::{Result, ensure};
 use tokio::time::{Duration, Instant, sleep};
-
-/// Whether the secure worker (design step 4) exists. Until it does, the local switch is
-/// stored and audited but never lists the logon screen or reports support.
-pub const SECURE_WORKER_READY: bool = true;
-
-pub fn effective(switch: crate::storage::Switch, worker_ready: bool) -> bool {
-    switch.enabled() && worker_ready
-}
 
 /// Who is on the other end of a local pipe, as Windows reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,21 +153,5 @@ mod tests {
         assert!(!retire(&stuck, Duration::from_secs(3)).await);
         assert!(stuck.killed.get());
         assert!(start.elapsed() >= Duration::from_secs(3));
-    }
-
-    #[test]
-    fn the_local_switch_only_counts_with_the_secure_worker_in_place() {
-        use crate::storage::Switch;
-        assert!(!effective(Switch::On, false));
-        assert!(!effective(Switch::Off, true));
-        assert!(!effective(Switch::Invalid("malformed"), true));
-        assert!(effective(Switch::On, true));
-        // With the secure worker in place the local switch is the device's half of the key.
-        assert!(effective(Switch::On, SECURE_WORKER_READY));
-        assert!(!effective(
-            Switch::Invalid("malformed"),
-            SECURE_WORKER_READY
-        ));
-        assert!(!effective(Switch::Off, SECURE_WORKER_READY));
     }
 }

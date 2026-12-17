@@ -1,19 +1,54 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 
 import 'design.dart';
 
-Future<String> _manageDisplay(String action) async {
-  final root = File(Platform.resolvedExecutable).parent;
-  final result = await Process.run(
-    '${root.path}\\desk-agent.exe',
-    ['display', action],
-    stdoutEncoding: systemEncoding,
-    stderrEncoding: null,
+/// Runs a program and waits for its exit. A test puts its own here to see the
+/// words the settings give desk-agent.
+@visibleForTesting
+Future<ProcessResult> Function(String executable, List<String> arguments)?
+displayAgentRun;
+
+Future<ProcessResult> _run(String executable, List<String> arguments) =>
+    Process.run(
+      executable,
+      arguments,
+      stdoutEncoding: utf8,
+      stderrEncoding: utf8,
+    );
+
+/// desk-agent says why it could not; its words are worth more than a guess.
+class _AgentFailure implements Exception {
+  const _AgentFailure(this.reason);
+  final String reason;
+
+  @override
+  String toString() => reason;
+}
+
+String _refusal(ProcessResult result) {
+  final text = '${result.stderr}'.trim().replaceFirst(
+    RegExp(r'^Error:\s*'),
+    '',
   );
-  if (result.exitCode != 0) throw const ProcessException('desk-agent', []);
-  return (result.stdout as String).trim();
+  return text.isEmpty ? '退出代码 ${result.exitCode}' : text;
+}
+
+Future<String> _manageDisplay(String action) async {
+  final ProcessResult result;
+  try {
+    // Two words and no more: the agent answers `display` and one action.
+    result = await (displayAgentRun ?? _run)(
+      '${File(Platform.resolvedExecutable).parent.path}\\desk-agent.exe',
+      ['display', action],
+    );
+  } on ProcessException catch (e) {
+    throw _AgentFailure(e.message);
+  }
+  if (result.exitCode != 0) throw _AgentFailure(_refusal(result));
+  return '${result.stdout}'.trim();
 }
 
 class WindowsDisplaySetting extends StatefulWidget {
@@ -49,13 +84,18 @@ class _WindowsDisplaySettingState extends State<WindowsDisplaySetting> {
       final state = await widget.invoke(action);
       if (!mounted) return;
       setState(() => _state = state);
-    } catch (_) {
+    } catch (e) {
       if (mounted) {
         setState(() {
           _state = 'unknown';
-          _error = action == 'status'
-              ? '无法读取显示设备，请检查 Desk 安装。'
-              : '操作取消或未完成。请检查网络和管理员确认后刷新设备状态。';
+          _error = switch (e) {
+            _AgentFailure(:final reason) =>
+              action == 'status' ? '无法读取显示设备：$reason' : '操作未完成：$reason',
+            _ =>
+              action == 'status'
+                  ? '无法读取显示设备，请检查 Desk 安装。'
+                  : '操作取消或未完成。请检查网络和管理员确认后刷新设备状态。',
+          };
         });
       }
     } finally {

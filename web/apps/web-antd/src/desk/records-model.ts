@@ -10,6 +10,8 @@ export interface Session {
   controllerIp: string;
   relayAddr: string;
   reconnectOf?: string;
+  // 票据带安全桌面许可：这次远控可以进入 Windows 登录界面、锁屏和 UAC 提示。
+  secureDesktop?: boolean;
   state: string;
   path: string;
   reason: string;
@@ -19,6 +21,14 @@ export interface Session {
   endedAtMs?: number;
   revokedAtMs?: number;
   endEstimated: boolean;
+}
+
+// 远控期间被控端报告的事实：进入或离开安全桌面、控制台上的新登录。
+export interface SessionFact {
+  seq: number;
+  type: string;
+  atMs: number;
+  detail: string;
 }
 
 export interface AuditLog {
@@ -48,6 +58,7 @@ const actions: Record<string, string> = {
   'device.enable': '启用设备',
   'device.disable': '禁用设备',
   'device.delete': '删除设备',
+  'device.secure_desktop': '修改安全桌面访问',
   'device_group.create': '新建设备组',
   'device_group.update': '编辑设备组',
   'device_group.delete': '删除设备组',
@@ -104,6 +115,16 @@ export function stateLabel(state: string): string {
 
 export function reasonLabel(reason: string): string {
   return reasons[reason] ?? reason;
+}
+
+const facts: Record<string, string> = {
+  SECURE_DESKTOP_ENTERED: '进入安全桌面',
+  SECURE_DESKTOP_LEFT: '离开安全桌面',
+  LOGON: '远控期间登录',
+};
+
+export function factLabel(type: string): string {
+  return facts[type] ?? type;
 }
 
 export function canTerminate(role: Role | undefined, state: string) {

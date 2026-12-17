@@ -8,7 +8,9 @@ void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(
     DeskApp(
-      account: DeskSession(localDevice: LocalDevice()),
+      account: DeskSession(
+        localDevice: LocalDevice(service: agentService, serviceMode: agentMode),
+      ),
       createRemote: createRemote,
     ),
   );

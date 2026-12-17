@@ -20,6 +20,18 @@ Map<String, Object?> logonScreen({
   'logonScreen': logon,
 };
 
+Map<String, Object?> lockedConsole({
+  bool sas = false,
+  String transport = 'console',
+  int number = 1,
+}) => {
+  'id': 'd' * 32,
+  'sessionNumber': number,
+  'transport': transport,
+  'locked': true,
+  'canRequestSas': sas,
+};
+
 void main() {
   test('the logon screen is a console desktop with its own label', () {
     final desktop = WindowsDesktop.parse([logonScreen()]).single;
@@ -29,6 +41,135 @@ void main() {
     final user = WindowsDesktop.parse([logonScreen(logon: null)]).single;
     expect(user.logonScreen, isFalse);
     expect(user.label, '本地控制台 · 会话 1');
+  });
+
+  test('a locked console opens to the remote only with the permission', () {
+    final granted = WindowsDesktop.parse([lockedConsole(sas: true)]).single;
+    expect(granted.canRequestSas, isTrue);
+    expect(granted.remoteUnlockable, isTrue);
+    final denied = WindowsDesktop.parse([lockedConsole()]).single;
+    expect(denied.canRequestSas, isFalse);
+    expect(denied.remoteUnlockable, isFalse);
+    // An unlocked console keeps the permission without being a lock to open.
+    expect(
+      WindowsDesktop.parse([logonScreen(logon: null)]).single.remoteUnlockable,
+      isFalse,
+    );
+    // A locked RDP or ICA session never carries it, whatever the server says.
+    for (final transport in ['rdp', 'ica']) {
+      final remote = WindowsDesktop.parse([
+        lockedConsole(sas: true, transport: transport),
+      ]).single;
+      expect(remote.canRequestSas, isFalse);
+      expect(remote.remoteUnlockable, isFalse);
+    }
+  });
+
+  test(
+    'a device waits for Windows only while no locked console can be opened',
+    () {
+      Device device(List<Object?> desktops) => Device.fromJson({
+        ...mac,
+        'os': 'windows',
+        'windowsDesktops': desktops,
+      });
+      final user = logonScreen(logon: null);
+      final waiting = device([lockedConsole()]);
+      expect(waiting.locked, isTrue);
+      expect(waiting.waitingForWindows, isTrue);
+      final unlockable = device([lockedConsole(sas: true)]);
+      expect(unlockable.locked, isTrue);
+      expect(unlockable.waitingForWindows, isFalse);
+      final mixed = device([lockedConsole(number: 2), user]);
+      expect(mixed.locked, isFalse);
+      expect(mixed.waitingForWindows, isFalse);
+    },
+  );
+
+  test('the list tells locked, signed out, inactive and no permission apart', () {
+    Device device(Map<String, Object?> extra) =>
+        Device.fromJson({...mac, 'os': 'windows', ...extra});
+
+    // Locked, and the server signs the permission into this account's tickets.
+    final open = device({
+      'windowsDesktops': [lockedConsole(sas: true)],
+      'windowsSecureDesktop': 'granted',
+    });
+    expect(open.windowsLabel, '已锁屏 · 可远程解锁');
+    expect(open.waitingForWindows, isFalse);
+    expect(open.secureDesktopBlock, isNull);
+    // Locked, and the server says what stands in the way.
+    for (final (scope, reason) in [
+      ('view', '需要完全控制权限'),
+      ('device', '被控端版本不支持安全桌面访问'),
+      ('policy', '管理员未开启安全桌面访问'),
+    ]) {
+      final closed = device({
+        'windowsDesktops': [lockedConsole()],
+        'windowsSecureDesktop': scope,
+      });
+      expect(closed.windowsLabel, '已锁屏 · $reason');
+      expect(closed.secureDesktopBlock, reason);
+      expect(closed.waitingForWindows, isTrue);
+    }
+    // An older server reports the lock but not the reason.
+    final older = device({
+      'windowsDesktops': [lockedConsole()],
+    });
+    expect(older.windowsLabel, '已锁屏');
+    expect(older.secureDesktopBlock, isNull);
+    expect(
+      device({
+        'windowsDesktops': [lockedConsole()],
+        'windowsSecureDesktop': 'nonsense',
+      }).windowsLabel,
+      '已锁屏',
+    );
+
+    // Nobody is signed in. With the permission the logon screen is a desktop.
+    final signIn = device({
+      'windowsDesktops': [logonScreen()],
+      'windowsSecureDesktop': 'granted',
+    });
+    expect(signIn.logonScreen, isTrue);
+    expect(signIn.windowsLabel, '未登录 · 可远程登录');
+    expect(signIn.waitingForWindows, isFalse);
+    // Without it the device only reports the screen. That is still not a
+    // device without an active session.
+    final signedOut = device({
+      'windowsDesktopState': 'inactive',
+      'windowsSecureDesktop': 'policy',
+      'windowsLogonScreen': true,
+    });
+    expect(signedOut.logonScreen, isTrue);
+    expect(signedOut.windowsLabel, '未登录 · 管理员未开启安全桌面访问');
+    expect(signedOut.waitingForWindows, isTrue);
+    // The report alone is a reason to wait, whatever summary the server sends.
+    expect(
+      device({'windowsLogonScreen': true, 'windowsSecureDesktop': 'view'})
+          .waitingForWindows,
+      isTrue,
+    );
+    final inactive = device({'windowsDesktopState': 'inactive'});
+    expect(inactive.logonScreen, isFalse);
+    expect(inactive.windowsLabel, '无活动会话');
+    expect(inactive.waitingForWindows, isTrue);
+    // Nothing specific to say about a desktop to choose, or another system.
+    expect(
+      device({
+        'windowsDesktops': [logonScreen(logon: null)],
+        'windowsSecureDesktop': 'granted',
+      }).windowsLabel,
+      isNull,
+    );
+    expect(
+      Device.fromJson({
+        ...mac,
+        'windowsLogonScreen': true,
+        'windowsDesktopState': 'inactive',
+      }).windowsLabel,
+      isNull,
+    );
   });
 
   test('a logon screen outside the console or with a bad flag is rejected', () {

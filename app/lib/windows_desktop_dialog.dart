@@ -83,6 +83,12 @@ class _WindowsDesktopDialogState extends State<WindowsDesktopDialog> {
     final waitReason = waiting && choices.isNotEmpty
         ? 'locked'
         : _device.windowsDesktopState;
+    final block = _device.secureDesktopBlock;
+    // A device program that cannot do secure desktops cannot report the sign-in
+    // screen either: it then looks like a device without any desktop. A client's
+    // own device never can; that is what it is, not how old it is.
+    final older =
+        _device.windowsSecureDesktop == 'device' && !_device.desktopClient;
     return AlertDialog(
       scrollable: true,
       title: Text(waiting ? '等待 Windows 桌面' : '选择 Windows 桌面'),
@@ -106,10 +112,25 @@ class _WindowsDesktopDialogState extends State<WindowsDesktopDialog> {
                 Text(
                   unknown
                       ? '服务器未报告桌面状态。如 RDP 已断开，请先重新登录 Windows。'
+                      : _device.logonScreen
+                      ? 'Windows 停在登录界面，没有用户登录。'
+                            '${block == null ? '' : '$block，'}无法远程登录。'
+                            '请在被控电脑上登录。'
                       : switch (waitReason) {
-                          'locked' => 'Windows 已锁定。请在被控电脑上解锁，然后选择桌面。',
+                          'locked' =>
+                            block == null
+                                ? 'Windows 已锁定。请在被控电脑上解锁，然后选择桌面。'
+                                : 'Windows 已锁定，$block，无法远程解锁。'
+                                      '请在被控电脑上解锁。',
                           'unavailable' => '桌面暂不可用，请检查锁屏或显示器状态。',
-                          'inactive' => '设备在线，Desk 未检测到活动桌面。请在被控电脑上登录或解锁 Windows。若 RDP 已断开，请重新连接并保持会话。',
+                          'inactive' => [
+                            if (_device.desktopClient)
+                              '这是 Desk 客户端的本机设备，不是系统服务：只有那台电脑上有人登录、Desk 保持运行并开启「允许远程控制」，且远程桌面保持连接时才能连接。'
+                                  '要在没人登录或锁屏时连接，请用安装包为那台电脑的系统服务入网。'
+                            else
+                              '设备在线，Desk 未检测到活动桌面。请在被控电脑上登录或解锁 Windows。若 RDP 已断开，请重新连接并保持会话。',
+                            if (older) '被控端的 Desk 版本不支持安全桌面访问，停在登录界面时这里只会显示无活动桌面。升级被控端后才能在登录界面和锁屏上远控。',
+                          ].join(),
                           _ => '尚未收到可供选择的桌面列表，请等待设备更新。',
                         },
                 ),
@@ -142,7 +163,9 @@ class _WindowsDesktopDialogState extends State<WindowsDesktopDialog> {
                 ListTile(
                   key: ValueKey(choice.id),
                   contentPadding: EdgeInsets.zero,
-                  enabled: !choice.locked,
+                  // A locked console the device can serve through its secure
+                  // worker is a real target: the remote lands on its lock screen.
+                  enabled: !choice.locked || choice.remoteUnlockable,
                   leading: Icon(
                     choice.locked
                         ? Icons.lock_outline
@@ -151,10 +174,16 @@ class _WindowsDesktopDialogState extends State<WindowsDesktopDialog> {
                         : Icons.desktop_windows_outlined,
                   ),
                   title: Text(choice.label),
-                  trailing: choice.locked
-                      ? const Text('已锁屏')
-                      : const Icon(Icons.chevron_right),
-                  onTap: choice.locked
+                  trailing: !choice.locked
+                      ? const Icon(Icons.chevron_right)
+                      : Text(
+                          choice.remoteUnlockable
+                              ? '已锁屏 · 可远程解锁'
+                              : block == null
+                              ? '已锁屏'
+                              : '已锁屏 · $block',
+                        ),
+                  onTap: choice.locked && !choice.remoteUnlockable
                       ? null
                       : () => Navigator.pop<DesktopSelection>(context, (
                           _device,

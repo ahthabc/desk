@@ -111,6 +111,9 @@ impl Network {
 /// What a verified ticket names, before the reservation consumes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TicketTarget {
+    pub user_id: String,
+    pub session_id: String,
+    pub issued_at_ms: i64,
     pub desktop_id: String,
     /// Signed permission to operate the console's secure desktops, design 5.2.
     /// Only a control ticket bound to a desktop can carry it.
@@ -201,6 +204,9 @@ impl Device {
             .verifier
             .check(req.ticket.as_ref().ok_or(Reason::TicketInvalid)?, now)
             .map(|ticket| TicketTarget {
+                user_id: ticket.user_id,
+                session_id: ticket.session_id,
+                issued_at_ms: ticket.issued_at_ms,
                 desktop_id: ticket.desktop_id,
                 secure_desktop: ticket.secure_desktop,
             })

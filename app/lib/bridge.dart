@@ -7,22 +7,52 @@ import 'package:flutter/services.dart';
 
 import 'native_session.dart';
 import 'remote.dart';
+import 'server_trust.dart' show ServerTrust;
 
-Remote createRemote() => NativeRemote();
+Remote createRemote() => NativeRemote(caFor: ServerTrust.standardCa);
+
+NativeSession _deskSession(DynamicLibrary lib, String origin, Uint8List? ca) =>
+    NativeSession(lib, origin, ca: ca);
 
 class NativeRemote extends ValueNotifier<RemoteInfo> implements Remote {
-  NativeRemote({this.load = loadDesk}) : super(const RemoteInfo());
-  NativeRemote.windows(this._login, {this.load = loadDesk})
+  NativeRemote({this.load = loadDesk, this.caFor, this.open = _deskSession})
     : super(const RemoteInfo());
+  NativeRemote.windows(
+    this._login, {
+    this.load = loadDesk,
+    this.caFor,
+    this.open = _deskSession,
+  }) : super(const RemoteInfo());
   Map<String, dynamic>? _login;
-  NativeSession _open(String origin) {
+
+  /// The PEM of the private CA chosen for a server, if any. Read when a session starts.
+  final Future<Uint8List?> Function(String origin)? caFor;
+
+  /// Opens the Desk session for a server and the CA chosen for it. Tests
+  /// replace it to see what would reach the controller library.
+  final NativeSession Function(DynamicLibrary lib, String origin, Uint8List? ca)
+  open;
+
+  Future<NativeSession> _open(String origin) async {
     final options = _login;
-    if (options == null) return NativeSession(load(), origin);
+    if (options == null) {
+      return open(load(), origin, await _ca(origin));
+    }
     _login = null;
     try {
       return NativeSession(load(), jsonEncode(options), rdp: true);
     } finally {
       options.clear();
+    }
+  }
+
+  /// A chosen CA widens the trust. When the choice cannot be read, only the
+  /// system's roots remain, which is also how the sign-in request was sent.
+  Future<Uint8List?> _ca(String origin) async {
+    try {
+      return await caFor?.call(origin);
+    } on Exception {
+      return null;
     }
   }
 
@@ -38,7 +68,7 @@ class NativeRemote extends ValueNotifier<RemoteInfo> implements Remote {
     if (_started || _closed) return;
     _started = true;
     try {
-      final session = _open(origin);
+      final session = await _open(origin);
       _session = session;
       final texture = await _channel.invokeMethod<int>('create', session.id);
       if (texture == null || texture < 0) {

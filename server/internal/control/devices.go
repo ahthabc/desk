@@ -217,8 +217,11 @@ type inventoryDevice struct {
 	RemoteControlAllowed *bool  `json:"remoteControlAllowed"`
 	MacosScreenRecording string `json:"macosScreenRecording"`
 	MacosAccessibility   string `json:"macosAccessibility"`
-	// 在线时设备端上报的本机开关，旧版设备视为未开启。离线时不返回。
+	// 在线时设备端是否具备安全桌面能力：独立服务的 Windows，且版本能启动安全 worker。
+	// 旧版设备视为不具备。离线时不返回。
 	SupportsSecureDesktop *bool `json:"supportsSecureDesktop,omitempty"`
+	// 在线的是登录客户端的本机设备，不是独立服务；这样的设备没有安全桌面。离线时不返回。
+	DesktopClient bool `json:"desktopClient,omitempty"`
 }
 
 func (s *Server) inventory(d Device) inventoryDevice {
@@ -241,7 +244,8 @@ func (s *Server) inventory(d Device) inventoryDevice {
 	}
 	if row.Online && status != nil {
 		row.RemoteControlAllowed = status.RemoteControlAllowed
-		if secureCapable(d) {
+		row.DesktopClient = desktopClient(status)
+		if secureCapable(d) && !row.DesktopClient {
 			supported := status.GetSupportsSecureDesktop()
 			row.SupportsSecureDesktop = &supported
 		}

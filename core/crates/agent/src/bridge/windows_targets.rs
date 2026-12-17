@@ -13,6 +13,18 @@ pub(crate) struct Target {
     pub logon: i64,
 }
 
+impl Target {
+    /// How the service's notes name it.
+    pub(super) fn named(&self) -> String {
+        let what = match (self.logon_screen, self.locked) {
+            (true, _) => "the logon screen",
+            (false, true) => "the locked desktop",
+            (false, false) => "the desktop",
+        };
+        format!("{what} of session {}", self.number)
+    }
+}
+
 /// The physical console as the service sees it, see desk_capture::Console.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ConsoleTarget {
@@ -21,14 +33,14 @@ pub(crate) struct ConsoleTarget {
     pub logon_screen: bool,
 }
 
-/// Add the console logon screen to the signed-in desktops. `secure` is the local
-/// administrator switch (design 4.2); without it the list is what older agents report.
+/// Add the console logon screen to the signed-in desktops. The service always lists it;
+/// the server keeps it from accounts without the permission (design 4.2, revised
+/// 2026-12-15).
 pub(crate) fn with_logon_screen(
     mut live: Vec<Target>,
     console: Option<ConsoleTarget>,
-    secure: bool,
 ) -> Vec<Target> {
-    if let Some(c) = console.filter(|c| secure && c.logon_screen) {
+    if let Some(c) = console.filter(|c| c.logon_screen) {
         if live.iter().all(|t| t.number != c.number) {
             live.push(Target {
                 number: c.number,
@@ -47,13 +59,15 @@ pub(crate) fn with_logon_screen(
 pub(super) struct Directory {
     pub(super) entries: Vec<(Target, String)>,
     pub(super) selected: Option<String>,
+    /// The account name of each listed login, by the stamp of its session. It leaves the
+    /// service only in the audit of a logon during a session (design 7).
+    pub(super) users: HashMap<u64, String>,
 }
 
 impl Directory {
-    /// `secure` is the local administrator switch (design 4.2). With it every console
-    /// desktop may ask for Ctrl+Alt+Delete: the server opens that per ticket and the Hub
-    /// checks the ticket again on each request. Without it only an unlocked console can.
-    pub(super) fn advertised(&self, secure: bool) -> Vec<WindowsDesktop> {
+    /// Every console desktop may ask for Ctrl+Alt+Delete: the server opens that per
+    /// ticket and the Hub checks the ticket again on each request.
+    pub(super) fn advertised(&self) -> Vec<WindowsDesktop> {
         self.entries
             .iter()
             .map(|(t, id)| WindowsDesktop {
@@ -61,8 +75,7 @@ impl Directory {
                 session_number: t.number,
                 transport: t.transport.to_owned(),
                 locked: t.locked,
-                can_request_sas: t.transport == "console"
-                    && (secure || !t.locked && !t.logon_screen),
+                can_request_sas: t.transport == "console",
                 logon_screen: t.logon_screen,
             })
             .collect()
@@ -98,19 +111,14 @@ impl Worker {
 }
 
 impl Hub {
-    /// `console` is the attachment the service sees right now, `secure` the local switch.
-    /// Reread every tick so that turning the switch off takes effect at once.
-    pub(crate) fn refresh_targets(
-        &self,
-        live: Vec<Target>,
-        console: Option<ConsoleTarget>,
-        secure: bool,
-    ) {
+    /// `console` is the attachment the service sees right now, reread every tick. Only
+    /// the system service calls this; the desktop client has no console to follow.
+    pub(crate) fn refresh_targets(&self, live: Vec<Target>, console: Option<ConsoleTarget>) {
         let mut s = self.0.lock().unwrap();
         if s.allowed.is_some() {
             return;
         }
-        let mut live = with_logon_screen(live, console, secure);
+        let mut live = with_logon_screen(live, console);
         live.sort_by_key(|t| (t.transport != "console", t.number));
         live.truncate(64);
         let dir = &mut s.directory;
@@ -127,10 +135,12 @@ impl Hub {
             })
             .collect();
         let lost = dir.current().is_none();
-        s.holds(console, secure);
+        s.holds(console);
+        // Before anything below may end the session: a logon is audited even then.
+        s.logon_audit();
         // A session that holds the console follows it to its next desktop. Anything else
         // loses the selection, and with it every worker and the session.
-        if lost && !s.follows_console() {
+        if !s.keep_selection(lost) {
             // A user worker can never serve the logon screen.
             let selected = s
                 .directory
@@ -174,6 +184,13 @@ impl Hub {
                 // Without the secure desktop permission nothing changes: never a user
                 // worker for the logon screen or for a locked console.
                 if (t.locked || t.logon_screen) && !granted {
+                    let why = if s.secure_support {
+                        "the ticket carries no secure desktop permission"
+                    } else {
+                        "this agent has no secure desktop to serve"
+                    };
+                    s.notes
+                        .push_back(format!("reservation for {} refused: {why}", t.named()));
                     return Err(Reason::DesktopUnavailable);
                 }
                 if s.worker
@@ -181,6 +198,11 @@ impl Hub {
                     .chain(s.secure.iter())
                     .any(|w| w.run.is_some())
                 {
+                    let note = format!(
+                        "reservation for {} refused: a worker of the session before still runs",
+                        t.named()
+                    );
+                    s.notes.push_back(note);
                     return Err(Reason::DeviceBusy);
                 }
                 let key = key.clone();
@@ -250,10 +272,27 @@ impl Hub {
         match result {
             Ok(Ok(d)) => s.reserved(d),
             Ok(Err(reason)) => {
+                // A worker that is up, but offers no desktop. An administrator learns what
+                // it last said; the remote learns the reason only.
+                if reason == Reason::DesktopUnavailable {
+                    let waited = s.waiting();
+                    let note = format!(
+                        "reservation for {}: the workers offer no desktop; {waited}",
+                        target.named()
+                    );
+                    s.notes.push_back(note);
+                }
                 s.forget();
                 Err(reason)
             }
             Err(_) => {
+                // The remote learns one reason. An administrator learns what it waited for.
+                let waited = s.waiting();
+                let note = format!(
+                    "reservation for {}: no desktop within 4 s; {waited}",
+                    target.named()
+                );
+                s.notes.push_back(note);
                 s.forget();
                 Err(Reason::DesktopUnavailable)
             }
@@ -282,20 +321,16 @@ mod tests {
     };
 
     #[test]
-    fn logon_screen_is_listed_only_with_the_local_switch() {
+    fn the_service_adds_the_console_logon_screen_and_nothing_else() {
         let users = vec![login(2, 22)];
-        // Without the local administrator switch the list is what older agents report.
-        assert_eq!(with_logon_screen(users.clone(), Some(LOGON), false), users);
+        // A signed-in console, or no console attachment at all, adds nothing.
         let signed_in = ConsoleTarget {
             logon_screen: false,
             ..LOGON
         };
-        assert_eq!(
-            with_logon_screen(users.clone(), Some(signed_in), true),
-            users
-        );
-        assert_eq!(with_logon_screen(users.clone(), None, true), users);
-        let listed = with_logon_screen(users, Some(LOGON), true);
+        assert_eq!(with_logon_screen(users.clone(), Some(signed_in)), users);
+        assert_eq!(with_logon_screen(users.clone(), None), users);
+        let listed = with_logon_screen(users, Some(LOGON));
         assert_eq!(
             listed[1],
             Target {
@@ -313,9 +348,9 @@ mod tests {
     async fn logon_screen_needs_the_permission_and_only_the_secure_worker_serves_it() {
         let hub = Hub::default();
         hub.signal(Some(DeviceState::Active));
-        // The local switch lists the logon screen and offers Ctrl+Alt+Delete on it. The
+        // The service lists the logon screen and offers Ctrl+Alt+Delete on it. The
         // server opens both per ticket, and the Hub checks the ticket again.
-        hub.refresh_targets(vec![], Some(LOGON), true);
+        hub.refresh_targets(vec![], Some(LOGON));
         let status = hub.status();
         let advertised = &status.windows_desktops[0];
         assert!(advertised.logon_screen && advertised.can_request_sas && !advertised.locked);
@@ -326,18 +361,124 @@ mod tests {
             Reason::DesktopUnavailable
         );
         assert!(hub.instance().is_none() && hub.secure_launch().is_none());
-        hub.refresh_targets(vec![], None, false);
+        // Refused before any wait. The remote learns the reason; an administrator learns
+        // which, once.
+        assert_eq!(
+            hub.take_notes(),
+            [
+                "reservation for the logon screen of session 1 refused: the ticket carries no secure desktop permission"
+            ]
+        );
+        assert!(hub.take_notes().is_empty());
+        // Without a console attachment there is nothing to list. The service keeps its
+        // support: the server's policy, not a local switch, is what withholds it.
+        hub.refresh_targets(vec![], None);
         let status = hub.status();
-        assert!(status.windows_desktops.is_empty() && !status.supports_secure_desktop);
+        assert!(status.windows_desktops.is_empty() && status.supports_secure_desktop);
+    }
+
+    fn unavailable() -> Packet {
+        Packet {
+            status: Some(AgentStatus {
+                desktop_available: false,
+                unavailable_reason: Reason::DesktopUnavailable as _,
+                ..Default::default()
+            }),
+            ..Packet::new(Kind::Ready)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reservation_that_waited_in_vain_says_for_what() {
+        let hub = Hub::default();
+        hub.signal(Some(DeviceState::Active));
+        hub.refresh_targets(vec![], Some(LOGON));
+        let id = hub.status().windows_desktops[0].id.clone();
+        // The permission is in the ticket; no secure worker ever reaches the Hub.
+        hub.secure_grant(true);
+        assert_eq!(
+            hub.secure_launch(),
+            Some(SecureTarget {
+                number: 1,
+                stamp: 90,
+            })
+        );
+        assert_eq!(
+            hub.for_target(&id).await.unwrap_err(),
+            Reason::DesktopUnavailable
+        );
+        assert_eq!(
+            hub.take_notes(),
+            [
+                "reservation for the logon screen of session 1: no desktop within 4 s; permission=true console attachment=kept; secure worker wanted=true; login worker none started; secure worker none started"
+            ]
+        );
+        assert!(hub.take_notes().is_empty());
+        assert!(hub.secure_launch().is_none(), "the reservation is over");
+    }
+
+    #[test]
+    fn what_a_session_went_through_is_noted_next_to_its_reservations() {
+        let hub = Hub::default();
+        hub.noted("session 1a2b3c4d: ended after 20 ms: Bye".to_owned());
+        assert_eq!(
+            hub.take_notes(),
+            ["session 1a2b3c4d: ended after 20 ms: Bye"]
+        );
+        assert!(hub.take_notes().is_empty(), "taken once");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_note_quotes_the_secure_worker_that_offered_nothing() {
+        let hub = Hub::default();
+        hub.signal(Some(DeviceState::Active));
+        hub.refresh_targets(vec![], Some(LOGON));
+        let id = hub.status().windows_desktops[0].id.clone();
+        hub.secure_grant(true);
+        // Up on the console attachment, but not on a desktop it can show.
+        let _secure = hub.attach_side(Side::Secure, 90).unwrap();
+        hub.receive_side(Side::Secure, unavailable()).unwrap();
+        assert_eq!(
+            hub.for_target(&id).await.unwrap_err(),
+            Reason::DesktopUnavailable
+        );
+        let notes = hub.take_notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with(
+            "reservation for the logon screen of session 1: no desktop within 4 s; permission=true console attachment=kept; secure worker wanted=true; login worker none started; secure worker available=false reason=DesktopUnavailable"
+        ), "{}", notes[0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_login_worker_that_offers_nothing_is_noted_without_a_wait() {
+        let hub = Hub::default();
+        hub.signal(Some(DeviceState::Active));
+        hub.refresh_targets(vec![login(2, 22)], None);
+        let id = hub.status().windows_desktops[0].id.clone();
+        let _user = hub.attach(22).unwrap();
+        hub.receive(unavailable()).unwrap();
+        assert_eq!(
+            hub.for_target(&id).await.unwrap_err(),
+            Reason::DesktopUnavailable
+        );
+        let notes = hub.take_notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with(
+            "reservation for the desktop of session 2: the workers offer no desktop; permission=false console attachment=none; secure worker wanted=false; login worker available=false reason=DesktopUnavailable"
+        ), "{}", notes[0]);
+        // A reservation that gets its desktop leaves nothing to explain.
+        hub.receive(ready_packet()).unwrap();
+        hub.for_target(&id).await.unwrap();
+        assert!(hub.take_notes().is_empty());
     }
 
     #[test]
     fn default_selection_skips_the_logon_screen() {
         let hub = Hub::default();
         hub.signal(Some(DeviceState::Active));
-        hub.refresh_targets(vec![login(6, 66)], Some(LOGON), true);
+        hub.refresh_targets(vec![login(6, 66)], Some(LOGON));
         assert_eq!(hub.target(), Some(login(6, 66)));
-        hub.refresh_targets(vec![], Some(LOGON), true);
+        hub.refresh_targets(vec![], Some(LOGON));
         assert_eq!(hub.target(), None);
     }
 
@@ -346,13 +487,13 @@ mod tests {
         let hub = Hub::default();
         hub.signal(Some(DeviceState::Active));
         let user = login(1, 11);
-        hub.refresh_targets(vec![user], None, false);
+        hub.refresh_targets(vec![user], None);
         let old_id = hub.status().windows_desktops[0].id.clone();
         let _rx = hub.attach(user.stamp).unwrap();
         hub.receive(ready_packet()).unwrap();
         assert!(hub.instance().is_some());
         // Logout or RDP taking the console: the console returns to the logon screen.
-        hub.refresh_targets(vec![], Some(LOGON), true);
+        hub.refresh_targets(vec![], Some(LOGON));
         assert!(
             hub.instance().is_none(),
             "old frames and input must go with the worker"
@@ -360,7 +501,7 @@ mod tests {
         let logon_id = hub.status().windows_desktops[0].id.clone();
         assert_ne!(logon_id, old_id);
         // A new logon in the same session is a new user target with a new id.
-        hub.refresh_targets(vec![login(1, 12)], None, false);
+        hub.refresh_targets(vec![login(1, 12)], None);
         let ids: Vec<_> = hub
             .status()
             .windows_desktops
@@ -374,7 +515,7 @@ mod tests {
     fn security_request_needs_control_an_approved_frame_and_the_live_epoch() {
         let hub = Hub::default();
         hub.signal(Some(DeviceState::Active));
-        hub.refresh_targets(vec![login(1, 11)], None, true);
+        hub.refresh_targets(vec![login(1, 11)], None);
         let _rx = hub.attach(11).unwrap();
         hub.receive(ready_packet()).unwrap();
         let mut state = hub.0.lock().unwrap();
@@ -400,7 +541,7 @@ mod tests {
         hub.signal(Some(DeviceState::Active));
         let a = login(1, 11);
         let b = login(2, 22);
-        hub.refresh_targets(vec![a, b], None, false);
+        hub.refresh_targets(vec![a, b], None);
         let id = hub.status().windows_desktops[1].id.clone();
         assert_eq!(
             hub.for_target("").await.unwrap_err(),
@@ -416,12 +557,12 @@ mod tests {
         };
         let (result, _) = tokio::join!(biased; hub.for_target(&id), change_worker);
         assert_eq!(result.unwrap().session, 22);
-        hub.refresh_targets(vec![a, Target { locked: true, ..b }], None, false);
+        hub.refresh_targets(vec![a, Target { locked: true, ..b }], None);
         assert_eq!(
             hub.for_target(&id).await.unwrap_err(),
             Reason::DesktopUnavailable
         );
-        hub.refresh_targets(vec![a, login(2, 23)], None, false);
+        hub.refresh_targets(vec![a, login(2, 23)], None);
         assert_eq!(
             hub.for_target(&id).await.unwrap_err(),
             Reason::LocalSessionChanged
@@ -435,11 +576,11 @@ mod tests {
         let hub = Hub::default();
         hub.signal(Some(DeviceState::Active));
         let b = login(2, 22);
-        hub.refresh_targets(vec![b], None, false);
+        hub.refresh_targets(vec![b], None);
         let id = hub.status().windows_desktops[0].id.clone();
         let (result, _) = tokio::join!(biased; hub.for_target(&id), async {
-            hub.refresh_targets(vec![], None, false);
-            hub.refresh_targets(vec![b], None, false);
+            hub.refresh_targets(vec![], None);
+            hub.refresh_targets(vec![b], None);
             let _rx=hub.attach(b.stamp).unwrap();
             hub.receive(ready_packet()).unwrap();
         });
@@ -463,7 +604,7 @@ mod tests {
         let hub = Hub::companion();
         hub.signal(Some(DeviceState::Active));
         hub.configure(true, true, Some(5));
-        hub.refresh_targets(vec![login(1, 11), login(2, 22)], None, true);
+        hub.refresh_targets(vec![login(1, 11), login(2, 22)], None);
         assert!(hub.status().windows_desktops.is_empty());
         assert_eq!(
             hub.for_target(&"a".repeat(32)).await.unwrap_err(),

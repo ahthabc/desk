@@ -16,11 +16,16 @@ dependencies:
   flutter_secure_storage: ^10.0.0
   qr_flutter: ^4.1.0
   http: ^1.6.0
+  file_selector: ^1.1.0
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^6.0.0
+  # server_trust_test keeps chosen CAs in the real Windows store, in a
+  # temporary directory, where every other test uses the in-memory one.
+  flutter_secure_storage_platform_interface: ^2.1.1
+  flutter_secure_storage_windows: ^4.2.2
 
 flutter:
   uses-material-design: true

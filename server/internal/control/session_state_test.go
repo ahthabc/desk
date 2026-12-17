@@ -15,6 +15,9 @@ const (
 	eventEstablished = deskv1.SessionEventType_SESSION_EVENT_TYPE_ESTABLISHED
 	eventEnded       = deskv1.SessionEventType_SESSION_EVENT_TYPE_ENDED
 	eventFailed      = deskv1.SessionEventType_SESSION_EVENT_TYPE_FAILED
+	eventEntered     = deskv1.SessionEventType_SESSION_EVENT_TYPE_SECURE_DESKTOP_ENTERED
+	eventLeft        = deskv1.SessionEventType_SESSION_EVENT_TYPE_SECURE_DESKTOP_LEFT
+	eventLogon       = deskv1.SessionEventType_SESSION_EVENT_TYPE_LOGON
 )
 
 func stateFixture(t *testing.T) (*Server, Session) {
@@ -288,6 +291,78 @@ func TestSessionInvalidEventAndReport(t *testing.T) {
 	v, err := s.sessionReport(row.DeviceID, r)
 	if err != nil || len(v.Verdicts) != 4 || v.Verdicts[0].Proceed || !v.Verdicts[1].Proceed || !v.Verdicts[2].Proceed || v.Verdicts[3].Proceed {
 		t.Fatalf("duplicate or invalid report: %v %v", v, err)
+	}
+}
+
+func TestSessionFactsStoredOnceAndOnlyForSecureSessions(t *testing.T) {
+	s, row := stateFixture(t)
+	now := row.IssuedAtMS
+	s.Now = func() time.Time { return time.UnixMilli(now) }
+	entered := &deskv1.SessionEvent{SessionId: row.ID, Type: eventEntered, AtMs: now + 5_000, Seq: 1, Detail: "Winlogon"}
+	// 票据不带安全桌面许可的会话不会进入安全桌面。
+	if err := s.recordEvent(row.DeviceID, entered); err != errSessionEvent {
+		t.Fatal("a session without the grant filed a fact", err)
+	}
+	if err := s.DB.Model(&Session{}).Where("id = ?", row.ID).Update("secure_desktop", true).Error; err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // 断线重连后的重放
+		if err := s.recordEvent(row.DeviceID, entered); err != nil {
+			t.Fatal(err)
+		}
+	}
+	logon := &deskv1.SessionEvent{SessionId: row.ID, Type: eventLogon, AtMs: now + 8_000, Seq: 2, Detail: "alice"}
+	left := &deskv1.SessionEvent{SessionId: row.ID, Type: eventLeft, AtMs: now + 9_000, Seq: 3, Detail: "Winlogon"}
+	for _, e := range []*deskv1.SessionEvent{logon, left} {
+		if err := s.recordEvent(row.DeviceID, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var facts []SessionFact
+	if err := s.DB.Where("session_id = ?", row.ID).Order("seq").Find(&facts).Error; err != nil || len(facts) != 3 {
+		t.Fatal("facts", facts, err)
+	}
+	if facts[0].Type != "SECURE_DESKTOP_ENTERED" || facts[0].AtMS != now+5_000 || facts[0].Detail != "Winlogon" ||
+		facts[1].Type != "LOGON" || facts[1].Detail != "alice" || facts[2].Seq != 3 || facts[2].Type != "SECURE_DESKTOP_LEFT" {
+		t.Fatalf("stored facts %+v", facts)
+	}
+	if got := eventRow(t, s, row.ID); got.State != "issued" || got.SeenEvents != 0 {
+		t.Fatalf("a fact changed the session's lifecycle: %+v", got)
+	}
+
+	long := strings.Repeat("长", 65)
+	invalid := []*deskv1.SessionEvent{
+		{SessionId: row.ID, Type: eventEntered, AtMs: now, Detail: "Winlogon"},                                           // no seq
+		{SessionId: row.ID, Type: eventEntered, AtMs: now, Seq: maxFactSeq + 1, Detail: "Winlogon"},                      // seq out of range
+		{SessionId: row.ID, Type: deskv1.SessionEventType(99), AtMs: now, Seq: 4, Detail: "Winlogon"},                    // unknown type
+		{SessionId: row.ID, Type: eventEntered, AtMs: now, Seq: 4, Path: deskv1.ConnectionPath_CONNECTION_PATH_DIRECT},   // a path
+		{SessionId: row.ID, Type: eventEntered, AtMs: now, Seq: 4, Reason: deskv1.Reason_REASON_BYE, Detail: "Winlogon"}, // a reason
+		{SessionId: row.ID, Type: eventLogon, AtMs: now, Seq: 4, Detail: "alice\x00"},                                    // control character
+		{SessionId: row.ID, Type: eventLogon, AtMs: now, Seq: 4, Detail: long},                                           // too long
+		{SessionId: row.ID, Type: eventEntered, AtMs: row.IssuedAtMS - 30_001, Seq: 4, Detail: "Winlogon"},               // before the ticket window
+		{SessionId: row.ID, Type: eventEntered, AtMs: now + 60_001, Seq: 4, Detail: "Winlogon"},                          // from the future
+	}
+	for i, e := range invalid {
+		if err := s.recordEvent(row.DeviceID, e); err != errSessionEvent {
+			t.Fatalf("case %d acknowledged: %v", i, err)
+		}
+	}
+	unknown := &deskv1.SessionEvent{SessionId: row.ID, Type: eventEntered, AtMs: now, Seq: 4, Detail: "Winlogon"}
+	if err := s.recordEvent(randomID(), unknown); err != errUnknownSession {
+		t.Fatal("another device filed a fact", err)
+	}
+	// 时钟的上界和票据窗口的下界本身都接受。
+	for _, e := range []*deskv1.SessionEvent{
+		{SessionId: row.ID, Type: eventEntered, AtMs: now + 60_000, Seq: 4, Detail: "Screen-saver"},
+		{SessionId: row.ID, Type: eventLeft, AtMs: row.IssuedAtMS - 30_000, Seq: 5, Detail: ""},
+	} {
+		if err := s.recordEvent(row.DeviceID, e); err != nil {
+			t.Fatal("valid fact rejected", err)
+		}
+	}
+	var count int64
+	if err := s.DB.Model(&SessionFact{}).Where("session_id = ?", row.ID).Count(&count).Error; err != nil || count != 5 {
+		t.Fatal("invalid facts were stored", count, err)
 	}
 }
 

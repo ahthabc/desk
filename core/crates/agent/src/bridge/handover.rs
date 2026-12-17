@@ -13,9 +13,20 @@ use desk_proto::v1::Reason;
 /// (30 s) has passed. A running session ends by Stop, a reconnect reserves again.
 const UNSTARTED: Duration = Duration::from_secs(45);
 
+const LOGIN_WINDOW: Duration = Duration::from_secs(15);
+
+/// Evidence of a transition only. Never carries a reusable ticket or grants access.
+pub(super) struct ConsoleChange {
+    attachment: (u32, u64),
+    at: Instant,
+    previous: desk_net::TicketTarget,
+}
+
 /// The remote session as the service binds it.
 pub(crate) struct Session {
-    /// The ticket carries the secure desktop permission (design 4.3) and the local switch is on.
+    #[cfg(windows)]
+    _mode_guard: Option<std::fs::File>,
+    /// The ticket carries the secure desktop permission (design 4.3).
     granted: bool,
     /// WTS clock when the console was reserved. A user that signed in later joined mid-session.
     since: i64,
@@ -23,14 +34,22 @@ pub(crate) struct Session {
     console: Option<(u32, u64)>,
     /// User sessions this session already ran on, or that were signed in when it was reserved.
     logins: Vec<u64>,
+    /// Console logins since the reservation that the audit already has, by stamp (design 7).
+    logons: Vec<u64>,
     /// The remote sent input on the secure desktop during its current visit.
-    typed: bool,
+    typed: Option<Instant>,
+    ticket: Option<desk_net::TicketTarget>,
+    started_at_logon: bool,
+    change: Option<ConsoleChange>,
+    owner_approved: bool,
     /// The worker the session loop is bound to, and the desktop it reserved or started.
     bound: Option<(Side, Desktop)>,
     /// The last started desktop epoch. Zero until the session starts.
     epoch: u32,
     /// The bound worker reported its desktop gone. Stay unavailable until the loop paused.
     moving: bool,
+    /// While WTS is inconclusive only the existing pipe and subscription survive.
+    console_gap: Option<Instant>,
     reserved: Instant,
 }
 
@@ -53,12 +72,162 @@ fn filetime() -> i64 {
 }
 
 impl State {
+    pub(super) fn invalidate_login_approval(&mut self) {
+        self.pending_login = None;
+        if let Some(session) = &mut self.session {
+            session.change = None;
+            session.started_at_logon = false;
+            if session.owner_approved {
+                self.notes.push_back("stage=handoff_revoked".into());
+                self.release();
+            }
+        }
+    }
+
+    fn console_change(&self, attachment: (u32, u64)) -> Option<ConsoleChange> {
+        let session = self.session.as_ref()?;
+        let previous = session.ticket.as_ref()?;
+        let mode = self.service_mode.as_ref()?;
+        if self.allowed.is_some()
+            || !self.can_activate()
+            || !self.granted()
+            || !session.started_at_logon
+            || !self.secure()
+            || session.epoch != 1
+            || session.console?.0 == attachment.0
+            || session.typed?.elapsed() >= LOGIN_WINDOW
+            || matches!(&mode.scope, ServiceScope::LegacyLogin(account) if previous.user_id != *account)
+            || self.directory.entries.len() > 1
+        {
+            return None;
+        }
+        Some(ConsoleChange {
+            attachment,
+            at: Instant::now(),
+            previous: previous.clone(),
+        })
+    }
+
+    /// The pipe can close before the next inventory poll. Record a change only
+    /// if Windows already confirms it. The next inventory must agree with it.
+    pub(super) fn secure_exit(&mut self, observed: Option<(u32, u64)>) {
+        if self.secure.is_some() && self.secure() {
+            if let Some(change) = observed.and_then(|a| self.console_change(a)) {
+                self.pending_login = Some(change);
+                self.notes
+                    .push_back("stage=handoff_wait reason=worker_exit_console_changed".into());
+            }
+        }
+        self.set(Side::Secure, None);
+    }
+
+    /// Consume the opportunity once, on the first authenticated Start only.
+    /// The login worker's SID comes from its process handle, never a network or IPC field.
+    pub(super) fn approve_login(
+        &mut self,
+        side: Side,
+        desktop: &Desktop,
+        epoch: u32,
+        control: bool,
+    ) -> bool {
+        if side != Side::Login || epoch != 1 || self.service_mode.is_none() {
+            return false;
+        }
+        let change = self.session.as_mut().and_then(|s| s.change.take());
+        let result = self.check_login(change.as_ref(), desktop, control);
+        if let Err(reason) = result {
+            if change.is_some() {
+                self.notes
+                    .push_back(format!("stage=handoff_declined reason={reason}"));
+            }
+            return false;
+        }
+        self.session.as_mut().unwrap().owner_approved = true;
+        self.notes.push_back(if change.is_some() {
+            "stage=handoff_approved".into()
+        } else {
+            "stage=unattended_approved".into()
+        });
+        true
+    }
+
+    fn check_login(
+        &self,
+        change: Option<&ConsoleChange>,
+        desktop: &Desktop,
+        control: bool,
+    ) -> Result<(), &'static str> {
+        let session = self.session.as_ref().ok_or("no_session")?;
+        let ticket = session.ticket.as_ref().ok_or("no_ticket")?;
+        let mode = self.service_mode.as_ref().ok_or("not_configured")?;
+        // Do not rely on the monitor's last poll for an unattended Start.
+        #[cfg(windows)]
+        if let Some((store, binding)) = &self.service_store {
+            if crate::windows::approval::read(store, binding).as_ref() != Some(mode) {
+                return Err("revoked");
+            }
+        }
+        if self.allowed.is_some()
+            || !self.can_activate()
+            || !self.granted()
+            || !control
+            || !ticket.secure_desktop
+            || ticket.user_id.is_empty()
+            || ticket.session_id.is_empty()
+            || ticket.desktop_id.is_empty()
+        {
+            return Err("grant");
+        }
+        if let ServiceScope::LegacyLogin(account) = &mode.scope {
+            if change.is_none() || &ticket.user_id != account {
+                return Err("limited");
+            }
+        }
+        let attachment = session.console.ok_or("desktop")?;
+        if let Some(change) = change {
+            if ticket.user_id != change.previous.user_id
+                || ticket.session_id == change.previous.session_id
+                || ticket.desktop_id == change.previous.desktop_id
+                || ticket.issued_at_ms <= change.previous.issued_at_ms
+                || change.at.elapsed() >= LOGIN_WINDOW
+                || attachment != change.attachment
+            {
+                return Err("grant");
+            }
+        }
+        let [(target, id)] = self.directory.entries.as_slice() else {
+            return Err("inventory");
+        };
+        let worker = self.worker.as_ref().ok_or("worker")?;
+        if session.epoch != 0
+            || self.bound() != Some(Side::Login)
+            || worker.run.is_some()
+            || !worker.status.desktop_available
+            || worker.desktop.worker != desktop.worker
+            || worker.desktop.session != desktop.session
+            || id != &ticket.desktop_id
+            || self.directory.selected.as_ref() != Some(id)
+            || target.stamp != desktop.session
+            || target.transport != "console"
+            || target.locked
+            || target.logon_screen
+            || target.number != attachment.0
+            || session.console != self.console
+        {
+            return Err("desktop");
+        }
+        if worker.owner_sid.as_ref() != Some(&mode.owner) {
+            return Err("windows_account");
+        }
+        Ok(())
+    }
+
     pub(super) fn bound(&self) -> Option<Side> {
         self.session.as_ref()?.bound.map(|(side, _)| side)
     }
 
-    /// The ticket's permission and the local administrator's switch together open the
-    /// secure desktops. Either one alone leaves the session where older agents leave it.
+    /// The ticket's permission opens the secure desktops, in the Windows service. Without
+    /// it the session stays where older agents leave it: a lock only pauses.
     pub(super) fn granted(&self) -> bool {
         self.session.as_ref().is_some_and(|s| s.granted) && self.secure_support
     }
@@ -86,7 +255,7 @@ impl State {
         let bound = session.bound.map(|(side, _)| side);
         let own = bound.and_then(|side| self.side(side));
         let other = bound.map(Side::other).and_then(|side| self.side(side));
-        if session.moving {
+        if session.moving || session.console_gap.is_some() {
             return Err(Reason::DesktopUnavailable);
         }
         // The bound desktop comes first: a quick lock and unlock resumes without a move.
@@ -135,6 +304,7 @@ impl State {
         let Some(session) = &self.session else {
             return Ok(false);
         };
+        anyhow::ensure!(session.console_gap.is_none(), "console not yet verified");
         let Some(worker) = self.side(side) else {
             return Ok(false);
         };
@@ -164,11 +334,30 @@ impl State {
             return;
         };
         let previous = session.bound.map(|(side, _)| side);
+        let first = session.epoch == 0;
         session.bound = Some((side, desktop));
         session.epoch = epoch;
         session.moving = false;
         if side == Side::Login && !session.logins.contains(&desktop.session) {
             session.logins.push(desktop.session);
+        }
+        // Audit (design 7). A visit to the secure desktop begins with the session or on
+        // arriving from the user's desktop. A start that repeats an epoch is no visit.
+        let visit = match side {
+            Side::Secure if first || previous == Some(Side::Login) => {
+                Some(SessionEventType::SecureDesktopEntered)
+            }
+            Side::Login if previous == Some(Side::Secure) => {
+                Some(SessionEventType::SecureDesktopLeft)
+            }
+            _ => None,
+        };
+        if let Some(kind) = visit {
+            let name = self
+                .side(Side::Secure)
+                .map(|w| w.desktop_name.clone())
+                .unwrap_or_default();
+            self.note(kind, name);
         }
         if previous == Some(side) {
             return;
@@ -193,7 +382,7 @@ impl State {
     pub(super) fn typed(&mut self, side: Side) {
         if side == Side::Secure {
             if let Some(session) = &mut self.session {
-                session.typed = true;
+                session.typed = Some(Instant::now());
             }
         }
     }
@@ -211,19 +400,79 @@ impl State {
         };
         if side == Side::Secure && status.desktop_available && !was {
             // A new secure desktop. Only input from now on can be the remote's logon.
-            session.typed = false;
+            session.typed = None;
         }
         session.moving |= bound == Some(side) && running && !status.desktop_available;
     }
 
-    /// The service reread the console attachment and the local switch.
-    pub(super) fn holds(&mut self, console: Option<ConsoleTarget>, secure: bool) {
+    /// The service reread the console attachment. From the first reading on, this Hub is
+    /// the Windows service: it can run the secure worker, and the server's device policy
+    /// alone decides which tickets carry the permission (design 4.2, revised 2026-12-15).
+    pub(super) fn holds(&mut self, console: Option<ConsoleTarget>) {
         self.console = console.map(|c| (c.number, c.stamp));
-        self.secure_support = secure;
-        // The local administrator turned the key. The permission is gone at once.
-        if let Some(session) = &mut self.session {
-            session.granted &= secure;
+        self.secure_support = true;
+        if self.pending_login.as_ref().is_some_and(|change| {
+            Some(change.attachment) != self.console
+                || change.at.elapsed() >= LOGIN_WINDOW
+                || self.directory.entries.len() > 1
+        }) {
+            self.pending_login = None;
         }
+    }
+
+    pub(super) fn rechecking_console(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.console_gap.is_some())
+    }
+
+    /// Enumeration and the active console are sampled separately during unlock.
+    /// Do not interpret a missing sample as either a new identity or authorization.
+    pub(super) fn keep_selection(&mut self, lost: bool) -> bool {
+        let running = self
+            .session
+            .as_ref()
+            .filter(|s| s.granted && s.epoch != 0 && self.secure() && self.secure.is_some());
+        let Some(session) = running else {
+            return !lost || self.follows_console();
+        };
+        let Some(expected) = session.console else {
+            return false;
+        };
+        if self.console.is_some_and(|current| current != expected)
+            || session
+                .console_gap
+                .is_some_and(|since| since.elapsed() >= CONSOLE_RECHECK)
+        {
+            return false;
+        }
+        if self.console == Some(expected) && (!lost || self.follows_console()) {
+            if self.session.as_mut().unwrap().console_gap.take().is_some() {
+                if let Some(trace) = &self.video_probe {
+                    self.notes.push_back(format!(
+                        "video sid={} epoch={} stage=console_restored",
+                        trace.tag, trace.epoch
+                    ));
+                }
+            }
+            return true;
+        }
+        if !self.rechecking_console() {
+            let session = self.session.as_mut().unwrap();
+            session.console_gap = Some(Instant::now());
+            let worker = self.secure.as_mut().unwrap();
+            session.moving |= worker.epoch.active().is_some();
+            worker.status.desktop_available = false;
+            worker.status.unavailable_reason = Reason::DesktopUnavailable as _;
+            worker.approved_frame = false;
+            if let Some(trace) = &self.video_probe {
+                self.notes.push_back(format!(
+                    "video sid={} epoch={} stage=console_wait",
+                    trace.tag, trace.epoch
+                ));
+            }
+        }
+        true
     }
 
     /// The selected desktop left the list. A session that holds the console may follow it
@@ -279,6 +528,30 @@ impl State {
 
     /// The selected desktop is gone and the session cannot follow the console.
     pub(super) fn abandon(&mut self) {
+        if self.session.is_some() {
+            self.pending_login = self.console.and_then(|a| self.console_change(a));
+            if self.pending_login.is_some() {
+                self.notes
+                    .push_back("stage=handoff_wait reason=console_number_changed".into());
+            }
+        }
+        // Distinguish directory invalidation from worker exit. Do not log
+        // desktop keys, user identities or the attachment stamps themselves.
+        if let (Some(session), Some(trace)) = (&self.session, &self.video_probe) {
+            if session.epoch != 0 && session.epoch == trace.epoch {
+                let reason = match (session.console, self.console) {
+                    (None, _) => "target_removed",
+                    (Some(_), None) => "console_unavailable",
+                    (Some((old, _)), Some((new, _))) if old != new => "console_number_changed",
+                    (Some(old), Some(new)) if old != new => "attachment_changed",
+                    _ => "target_unavailable",
+                };
+                self.notes.push_back(format!(
+                    "video sid={} epoch={} stage=target_lost reason={reason}",
+                    trace.tag, trace.epoch
+                ));
+            }
+        }
         self.session = None;
         self.worker = None;
         self.secure = None;
@@ -297,6 +570,7 @@ impl State {
             return false;
         };
         if session.moving
+            || session.console_gap.is_some()
             || (bound.session, bound.worker) != (previous.session, previous.worker)
             || !self.side(to).is_some_and(|w| w.status.desktop_available)
         {
@@ -309,6 +583,15 @@ impl State {
                 self.granted() && console.is_some_and(|(_, stamp)| next.session == stamp)
             }
             (Side::Secure, Side::Login) => {
+                // Returning through a later lock/UAC must not extend a standing
+                // approval to a different Windows user.
+                if session.owner_approved
+                    && !self.service_mode.as_ref().is_some_and(|mode| {
+                        self.worker.as_ref().and_then(|w| w.owner_sid.as_ref()) == Some(&mode.owner)
+                    })
+                {
+                    return false;
+                }
                 let on_console = console.is_some_and(|c| self.console == Some(c));
                 let login = self
                     .directory
@@ -321,7 +604,7 @@ impl State {
                 // is the remote's own only if the remote typed on the secure desktop:
                 // someone at the keyboard who signs in does not hand over the desktop.
                 let signed_in = session.granted
-                    && session.typed
+                    && session.typed.is_some()
                     && login.is_some_and(|t| t.logon >= session.since);
                 let same =
                     console.is_some_and(|(number, _)| login.is_some_and(|t| t.number == number));
@@ -330,6 +613,60 @@ impl State {
             // The same kind of worker twice is a restart, never a handover.
             _ => false,
         }
+    }
+
+    /// A login that appeared on the console since the session reserved it is audited with
+    /// its user's name (design 7), whoever typed it. Whether the session may follow that
+    /// login is `handover`'s decision, and one that ends here is still audited first.
+    pub(super) fn logon_audit(&mut self) {
+        let fresh: Vec<(u64, String)> = {
+            let Some(session) = &self.session else {
+                return;
+            };
+            if !session.console.is_some_and(|c| self.console == Some(c)) {
+                return;
+            }
+            self.directory
+                .entries
+                .iter()
+                .filter(|(t, _)| {
+                    t.transport == "console"
+                        && !t.logon_screen
+                        && t.logon >= session.since
+                        && !session.logons.contains(&t.stamp)
+                })
+                .map(|(t, _)| {
+                    (
+                        t.stamp,
+                        self.directory
+                            .users
+                            .get(&t.stamp)
+                            .cloned()
+                            .unwrap_or_default(),
+                    )
+                })
+                .collect()
+        };
+        if let Some(session) = &mut self.session {
+            session.logons.extend(fresh.iter().map(|(stamp, _)| *stamp));
+        }
+        for (_, user) in fresh {
+            self.note(SessionEventType::Logon, user);
+        }
+    }
+
+    /// Queue an audit fact for the session loop (design 7). The oldest go first when a
+    /// session moves more often than the loop collects.
+    fn note(&mut self, kind: SessionEventType, detail: String) {
+        const LIMIT: usize = 64;
+        if self.facts.len() == LIMIT {
+            self.facts.pop_front();
+        }
+        self.facts.push_back(Fact {
+            kind,
+            detail,
+            at: Instant::now(),
+        });
     }
 
     /// Whether the worker on `side` may ask Windows for the secure attention screen on the
@@ -365,6 +702,33 @@ impl State {
         (self.console == Some((number, stamp))).then_some(SecureTarget { number, stamp })
     }
 
+    /// One line for the service's notes: what stood between a reservation and the desktop
+    /// it waited for. The permission, whether the console attachment of the ticket still
+    /// stands, whether the service was to start a secure worker, and what each worker last
+    /// said, also after it is gone.
+    pub(super) fn waiting(&self) -> String {
+        let reserved = self.session.as_ref().and_then(|s| s.console);
+        let attachment = match (reserved, self.console) {
+            (None, _) => "none",
+            (Some(reserved), Some(now)) if reserved == now => "kept",
+            _ => "changed",
+        };
+        let said = |side: Side| match self.side(side) {
+            Some(worker) => worker.describe(),
+            None => self.last_report[side as usize]
+                .as_deref()
+                .unwrap_or("none started")
+                .to_owned(),
+        };
+        format!(
+            "permission={} console attachment={attachment}; secure worker wanted={}; login worker {}; secure worker {}",
+            self.granted(),
+            self.secure_wanted().is_some(),
+            said(Side::Login),
+            said(Side::Secure),
+        )
+    }
+
     /// The desktop the session reserved or started on.
     pub(super) fn bound_desktop(&self) -> Option<Desktop> {
         self.session.as_ref()?.bound.map(|(_, desktop)| desktop)
@@ -378,7 +742,14 @@ impl State {
             .directory
             .current()
             .is_some_and(|t| t.transport == "console");
+        let screen = self.directory.entries.len() == 1
+            && self.directory.current().is_some_and(|t| t.logon_screen);
         if let Some(session) = &mut self.session {
+            session.started_at_logon = screen
+                && side == Side::Secure
+                && session.ticket.as_ref().is_some_and(|ticket| {
+                    Some(&ticket.desktop_id) == self.directory.selected.as_ref()
+                });
             session.bound = Some((side, desktop));
             if !on_console {
                 // The permission never leaves the console, whatever the ticket says.
@@ -391,11 +762,44 @@ impl State {
 }
 
 impl Hub {
+    #[cfg(test)]
+    pub(super) fn secure_grant(&self, granted: bool) {
+        self.reserve(granted, None);
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn service_store(&self, store: &crate::Store, binding: String) {
+        self.0.lock().unwrap().service_store = Some((crate::Store(store.0.clone()), binding));
+    }
+
+    pub(crate) fn service_mode(&self, approval: Option<ServiceMode>) {
+        let mut s = self.0.lock().unwrap();
+        if s.service_mode != approval {
+            s.invalidate_login_approval();
+            s.service_mode = approval;
+        }
+    }
+
     /// A verified ticket is about to reserve the console (design 4.3). The service may
     /// now start the secure worker for the attachment the ticket will name: the server
     /// signs the permission for console desktops only, and `reserved` checks that.
-    pub(super) fn reserve(&self, granted: bool) {
+    pub(super) fn reserve(&self, granted: bool, ticket: Option<desk_net::TicketTarget>) {
         let mut s = self.0.lock().unwrap();
+        #[cfg(windows)]
+        let guard = if let Some(path) = s.service_store.as_ref().map(|(store, _)| store.0.clone()) {
+            // The local mode dialog and a service session must never overlap.
+            s.expires();
+            if s.session.as_ref().is_some_and(|session| session.epoch == 0) {
+                s.forget();
+            }
+            let Ok(guard) = crate::Store(path).lock("unattended.lock") else {
+                s.pending_login = None;
+                return;
+            };
+            Some(guard)
+        } else {
+            None
+        };
         let logins = s
             .directory
             .entries
@@ -404,14 +808,22 @@ impl Hub {
             .map(|(t, _)| t.stamp)
             .collect();
         s.session = Some(Session {
+            #[cfg(windows)]
+            _mode_guard: guard,
             granted,
             since: filetime(),
             console: s.console,
             logins,
-            typed: false,
+            logons: Vec::new(),
+            typed: None,
+            ticket,
+            started_at_logon: false,
+            change: s.pending_login.take(),
+            owner_approved: false,
             bound: None,
             epoch: 0,
             moving: false,
+            console_gap: None,
             reserved: Instant::now(),
         });
     }
@@ -433,7 +845,7 @@ impl Hub {
     pub(crate) fn secure_launch(&self) -> Option<SecureTarget> {
         let mut s = self.0.lock().unwrap();
         s.expires();
-        if s.secure.is_some() {
+        if s.secure.is_some() || s.rechecking_console() {
             return None;
         }
         s.secure_wanted()
@@ -445,7 +857,23 @@ impl Hub {
     pub(crate) fn secure_needed(&self, target: SecureTarget) -> bool {
         let mut s = self.0.lock().unwrap();
         s.expires();
+        if let Some(session) = &s.session {
+            if let Some(since) = session.console_gap {
+                return since.elapsed() < CONSOLE_RECHECK
+                    && s.granted()
+                    && s.secure()
+                    && s.secure.is_some()
+                    && session.console == Some((target.number, target.stamp));
+            }
+        }
         s.secure_wanted() == Some(target)
+    }
+
+    /// The lines a reservation left for an administrator, oldest first, each taken once.
+    /// Only the service writes them; the remote is told nothing beyond the reason code.
+    pub(crate) fn take_notes(&self) -> Vec<String> {
+        let mut s = self.0.lock().unwrap();
+        s.notes.drain(..).collect()
     }
 }
 
@@ -544,7 +972,7 @@ mod tests {
     async fn signed_in() -> Result<(Hub, mpsc::Receiver<Packet>, mpsc::Receiver<Packet>, Desktop)> {
         let hub = Hub::default();
         hub.signal(Some(DeviceState::Active));
-        hub.refresh_targets(vec![console_user(11, -1)], Some(CONSOLE), true);
+        hub.refresh_targets(vec![console_user(11, -1)], Some(CONSOLE));
         assert!(hub.status().supports_secure_desktop);
         assert!(
             hub.secure_launch().is_none(),
@@ -659,7 +1087,7 @@ mod tests {
     async fn without_the_permission_a_lock_only_pauses() -> Result<()> {
         let hub = Hub::default();
         hub.signal(Some(DeviceState::Active));
-        hub.refresh_targets(vec![console_user(11, -1)], Some(CONSOLE), true);
+        hub.refresh_targets(vec![console_user(11, -1)], Some(CONSOLE));
         hub.secure_grant(false);
         assert!(
             hub.secure_launch().is_none(),
@@ -690,7 +1118,7 @@ mod tests {
     ) -> Result<(Hub, mpsc::Receiver<Packet>, Desktop, Desktop)> {
         let hub = Hub::default();
         hub.signal(Some(DeviceState::Active));
-        hub.refresh_targets(vec![], Some(SCREEN), true);
+        hub.refresh_targets(vec![], Some(SCREEN));
         hub.secure_grant(true);
         let mut secure = hub.attach_side(Side::Secure, 90).unwrap();
         hub.receive_side(Side::Secure, report(true))?;
@@ -704,7 +1132,7 @@ mod tests {
             assert_eq!(secure.try_recv()?.kind(), Kind::Input);
         }
         // The console is now the user's desktop. The selection follows it.
-        hub.refresh_targets(vec![console_user(11, logon)], Some(CONSOLE), true);
+        hub.refresh_targets(vec![console_user(11, logon)], Some(CONSOLE));
         assert_eq!(hub.target(), Some(console_user(11, logon)));
         hub.receive_side(Side::Secure, report(false))?;
         hub.command(Command::Pause)?;
@@ -714,6 +1142,61 @@ mod tests {
         let desktop = hub.desktop().unwrap();
         assert_eq!(desktop.session, 11);
         Ok((hub, user, screen, desktop))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capture_denial_before_directory_refresh_keeps_the_subscription_until_handover()
+    -> Result<()> {
+        let hub = Hub::default();
+        hub.signal(Some(DeviceState::Active));
+        hub.refresh_targets(vec![], Some(SCREEN));
+        hub.secure_grant(true);
+        let mut secure = hub.attach_side(Side::Secure, SCREEN.stamp)?;
+        hub.receive_side(Side::Secure, secure_report(true))?;
+        let screen = hub.for_target(&listed(&hub, true)).await.unwrap();
+        hub.video_epoch("847aa7b2", 1);
+        start(&hub, screen, 1)?;
+        let run = secure.try_recv()?.session;
+        let mut frames = hub.subscribe();
+        hub.receive_side(Side::Secure, frame(run, 1))?;
+        assert_eq!(frames.try_recv()?.0, 1);
+        key(&hub, 1)?;
+        assert_eq!(secure.try_recv()?.kind(), Kind::Input);
+        hub.receive_side(
+            Side::Secure,
+            Packet {
+                session: run,
+                epoch: 1,
+                sample: Some(VideoSample {
+                    stage: VideoStage::CaptureDenied as _,
+                    ..Default::default()
+                }),
+                ..Packet::new(Kind::VideoNote)
+            },
+        )?;
+        assert!(
+            hub.take_notes()
+                .iter()
+                .any(|line| line.contains("stage=capture_denied_pause"))
+        );
+        hub.receive_side(Side::Secure, secure_report(false))?;
+        assert_eq!(hub.desktop().unwrap_err(), Reason::DesktopUnavailable);
+        hub.command(Command::Pause)?;
+        assert_eq!(secure.try_recv()?.kind(), Kind::Pause);
+        hub.refresh_targets(vec![], Some(SCREEN));
+        assert_eq!(hub.desktop().unwrap_err(), Reason::DesktopUnavailable);
+        assert!(!frames.is_closed());
+        hub.refresh_targets(vec![console_user(11, i64::MAX)], Some(CONSOLE));
+        let mut user = hub.attach(11)?;
+        hub.receive(report(true))?;
+        let desktop = hub.desktop().unwrap();
+        assert!(hub.handover(&screen, &desktop));
+        start(&hub, desktop, 2)?;
+        let login = user.try_recv()?;
+        hub.receive_side(Side::Secure, frame(run, 1))?;
+        hub.receive(frame(login.session, 2))?;
+        assert_eq!(frames.try_recv()?.0, 2);
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
@@ -746,6 +1229,211 @@ mod tests {
         Ok(())
     }
 
+    /// The secure worker's report, naming the desktop it is attached to.
+    fn secure_report(available: bool) -> Packet {
+        Packet {
+            desktop: "Winlogon".into(),
+            ..report(available)
+        }
+    }
+
+    fn audit(hub: &Hub) -> Vec<(SessionEventType, String)> {
+        hub.facts()
+            .into_iter()
+            .map(|fact| (fact.kind, fact.detail))
+            .collect()
+    }
+
+    /// The remote holds the logon screen, then a user signs in on the console. `typed`:
+    /// the remote sent input there. The console is now the user's desktop and the loop
+    /// has paused.
+    async fn logon_during(typed: bool) -> Result<(Hub, mpsc::Receiver<Packet>, Desktop, Desktop)> {
+        let hub = Hub::default();
+        hub.signal(Some(DeviceState::Active));
+        hub.refresh_targets(vec![], Some(SCREEN));
+        hub.secure_grant(true);
+        let mut secure = hub.attach_side(Side::Secure, 90).unwrap();
+        hub.receive_side(Side::Secure, secure_report(true))?;
+        let screen = hub.for_target(&listed(&hub, true)).await.unwrap();
+        start(&hub, screen, 1)?;
+        assert_eq!(secure.try_recv()?.kind(), Kind::Start);
+        if typed {
+            key(&hub, 1)?;
+            assert_eq!(secure.try_recv()?.kind(), Kind::Input);
+        }
+        // Windows signed a user in. The service reads the console again and asks its name.
+        hub.logon_users([(11, "alice".into())]);
+        hub.refresh_targets(vec![console_user(11, i64::MAX)], Some(CONSOLE));
+        hub.receive_side(Side::Secure, secure_report(false))?;
+        hub.command(Command::Pause)?;
+        assert_eq!(secure.try_recv()?.kind(), Kind::Pause);
+        let user = hub.attach(11).unwrap();
+        hub.receive(report(true))?;
+        let desktop = hub.desktop().unwrap();
+        assert_eq!(desktop.session, 11);
+        Ok((hub, user, screen, desktop))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_logon_during_the_session_is_audited_with_the_users_name_once() -> Result<()> {
+        let (hub, mut user, screen, desktop) = logon_during(true).await?;
+        assert_eq!(
+            audit(&hub),
+            [
+                (SessionEventType::SecureDesktopEntered, "Winlogon".into()),
+                (SessionEventType::Logon, "alice".into()),
+            ],
+            "a session that begins on the logon screen enters it too"
+        );
+        // Every later reading of the console sees the same login.
+        hub.refresh_targets(vec![console_user(11, i64::MAX)], Some(CONSOLE));
+        assert!(audit(&hub).is_empty(), "one login, one audit event");
+        // The session follows the remote's own logon and leaves the secure desktop.
+        assert!(hub.handover(&screen, &desktop));
+        start(&hub, desktop, 2)?;
+        assert_eq!(user.try_recv()?.kind(), Kind::Start);
+        assert_eq!(
+            audit(&hub),
+            [(SessionEventType::SecureDesktopLeft, "Winlogon".into())]
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_logon_someone_else_typed_is_audited_too() -> Result<()> {
+        // Someone at the keyboard signed in. The session ends; the logon is on record.
+        let (hub, _user, screen, desktop) = logon_during(false).await?;
+        assert!(!hub.handover(&screen, &desktop));
+        assert_eq!(
+            audit(&hub).last(),
+            Some(&(SessionEventType::Logon, "alice".into()))
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lock_and_unlock_are_audited_and_an_unlocked_user_did_not_log_on() -> Result<()> {
+        let (hub, mut user, mut secure, desktop) = signed_in().await?;
+        assert!(
+            audit(&hub).is_empty(),
+            "a session on a user's desktop enters nothing"
+        );
+        // The console locked. The user signed in before the session.
+        hub.logon_users([(11, "alice".into())]);
+        hub.refresh_targets(
+            vec![Target {
+                locked: true,
+                ..console_user(11, -1)
+            }],
+            Some(CONSOLE),
+        );
+        hub.receive(report(false))?;
+        hub.receive_side(Side::Secure, secure_report(true))?;
+        hub.command(Command::Pause)?;
+        assert_eq!(user.try_recv()?.kind(), Kind::Pause);
+        let lock = hub.desktop().unwrap();
+        assert!(hub.handover(&desktop, &lock));
+        start(&hub, lock, 2)?;
+        assert_eq!(secure.try_recv()?.kind(), Kind::Start);
+        assert_eq!(
+            audit(&hub),
+            [(SessionEventType::SecureDesktopEntered, "Winlogon".into())]
+        );
+        // Unlocked: back on the same user's desktop, which is no logon.
+        hub.receive_side(Side::Secure, secure_report(false))?;
+        hub.command(Command::Pause)?;
+        hub.receive(report(true))?;
+        let back = hub.desktop().unwrap();
+        assert!(hub.handover(&lock, &back));
+        start(&hub, back, 3)?;
+        assert_eq!(user.try_recv()?.kind(), Kind::Start);
+        assert_eq!(
+            audit(&hub),
+            [(SessionEventType::SecureDesktopLeft, "Winlogon".into())]
+        );
+        drop(secure);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_starts_on_a_locked_console_enters_the_secure_desktop() -> Result<()> {
+        let (hub, pipe, mut process) = reserved_pipe().await?;
+        secure_report(true).send(&mut process).await?;
+        let reported = |hub: &Hub| {
+            hub.0
+                .lock()
+                .unwrap()
+                .side(Side::Secure)
+                .is_some_and(|w| w.status.desktop_available)
+        };
+        for _ in 0..100 {
+            if reported(&hub) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(reported(&hub));
+        let screen = hub.for_target(&listed(&hub, false)).await.unwrap();
+        start(&hub, screen, 1)?;
+        assert_eq!(
+            Packet::read(&mut process, 4096)
+                .await
+                .context("start")?
+                .kind(),
+            Kind::Start
+        );
+        assert_eq!(
+            audit(&hub),
+            [(SessionEventType::SecureDesktopEntered, "Winlogon".into())]
+        );
+        hub.command(Command::Stop)?;
+        assert_eq!(
+            audit(&hub),
+            [],
+            "a session that ends on the secure desktop never left it"
+        );
+        closes(pipe).await?;
+        Ok(())
+    }
+
+    #[test]
+    fn the_logon_screen_is_reported_with_the_desktop_the_server_may_hide() -> Result<()> {
+        let hub = Hub::default();
+        assert_eq!(hub.status().windows_logon_screen, None, "nothing read yet");
+        // The console sits at its logon screen. The service lists it; the server keeps
+        // it from accounts whose tickets carry no permission.
+        hub.logon_screen(Some(true));
+        hub.refresh_targets(vec![], Some(SCREEN));
+        let status = hub.status();
+        assert_eq!(status.windows_logon_screen, Some(true));
+        assert_eq!(status.windows_desktops.len(), 1);
+        assert!(status.supports_secure_desktop);
+        // RDP took the console: nothing to report and nothing to list.
+        hub.logon_screen(None);
+        hub.refresh_targets(vec![], None);
+        let status = hub.status();
+        assert_eq!(status.windows_logon_screen, None);
+        assert!(status.windows_desktops.is_empty());
+        assert!(
+            status.supports_secure_desktop,
+            "the server's policy withholds access, never a local switch"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_audit_keeps_the_latest_facts_of_a_session_that_keeps_moving() {
+        let hub = Hub::default();
+        {
+            let mut state = hub.0.lock().unwrap();
+            for _ in 0..70 {
+                state.note(SessionEventType::SecureDesktopEntered, "Winlogon".into());
+            }
+        }
+        assert_eq!(hub.facts().len(), 64);
+        assert!(hub.facts().is_empty(), "collected once");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_locked_console_is_served_by_the_secure_worker_and_unlocks_into_its_own_login()
     -> Result<()> {
@@ -757,7 +1445,6 @@ mod tests {
                 ..console_user(11, -1)
             }],
             Some(CONSOLE),
-            true,
         );
         // Without the permission a locked console stays closed, as before.
         hub.secure_grant(false);
@@ -776,7 +1463,7 @@ mod tests {
         start(&hub, screen, 1)?;
         assert_eq!(secure.try_recv()?.kind(), Kind::Start);
         // Unlock: the login that was signed in when the session was reserved.
-        hub.refresh_targets(vec![console_user(11, -1)], Some(CONSOLE), true);
+        hub.refresh_targets(vec![console_user(11, -1)], Some(CONSOLE));
         hub.receive_side(Side::Secure, report(false))?;
         hub.command(Command::Pause)?;
         assert_eq!(secure.try_recv()?.kind(), Kind::Pause);
@@ -799,7 +1486,7 @@ mod tests {
         // On the logon screen.
         let hub = Hub::default();
         hub.signal(Some(DeviceState::Active));
-        hub.refresh_targets(vec![], Some(SCREEN), true);
+        hub.refresh_targets(vec![], Some(SCREEN));
         hub.secure_grant(true);
         let mut secure = hub.attach_side(Side::Secure, 90).unwrap();
         hub.receive_side(Side::Secure, report(true))?;
@@ -825,17 +1512,490 @@ mod tests {
         assert!(!hub.0.lock().unwrap().sas(Side::Secure, selected, 1));
 
         // Without the permission a lock is closed to everyone, as before.
-        let (hub, user, secure, _desktop) = signed_in().await?;
-        hub.refresh_targets(vec![console_user(11, -1)], None, false);
-        hub.receive(report(false))?;
-        hub.command(Command::Pause)?;
+        let hub = Hub::default();
+        hub.signal(Some(DeviceState::Active));
         let locked = Target {
             locked: true,
             ..console_user(11, -1)
         };
+        hub.refresh_targets(vec![locked], Some(CONSOLE));
+        hub.secure_grant(false);
+        let user = hub.attach(11).unwrap();
+        hub.receive(report(true))?;
+        let secure = hub.attach_side(Side::Secure, 90).unwrap();
+        hub.receive_side(Side::Secure, report(true))?;
         assert!(!hub.0.lock().unwrap().sas(Side::Login, locked, 1));
         assert!(!hub.0.lock().unwrap().sas(Side::Secure, locked, 1));
         drop((user, secure));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_console_gap_pauses_and_preserves_the_video_subscription() -> Result<()> {
+        let hub = Hub::default();
+        hub.signal(Some(DeviceState::Active));
+        let user = console_user(11, -1);
+        hub.refresh_targets(
+            vec![Target {
+                locked: true,
+                ..user
+            }],
+            Some(CONSOLE),
+        );
+        hub.secure_grant(true);
+        let mut secure = hub.attach_side(Side::Secure, ATTACHMENT.stamp).unwrap();
+        hub.receive_side(Side::Secure, report(true))?;
+        let lock = hub.for_target(&listed(&hub, false)).await.unwrap();
+        hub.video_epoch("0123abcd", 1);
+        start(&hub, lock, 1)?;
+        let run = secure.try_recv()?.session;
+        let mut frames = hub.subscribe();
+        hub.refresh_targets(vec![], None);
+        assert_eq!(hub.desktop().unwrap_err(), Reason::DesktopUnavailable);
+        assert_eq!(hub.instance(), Some((lock.session, lock.worker)));
+        assert!(hub.secure_needed(ATTACHMENT));
+        assert!(hub.secure_launch().is_none());
+        hub.receive_side(Side::Secure, report(true))?;
+        hub.receive_side(Side::Secure, frame(run, 1))?;
+        key(&hub, 1)?;
+        assert!(frames.try_recv().is_err() && !frames.is_closed());
+        assert!(secure.try_recv().is_err());
+        hub.command(Command::Pause)?;
+        assert_eq!(secure.try_recv()?.kind(), Kind::Pause);
+        hub.receive_side(Side::Secure, report(true))?;
+        assert_eq!(hub.desktop().unwrap_err(), Reason::DesktopUnavailable);
+        // The console comes back before the directory can enumerate its user.
+        hub.refresh_targets(vec![], Some(CONSOLE));
+        assert_eq!(hub.desktop().unwrap_err(), Reason::DesktopUnavailable);
+        hub.refresh_targets(vec![user], Some(CONSOLE));
+        let notes = hub.take_notes();
+        assert_eq!(
+            notes
+                .iter()
+                .filter(|s| s.contains("stage=console_wait"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            notes
+                .iter()
+                .filter(|s| s.contains("stage=console_restored"))
+                .count(),
+            1
+        );
+        let mut login = hub.attach(user.stamp)?;
+        hub.receive(report(true))?;
+        let target = hub.desktop().unwrap();
+        assert!(hub.handover(&lock, &target));
+        start(&hub, target, 2)?;
+        let cmd = login.try_recv()?;
+        assert!(cmd.consented && cmd.epoch == 2);
+        hub.receive_side(Side::Secure, frame(run, 1))?;
+        hub.receive(frame(cmd.session, 2))?;
+        assert_eq!(frames.try_recv()?.0, 2);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unresolved_or_replaced_console_never_resumes_the_paused_session() -> Result<()> {
+        for replacement in [
+            None,
+            Some(ConsoleTarget {
+                stamp: 91,
+                ..SCREEN
+            }),
+        ] {
+            let hub = Hub::default();
+            hub.signal(Some(DeviceState::Active));
+            hub.refresh_targets(vec![], Some(SCREEN));
+            hub.secure_grant(true);
+            let mut secure = hub.attach_side(Side::Secure, ATTACHMENT.stamp).unwrap();
+            hub.receive_side(Side::Secure, report(true))?;
+            let screen = hub.for_target(&listed(&hub, true)).await.unwrap();
+            start(&hub, screen, 1)?;
+            secure.try_recv()?;
+            hub.refresh_targets(vec![], None);
+            assert!(hub.secure_needed(ATTACHMENT));
+            if replacement.is_none() {
+                tokio::time::advance(Duration::from_secs(6)).await;
+            }
+            hub.refresh_targets(vec![], replacement);
+            assert!(hub.instance().is_none());
+            assert!(!hub.secure_needed(ATTACHMENT));
+            assert!(secure.is_closed());
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_console_number_after_logon_requires_a_new_approval() -> Result<()> {
+        let hub = Hub::default();
+        hub.signal(Some(DeviceState::Active));
+        hub.refresh_targets(vec![], Some(SCREEN));
+        hub.secure_grant(true);
+        let mut secure = hub.attach_side(Side::Secure, SCREEN.stamp).unwrap();
+        hub.receive_side(Side::Secure, report(true))?;
+        let screen = hub.for_target(&listed(&hub, true)).await.unwrap();
+        hub.video_epoch("0123abcd", 1);
+        start(&hub, screen, 1)?;
+        assert_eq!(secure.try_recv()?.kind(), Kind::Start);
+        key(&hub, 1)?;
+        assert_eq!(secure.try_recv()?.kind(), Kind::Input);
+
+        // A previously signed-in desktop becomes the console in Windows session 2.
+        let user = Target {
+            number: 2,
+            ..console_user(22, -1)
+        };
+        let console = ConsoleTarget {
+            number: 2,
+            stamp: 91,
+            ..CONSOLE
+        };
+        hub.refresh_targets(vec![user], Some(console));
+        assert!(hub.take_notes().iter().any(|line| line
+            == "video sid=0123abcd epoch=1 stage=target_lost reason=console_number_changed"));
+        assert!(hub.instance().is_none());
+        assert!(!hub.secure_needed(ATTACHMENT));
+        let mut login = hub.attach(user.stamp)?;
+        hub.receive(report(true))?;
+        hub.secure_grant(true);
+        let desktop = hub.for_target(&listed(&hub, false)).await.unwrap();
+        assert!(!hub.handover(&screen, &desktop));
+        start(&hub, desktop, 1)?;
+        let cmd = login.try_recv()?;
+        assert_eq!(cmd.kind(), Kind::Start);
+        assert!(!cmd.consented);
+        Ok(())
+    }
+
+    const ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
+    const OWNER: &str = "S-1-5-21-123-456-789-1000";
+
+    async fn switched(
+        input: bool,
+        early_exit: Option<(u32, u64)>,
+    ) -> Result<(Hub, Target, desk_net::TicketTarget)> {
+        switch_with(ServiceScope::LegacyLogin(ACCOUNT.into()), input, early_exit).await
+    }
+
+    async fn switch_with(
+        scope: ServiceScope,
+        input: bool,
+        early_exit: Option<(u32, u64)>,
+    ) -> Result<(Hub, Target, desk_net::TicketTarget)> {
+        let hub = Hub::default();
+        hub.signal(Some(DeviceState::Active));
+        hub.service_mode(Some(ServiceMode {
+            owner: OWNER.into(),
+            scope,
+        }));
+        hub.refresh_targets(vec![], Some(SCREEN));
+        let mut grant = desk_net::TicketTarget {
+            user_id: ACCOUNT.into(),
+            session_id: "before".into(),
+            issued_at_ms: 100,
+            desktop_id: listed(&hub, true),
+            secure_desktop: true,
+        };
+        hub.verified_grant(&grant);
+        let mut secure = hub.attach_side(Side::Secure, SCREEN.stamp)?;
+        hub.receive_side(Side::Secure, report(true))?;
+        let screen = hub.for_target(&grant.desktop_id).await.unwrap();
+        start(&hub, screen, 1)?;
+        assert_eq!(secure.try_recv()?.kind(), Kind::Start);
+        if input {
+            key(&hub, 1)?;
+            assert_eq!(secure.try_recv()?.kind(), Kind::Input);
+        }
+        hub.receive_side(Side::Secure, report(false))?;
+        hub.command(Command::Pause)?;
+        if early_exit.is_some() {
+            hub.0.lock().unwrap().secure_exit(early_exit);
+            hub.command(Command::Stop)?;
+        } else {
+            hub.detach_side(Side::Secure);
+        }
+        let user = Target {
+            number: 2,
+            ..console_user(22, -1)
+        };
+        hub.refresh_targets(
+            vec![user],
+            Some(ConsoleTarget {
+                number: 2,
+                stamp: 91,
+                ..CONSOLE
+            }),
+        );
+        hub.command(Command::Stop)?;
+        grant.desktop_id = listed(&hub, false);
+        grant.session_id = "after".into();
+        grant.issued_at_ms += 1000;
+        Ok((hub, user, grant))
+    }
+
+    async fn new_start(
+        hub: &Hub,
+        user: Target,
+        grant: &desk_net::TicketTarget,
+        sid: &str,
+    ) -> Result<(bool, mpsc::Receiver<Packet>)> {
+        let mut login = hub.attach_peer(Side::Login, user.stamp, Some(sid.into()))?;
+        hub.receive(report(true))?;
+        hub.verified_grant(grant);
+        let desktop = hub.for_target(&listed(hub, false)).await.unwrap();
+        start(hub, desktop, 1)?;
+        let cmd = login.try_recv()?;
+        assert_eq!(cmd.kind(), Kind::Start);
+        Ok((cmd.consented, login))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn service_unattended_revalidates_new_grant_for_the_same_owner() -> Result<()> {
+        for case in [
+            "ok",
+            "early",
+            "sid",
+            "controller",
+            "grant",
+            "stale",
+            "expired",
+            "revoked",
+        ] {
+            let early = (case == "early").then_some((2, 91));
+            let (hub, user, mut grant) =
+                switch_with(ServiceScope::ServerPolicy, true, early).await?;
+            let mut sid = OWNER;
+            match case {
+                "sid" => sid = "S-1-5-21-1-2-3-4",
+                "controller" => grant.user_id = "other".into(),
+                "grant" => grant.secure_desktop = false,
+                "stale" => grant.session_id = "before".into(),
+                "expired" => tokio::time::advance(LOGIN_WINDOW).await,
+                "revoked" => hub.service_mode(None),
+                _ => (),
+            }
+            let (approved, login) = new_start(&hub, user, &grant, sid).await?;
+            assert_eq!(approved, matches!(case, "ok" | "early"), "{case}");
+            if approved {
+                assert!(
+                    hub.take_notes()
+                        .iter()
+                        .any(|s| s == "stage=handoff_approved")
+                );
+                hub.service_mode(None);
+                assert!(login.is_closed());
+                assert!(hub.instance().is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn same_service_mode_controls_initial_console_access() -> Result<()> {
+        for case in [
+            "ok",
+            "rdp",
+            "no_permission",
+            "no_mode",
+            "wrong_owner",
+            "legacy",
+        ] {
+            let hub = Hub::default();
+            hub.signal(Some(DeviceState::Active));
+            if case != "no_mode" {
+                hub.service_mode(Some(ServiceMode {
+                    owner: OWNER.into(),
+                    scope: if case == "legacy" {
+                        ServiceScope::LegacyLogin(ACCOUNT.into())
+                    } else {
+                        ServiceScope::ServerPolicy
+                    },
+                }));
+            }
+            let mut user = console_user(22, -1);
+            if case == "rdp" {
+                user.transport = "rdp";
+            }
+            hub.refresh_targets(vec![user], Some(CONSOLE));
+            let grant = desk_net::TicketTarget {
+                user_id: ACCOUNT.into(),
+                session_id: "current".into(),
+                issued_at_ms: 100,
+                desktop_id: listed(&hub, false),
+                secure_desktop: case != "no_permission",
+            };
+            let sid = if case == "wrong_owner" {
+                "other"
+            } else {
+                OWNER
+            };
+            let (approved, _login) = new_start(&hub, user, &grant, sid).await?;
+            assert_eq!(approved, case == "ok", "{case}");
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn service_rereads_the_unattended_setting_before_start() -> Result<()> {
+        for revoked in [true, false] {
+            let (hub, user, grant) = switch_with(ServiceScope::ServerPolicy, true, None).await?;
+            let dir = tempfile::tempdir()?;
+            let store = crate::Store(dir.path().to_owned());
+            let approval = serde_json::json!({
+                "use_server_policy": true, "owner": OWNER, "enrollment": "binding"
+            });
+            std::fs::write(
+                store.0.join("unattended-v1.json"),
+                serde_json::to_vec(&approval)?,
+            )?;
+            hub.service_store(&store, "binding".into());
+            if revoked {
+                crate::windows::approval::remove(&store)?;
+            }
+            let (ok, _login) = new_start(&hub, user, &grant, OWNER).await?;
+            assert_eq!(ok, !revoked);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn service_mode_dialog_and_remote_reservations_exclude_one_another() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = crate::Store(dir.path().to_owned());
+        let hub = Hub::default();
+        hub.service_store(&store, "test".into());
+        hub.signal(Some(DeviceState::Active));
+        hub.refresh_targets(vec![], Some(SCREEN));
+        let configuring = store.lock("unattended.lock")?;
+        hub.secure_grant(true);
+        assert!(matches!(
+            hub.initial_desktop(&listed(&hub, true)).await,
+            Err(Reason::DeviceBusy)
+        ));
+        assert!(hub.secure_launch().is_none());
+        drop(configuring);
+        hub.secure_grant(true);
+        assert!(hub.secure_launch().is_some());
+        assert!(store.lock("unattended.lock").is_err());
+        hub.command(Command::Stop)?;
+        assert!(store.lock("unattended.lock").is_ok());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn matched_post_login_approval_is_revocable_and_single_use() -> Result<()> {
+        for offline in [true, false] {
+            let (hub, user, mut grant) = switched(true, None).await?;
+            let (approved, login) = new_start(&hub, user, &grant, OWNER).await?;
+            assert!(approved);
+            assert!(
+                hub.take_notes()
+                    .iter()
+                    .any(|line| line == "stage=handoff_approved")
+            );
+            if offline {
+                hub.signal(None);
+                hub.signal(Some(DeviceState::Active));
+            } else {
+                hub.service_mode(None);
+                hub.service_mode(Some(ServiceMode {
+                    owner: OWNER.into(),
+                    scope: ServiceScope::LegacyLogin(ACCOUNT.into()),
+                }));
+            }
+            assert!(login.is_closed());
+            assert!(hub.instance().is_none());
+            grant.session_id = "third".into();
+            grant.issued_at_ms += 100;
+            assert!(!new_start(&hub, user, &grant, OWNER).await?.0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn post_login_needs_fresh_grant_exact_accounts_and_console() -> Result<()> {
+        for case in [
+            "idle",
+            "account",
+            "sid",
+            "session",
+            "time",
+            "expired",
+            "revoked",
+            "permission",
+            "desktop",
+            "new_attachment",
+            "rdp",
+            "multiple",
+            "offline",
+        ] {
+            let (hub, user, mut grant) = switched(case != "idle", None).await?;
+            let mut sid = OWNER;
+            let console = ConsoleTarget {
+                number: 2,
+                stamp: 91,
+                ..CONSOLE
+            };
+            match case {
+                "idle" => (),
+                "account" => grant.user_id = "other".into(),
+                "sid" => sid = "S-1-5-21-123-456-789-1001",
+                "session" => grant.session_id = "before".into(),
+                "time" => grant.issued_at_ms = 100,
+                "expired" => tokio::time::advance(LOGIN_WINDOW).await,
+                "revoked" => hub.service_mode(None),
+                "permission" => grant.secure_desktop = false,
+                "desktop" => grant.desktop_id = "wrong".into(),
+                "new_attachment" => hub.refresh_targets(
+                    vec![user],
+                    Some(ConsoleTarget {
+                        stamp: 92,
+                        ..console
+                    }),
+                ),
+                "rdp" => hub.refresh_targets(
+                    vec![Target {
+                        transport: "rdp",
+                        ..user
+                    }],
+                    Some(console),
+                ),
+                "multiple" => hub.refresh_targets(
+                    vec![
+                        user,
+                        Target {
+                            number: 3,
+                            stamp: 44,
+                            transport: "rdp",
+                            ..user
+                        },
+                    ],
+                    Some(console),
+                ),
+                "offline" => {
+                    hub.signal(None);
+                    hub.signal(Some(DeviceState::Active));
+                }
+                _ => unreachable!(),
+            }
+            assert!(!new_start(&hub, user, &grant, sid).await?.0, "{case}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn early_secure_exit_needs_the_same_new_attachment_at_inventory() -> Result<()> {
+        for observed in [(2, 91), (2, 92), (1, 90), (3, 91)] {
+            let (hub, user, grant) = switched(true, Some(observed)).await?;
+            assert_eq!(
+                new_start(&hub, user, &grant, OWNER).await?.0,
+                observed == (2, 91)
+            );
+        }
         Ok(())
     }
 
@@ -851,7 +2011,6 @@ mod tests {
                 stamp: 91,
                 ..SCREEN
             }),
-            true,
         );
         assert!(
             hub.instance().is_none(),
@@ -862,24 +2021,9 @@ mod tests {
 
         // A new login in the same session number is another user's desktop.
         let (hub, user, secure, _desktop) = signed_in().await?;
-        hub.refresh_targets(vec![console_user(12, i64::MAX)], Some(CONSOLE), true);
+        hub.refresh_targets(vec![console_user(12, i64::MAX)], Some(CONSOLE));
         assert!(hub.instance().is_none());
         assert!(hub.secure_launch().is_none());
-        drop((user, secure));
-        Ok(())
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn turning_the_local_switch_off_withdraws_the_permission() -> Result<()> {
-        let (hub, user, secure, desktop) = signed_in().await?;
-        hub.refresh_targets(vec![console_user(11, -1)], None, false);
-        assert!(hub.secure_launch().is_none());
-        assert!(!hub.status().supports_secure_desktop);
-        hub.receive(report(false))?;
-        hub.command(Command::Pause)?;
-        hub.receive_side(Side::Secure, report(true))?;
-        assert_eq!(hub.desktop().unwrap_err(), Reason::DesktopUnavailable);
-        assert!(!hub.handover(&desktop, &offered(&hub, Side::Secure)));
         drop((user, secure));
         Ok(())
     }
@@ -896,7 +2040,7 @@ mod tests {
             logon_screen: false,
             logon: -1,
         };
-        hub.refresh_targets(vec![rdp], Some(CONSOLE), true);
+        hub.refresh_targets(vec![rdp], Some(CONSOLE));
         hub.secure_grant(true);
         let mut remote = hub.attach(22).unwrap();
         hub.receive(report(true))?;
@@ -912,7 +2056,7 @@ mod tests {
     async fn a_reservation_that_never_starts_releases_the_console() -> Result<()> {
         let hub = Hub::default();
         hub.signal(Some(DeviceState::Active));
-        hub.refresh_targets(vec![], Some(SCREEN), true);
+        hub.refresh_targets(vec![], Some(SCREEN));
         hub.secure_grant(true);
         assert_eq!(hub.secure_launch(), Some(ATTACHMENT));
         assert!(hub.secure_needed(ATTACHMENT));
@@ -923,7 +2067,7 @@ mod tests {
         );
         // The service reads the same answer on the pipe's liveness poll.
         assert!(!hub.secure_needed(ATTACHMENT));
-        hub.refresh_targets(vec![], Some(SCREEN), true);
+        hub.refresh_targets(vec![], Some(SCREEN));
         assert!(hub.secure_launch().is_none());
         assert!(hub.instance().is_none());
         Ok(())
@@ -944,7 +2088,6 @@ mod tests {
                 ..console_user(11, -1)
             }],
             Some(CONSOLE),
-            true,
         );
         hub.secure_grant(true);
         let target = hub.secure_launch().unwrap();
@@ -1034,18 +2177,51 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn turning_the_local_switch_off_closes_the_secure_pipe() -> Result<()> {
+    async fn a_missing_console_keeps_only_the_paused_pipe_until_stop() -> Result<()> {
+        let (hub, pipe, mut process) = reserved_pipe().await?;
+        hub.receive_side(Side::Secure, report(true))?;
+        let screen = hub.for_target(&listed(&hub, false)).await.unwrap();
+        start(&hub, screen, 1)?;
+        assert_eq!(Packet::read(&mut process, 4096).await?.kind(), Kind::Start);
+        hub.refresh_targets(vec![], None);
+        hub.command(Command::Pause)?;
+        assert_eq!(Packet::read(&mut process, 4096).await?.kind(), Kind::Pause);
+        passes(Duration::from_millis(750)).await;
+        assert!(!pipe.is_finished());
+        assert!(!hub.secure_needed(SecureTarget {
+            number: 2,
+            stamp: 91
+        }));
+        assert!(start(&hub, screen, 2).is_err());
+        hub.command(Command::Stop)?;
+        assert_eq!(Packet::read(&mut process, 4096).await?.kind(), Kind::Stop);
+        closes(pipe).await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_lost_console_attachment_closes_the_secure_pipe() -> Result<()> {
         let (hub, pipe, _process) = reserved_pipe().await?;
         passes(Duration::from_secs(2)).await;
         assert!(!pipe.is_finished());
-        // The local administrator turned the switch off.
+        // Nothing on this machine withdraws the permission: rereading an unchanged
+        // console keeps the worker the ticket asked for.
+        hub.refresh_targets(
+            vec![Target {
+                locked: true,
+                ..console_user(11, -1)
+            }],
+            Some(CONSOLE),
+        );
+        passes(Duration::from_secs(2)).await;
+        assert!(!pipe.is_finished());
+        // RDP took the console: the attachment the reservation was made for is gone.
         hub.refresh_targets(
             vec![Target {
                 locked: true,
                 ..console_user(11, -1)
             }],
             None,
-            false,
         );
         closes(pipe).await?;
         assert!(hub.secure_launch().is_none(), "nothing restarts the worker");

@@ -7,11 +7,11 @@ import 'package:desk_app/bridge.dart';
 import 'package:desk_app/desk_app.dart';
 import 'package:desk_app/desk_session.dart';
 import 'package:desk_app/design.dart';
+import 'package:desk_app/server_trust.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:http/io_client.dart';
 import 'package:material_ui/material_ui.dart';
 
 class _LoopbackBinding extends AutomatedTestWidgetsFlutterBinding {
@@ -39,14 +39,19 @@ void main() {
     final env = Platform.environment;
     final origin = serverOrigin(env['DESK_TEST_ORIGIN']!);
     expect(Uri.parse(origin).host, '127.0.0.1');
-    final context = SecurityContext()
-      ..setTrustedCertificates(env['SSL_CERT_FILE']!);
-    final client = HttpClient(context: context)..findProxy = (_) => 'DIRECT';
     FlutterSecureStorage.setMockInitialValues({});
+    // The server's CA is trusted the way a user does it: kept with the
+    // connection settings before any sign-in. Nothing is injected here, so the
+    // sign-in requests, the signaling session and the local helper each have
+    // to find it there.
+    await ServerTrust(ServerTrust.standardProfile).set(
+      origin,
+      ServerCa.fromFile('cert.pem', utf8.encode(env['DESK_TEST_CA']!)),
+    );
     final local = LocalDevice(
       launch: () => Process.start(env['DESK_TEST_AGENT']!, ['desktop']),
     );
-    final account = DeskSession(client: IOClient(client), localDevice: local);
+    final account = DeskSession(localDevice: local);
     addTearDown(account.dispose);
     final library = DynamicLibrary.open(env['DESK_TEST_LIB']!);
     late NativeRemote remote;
@@ -96,7 +101,10 @@ void main() {
     await tester.pumpWidget(
       DeskApp(
         account: account,
-        createRemote: () => remote = NativeRemote(load: () => library),
+        createRemote: () => remote = NativeRemote(
+          load: () => library,
+          caFor: ServerTrust.standardCa,
+        ),
       ),
     );
     await tester.pumpAndSettle();

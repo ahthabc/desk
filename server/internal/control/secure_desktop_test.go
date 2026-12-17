@@ -7,6 +7,7 @@ import (
 
 	deskv1 "desk/server/internal/pb/desk/v1"
 	"desk/server/internal/ticket"
+	"google.golang.org/protobuf/proto"
 )
 
 // secureFixture 返回一台独立服务入网的 Windows 设备，控制台桌面在线。
@@ -82,7 +83,7 @@ func TestSecureDesktopOnlyForWindowsServiceDevices(t *testing.T) {
 	setSecureDesktop(t, s, admin, d.ID, true, 200)
 }
 
-func TestSecureDesktopTicketNeedsBothKeysControlAndConsole(t *testing.T) {
+func TestSecureDesktopTicketNeedsPolicyCapableAgentControlAndConsole(t *testing.T) {
 	console, rdp := randomID(), randomID()
 	cases := []struct {
 		name       string
@@ -92,9 +93,9 @@ func TestSecureDesktopTicketNeedsBothKeysControlAndConsole(t *testing.T) {
 		desktop    string
 		want       bool
 	}{
-		{"both keys, control, console", true, true, "control", console, true},
-		{"server key off", false, true, "control", console, false},
-		{"agent key off or old agent", true, false, "control", console, false},
+		{"policy on, capable agent, control, console", true, true, "control", console, true},
+		{"policy off", false, true, "control", console, false},
+		{"old agent", true, false, "control", console, false},
 		{"view only", true, true, "view", console, false},
 		{"rdp desktop", true, true, "control", rdp, false},
 	}
@@ -141,7 +142,7 @@ func TestLogonScreenDesktopVisibleOnlyWithSecureGrant(t *testing.T) {
 	in := map[string]string{"deviceId": d.ID, "permission": "control", "controllerPubkey": testDevicePublicKey(t), "desktopId": logon}
 
 	if len(choices()) != 0 {
-		t.Fatal("logon screen must be hidden without the server key")
+		t.Fatal("logon screen must be hidden without the policy")
 	}
 	request(t, s, "POST", "/api/client/sessions", token, in, 403)
 
@@ -150,7 +151,7 @@ func TestLogonScreenDesktopVisibleOnlyWithSecureGrant(t *testing.T) {
 	}
 	list := choices()
 	if len(list) != 1 {
-		t.Fatal("logon screen must be listed with both keys", list)
+		t.Fatal("logon screen must be listed with the policy on and a capable agent", list)
 	}
 	choice := list[0].(map[string]any)
 	if choice["logonScreen"] != true || choice["canRequestSas"] != true {
@@ -186,6 +187,52 @@ func TestLockedConsoleSASNeedsSecureGrant(t *testing.T) {
 	}
 	if sas() != true {
 		t.Fatal("locked console with grant must offer SAS")
+	}
+}
+
+// 设备列表说明这次连接为何带或不带安全桌面许可，以及控制台是否停在登录界面。
+// 后者对没有许可的主控也上报，它能据此分清未登录和无活动会话。
+func TestDeviceListExplainsSecureDesktopScope(t *testing.T) {
+	cases := []struct {
+		name       string
+		server     bool
+		agent      bool
+		permission string
+		want       string
+	}{
+		{"policy on, capable agent, control", true, true, "control", "granted"},
+		{"policy off", false, true, "control", "policy"},
+		{"old agent", true, false, "control", "device"},
+		{"view only", true, true, "view", "view"},
+		{"policy off and an old agent", false, false, "control", "device"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testServer(t)
+			logonScreen := true
+			status := &deskv1.AgentStatus{SupportsSecureDesktop: tc.agent, WindowsLogonScreen: &logonScreen,
+				UnavailableReason: deskv1.Reason_REASON_NO_ACTIVE_SESSION}
+			_, d, p, token := secureFixture(t, s, status)
+			if err := s.DB.Model(&p).Update("permission", tc.permission).Error; err != nil {
+				t.Fatal(err)
+			}
+			if err := s.DB.Model(&d).Update("secure_desktop_access", tc.server).Error; err != nil {
+				t.Fatal(err)
+			}
+			row := request(t, s, "GET", "/api/client/devices", token, nil, 200)["items"].([]any)[0].(map[string]any)
+			if row["windowsSecureDesktop"] != tc.want || row["windowsLogonScreen"] != true || row["windowsDesktopState"] != "inactive" {
+				t.Fatalf("scope %v, want %q; logon screen and state must be reported without any desktop", row, tc.want)
+			}
+		})
+	}
+	if got := secureScope(Device{OS: "macOS", Method: "token"}, "control", &deskv1.AgentStatus{SupportsSecureDesktop: true}); got != "" {
+		t.Fatal("a device that cannot have secure desktops has no scope", got)
+	}
+	// 旧版设备不上报登录界面，也不返回该字段。
+	s := testServer(t)
+	_, _, _, token := secureFixture(t, s, &deskv1.AgentStatus{})
+	if row := request(t, s, "GET", "/api/client/devices", token, nil, 200)["items"].([]any)[0].(map[string]any); row["windowsLogonScreen"] != nil {
+		t.Fatal("an old agent never reports the logon screen", row)
 	}
 }
 
@@ -243,5 +290,37 @@ func TestAdminInventoryReportsAgentSupportOnlyWhenOnline(t *testing.T) {
 	s.Online = func(string) bool { return false }
 	if view := request(t, s, "GET", "/api/admin/devices/"+d.ID, admin, nil, 200); view["supportsSecureDesktop"] != nil {
 		t.Fatal("offline device must not report support", view)
+	}
+}
+
+// 经待审批流程登记的客户端本机设备，在设备表里与独立服务无法区分，只有它上报的本机
+// 开关能说明。它没有安全桌面，也不该被说成被控端版本太旧。
+func TestASignedInClientsOwnDeviceHasNoSecureDesktops(t *testing.T) {
+	s := testServer(t)
+	status := &deskv1.AgentStatus{RemoteControlAllowed: proto.Bool(true), UnavailableReason: deskv1.Reason_REASON_NO_ACTIVE_SESSION}
+	_, d, _, token := secureFixture(t, s, status)
+	if err := s.DB.Model(&d).Update("method", "approval").Error; err != nil {
+		t.Fatal(err)
+	}
+	d.Method = "approval"
+	admin := accessFor(t, s, seedUser(t, s, "admin", "admin"))
+	if scope := secureScope(d, "control", status); scope != "" {
+		t.Fatal("a client's own device has no scope, got", scope)
+	}
+	row := request(t, s, "GET", "/api/client/devices", token, nil, 200)["items"].([]any)[0].(map[string]any)
+	if _, reported := row["windowsSecureDesktop"]; reported || row["windowsDesktopState"] != "inactive" || row["desktopClient"] != true {
+		t.Fatal("a controller must be told it is a client's own device, not an old program", row)
+	}
+	if view := request(t, s, "GET", "/api/admin/devices/"+d.ID, admin, nil, 200); view["desktopClient"] != true || view["supportsSecureDesktop"] != nil {
+		t.Fatal("the admin must see a client's own device", view)
+	}
+	// An independent service never reports the local switch: it is judged by its policy.
+	service := &deskv1.AgentStatus{SupportsSecureDesktop: true}
+	want := "policy"
+	if d.SecureDesktopAccess {
+		want = "granted"
+	}
+	if scope := secureScope(d, "control", service); scope != want {
+		t.Fatal("a service keeps its scope, got", scope, "want", want)
 	}
 }

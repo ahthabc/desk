@@ -92,6 +92,14 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(service.find("{*}ServiceConfig").get("FirstFailureActionType"), "restart")
         self.assertEqual(xml.find(".//{*}ServiceControl").get("Remove"), "uninstall")
 
+    def test_windows_upgrade(self):
+        # Packages are rebuilt at the same version all the time. Each one must
+        # replace what is installed: stacked beside it, an equal-version
+        # desk-app.exe would be kept, and it registers the plugins of its build.
+        upgrade = ElementTree.parse(HERE / "windows/desk.wxs").find(".//{*}MajorUpgrade")
+        self.assertEqual(upgrade.get("AllowSameVersionUpgrades"), "yes")
+        self.assertTrue(upgrade.get("DowngradeErrorMessage"))
+
     @unittest.skipUnless(sys.platform == "win32", "Windows only")
     def test_msi(self):
         # Run in an x64 or ARM64 Visual Studio developer shell.

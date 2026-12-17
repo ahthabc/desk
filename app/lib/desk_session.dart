@@ -9,7 +9,10 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 
+import 'server_trust.dart';
+
 part 'local_device.dart';
+part 'windows_handoff.dart';
 
 typedef Json = Map<String, dynamic>;
 
@@ -70,6 +73,11 @@ class WindowsDesktop {
   /// The console has no signed-in user. Listed only with a secure desktop grant.
   final bool logonScreen;
 
+  /// The server signs the secure desktop permission into this console's tickets.
+  /// The device then serves its lock screen through the secure worker, so the
+  /// remote can unlock it instead of waiting for someone at the keyboard.
+  bool get remoteUnlockable => locked && canRequestSas;
+
   String get label =>
       logonScreen ? 'Windows 登录界面 · 会话 $number' : '$kind · 会话 $number';
 
@@ -106,9 +114,7 @@ class WindowsDesktop {
           number,
           kind,
           locked,
-          item['transport'] == 'console' &&
-              !locked &&
-              item['canRequestSas'] == true,
+          item['transport'] == 'console' && item['canRequestSas'] == true,
           logon,
         );
       }),
@@ -133,20 +139,93 @@ class Device {
       },
       desktops = WindowsDesktop.parse(data['windowsDesktops']),
       online = data['online'] == true,
-      control = data['permission'] == 'control';
+      control = data['permission'] == 'control',
+      // Older servers send neither field.
+      windowsSecureDesktop = switch (data['windowsSecureDesktop']) {
+        'granted' ||
+        'view' ||
+        'device' ||
+        'policy' => data['windowsSecureDesktop'] as String,
+        _ => null,
+      },
+      windowsLogonScreen = data['windowsLogonScreen'] == true,
+      desktopClient = data['desktopClient'] == true;
 
   final String id, name, os;
   final List<WindowsDesktop> desktops;
   final String? windowsDesktopState;
+
+  /// The program online is Desk's own local device on that computer, signed in
+  /// under a user, not the system service. It has a desktop only while that
+  /// user is signed in, Desk runs there and remote control is allowed. Older
+  /// servers do not say.
+  final bool desktopClient;
+
+  /// Whether the server signs the secure desktop permission into this account's
+  /// tickets for the device, and if not, what stands in the way: `view` is an
+  /// account with view only, `device` a device whose agent cannot serve secure
+  /// desktops (too old, or not the system service), `policy` a device the
+  /// administrator has not enabled. The device itself has no switch.
+  final String? windowsSecureDesktop;
+
+  /// The device reported its console at the logon screen, with no user signed
+  /// in. Reported without the permission too, so that the remote can tell a
+  /// sign-in screen from a device without a desktop.
+  final bool windowsLogonScreen;
+
+  /// Every listed desktop is a locked console, whether or not the remote can
+  /// unlock it.
+  bool get locked =>
+      desktops.isNotEmpty && desktops.every((choice) => choice.locked);
+
+  /// The console sits at its logon screen: listed for an account with the
+  /// permission, or reported without it.
+  bool get logonScreen =>
+      desktops.any((choice) => choice.logonScreen) ||
+      desktops.isEmpty && windowsLogonScreen;
+
+  /// Why this account cannot open the console's secure desktops, when it is
+  /// locked or at its logon screen. Null with the permission, or when the
+  /// server does not say.
+  String? get secureDesktopBlock => switch (windowsSecureDesktop) {
+    'view' => '需要完全控制权限',
+    'device' => '被控端版本不支持安全桌面访问',
+    'policy' => '管理员未开启安全桌面访问',
+    _ => null,
+  };
+
+  /// What the Windows console is right now, and whether the remote can open
+  /// it: locked, at its logon screen, or without an active session. Null when
+  /// there is a desktop to choose or nothing specific to say.
+  String? get windowsLabel {
+    if (os != 'Windows') return null;
+    final block = secureDesktopBlock;
+    if (locked) {
+      return desktops.any((choice) => choice.remoteUnlockable)
+          ? '已锁屏 · 可远程解锁'
+          : block == null
+          ? '已锁屏'
+          : '已锁屏 · $block';
+    }
+    if (desktops.isNotEmpty) {
+      return desktops.length == 1 && desktops.single.logonScreen
+          ? '未登录 · 可远程登录'
+          : null;
+    }
+    if (logonScreen) return block == null ? '未登录' : '未登录 · $block';
+    return windowsDesktopState == 'inactive' ? '无活动会话' : null;
+  }
+
   bool get waitingForWindows =>
       os == 'Windows' &&
       (desktops.isNotEmpty
-          ? desktops.every((choice) => choice.locked)
-          : const {
-              'inactive',
-              'locked',
-              'unavailable',
-            }.contains(windowsDesktopState));
+          ? locked && desktops.every((choice) => !choice.remoteUnlockable)
+          : logonScreen ||
+                const {
+                  'inactive',
+                  'locked',
+                  'unavailable',
+                }.contains(windowsDesktopState));
   final bool online, control;
   String get permission => control ? '完全控制' : '仅查看';
   bool matches(String query) {
@@ -170,14 +249,17 @@ class DeskSession extends ChangeNotifier {
     DateTime Function()? now,
     this.localDevice,
     bool testProfile = false,
-  }) : _key = testProfile ? _testKey : 'desk.desktop.account.v1',
+  }) : _key = testProfile ? _testKey : ServerTrust.standardProfile,
        _now = now ?? DateTime.now,
-       _client =
-           client ??
-           IOClient(
-             HttpClient()..connectionTimeout = const Duration(seconds: 10),
-           );
-  final http.Client _client;
+       _injected = client;
+  // Tests inject a client. The app's own client is built per server, because
+  // which private CA it trusts depends on the server that is addressed.
+  final http.Client? _injected;
+  http.Client? _owned;
+  String? _ownedOrigin;
+  Uint8List? _ownedCa;
+  final Map<String, Uint8List> _trust = {};
+  int _trustRevision = -1;
   final LocalDevice? localDevice;
   final DateTime Function() _now;
   late DateTime _renewAt;
@@ -196,6 +278,9 @@ class DeskSession extends ChangeNotifier {
     '$_testKey.1c5f42c',
   ];
   final String _key;
+
+  /// Where the private CA certificates chosen for servers are kept.
+  String get trustKey => _key;
   Json? _unattended;
   Timer? _retryLogin;
   bool _disposed = false;
@@ -211,7 +296,54 @@ class DeskSession extends ChangeNotifier {
   int _generation = 0;
   bool get signedIn => _access.isNotEmpty && !_leaving;
 
+  /// The PEM of the private CA chosen for this server, if any.
+  Future<Uint8List?> caFor(String origin) async {
+    await _loadTrust();
+    return _trust[origin];
+  }
+
+  Future<void> _loadTrust() {
+    if (_trustRevision == ServerTrust.revision) return Future.value();
+    final revision = ServerTrust.revision;
+    return () async {
+      Map<String, Uint8List> trust;
+      try {
+        trust = {
+          for (final MapEntry(key: String origin, value: ServerCa ca)
+              in (await ServerTrust(_key).load()).entries)
+            origin: ca.pem,
+        };
+      } on Exception {
+        // Unreadable storage leaves the system roots; the server's answer follows.
+        trust = {};
+      }
+      // A newer reading may have landed while this one was out.
+      if (revision < _trustRevision) return;
+      _trust
+        ..clear()
+        ..addAll(trust);
+      _trustRevision = revision;
+    }();
+  }
+
+  http.Client _clientFor(String origin) {
+    final injected = _injected;
+    if (injected != null) return injected;
+    final ca = _trust[origin];
+    if (_owned != null && _ownedOrigin == origin && identical(_ownedCa, ca)) {
+      return _owned!;
+    }
+    _owned?.close();
+    _ownedOrigin = origin;
+    _ownedCa = ca;
+    return _owned = IOClient(
+      HttpClient(context: trustContext(ca))
+        ..connectionTimeout = const Duration(seconds: 10),
+    );
+  }
+
   Future<Json> _request(String path, {Json? body, String? access}) async {
+    await _loadTrust();
     final cancel = Completer<void>();
     final request = http.AbortableRequest(
       body == null ? 'GET' : 'POST',
@@ -225,7 +357,7 @@ class DeskSession extends ChangeNotifier {
     }
     final timeout = Timer(const Duration(seconds: 15), cancel.complete);
     try {
-      final response = await _client.send(request);
+      final response = await _clientFor(_origin).send(request);
       final bytes = BytesBuilder(copy: false);
       await for (final chunk in response.stream) {
         bytes.add(chunk);
@@ -266,7 +398,11 @@ class DeskSession extends ChangeNotifier {
     } on FormatException {
       throw _invalid;
     } on TlsException {
-      throw const DeskError('无法验证服务器证书，请检查地址和系统信任设置');
+      throw DeskError(
+        _trust.containsKey(_origin)
+            ? '无法验证服务器证书，请检查连接设置中的 CA 证书是否与服务器匹配'
+            : '无法验证服务器证书。服务器使用私有 CA 时，请在连接设置中选择 CA 证书',
+      );
     } on http.RequestAbortedException {
       throw const DeskError('连接超时，请检查网络后重试', network: true);
     } on IOException {
@@ -558,7 +694,9 @@ class DeskSession extends ChangeNotifier {
           desktop == null && device.desktops.isNotEmpty) {
         return {'error': 'LOCAL_SESSION_CHANGED'};
       }
-      if (desktop?.locked == true) return {'error': 'DESKTOP_UNAVAILABLE'};
+      if (desktop?.locked == true && desktop?.remoteUnlockable != true) {
+        return {'error': 'DESKTOP_UNAVAILABLE'};
+      }
       if (device.id == localDevice?.id) return {'error': 'NOT_AUTHORIZED'};
       if (_rotation != null || !_now().isBefore(_renewAt)) await _rotate();
       final data = await _authorized(
@@ -584,7 +722,7 @@ class DeskSession extends ChangeNotifier {
     _disposed = true;
     _retryLogin?.cancel();
     localDevice?.dispose();
-    _client.close();
+    _owned?.close();
     super.dispose();
   }
 }

@@ -17,6 +17,11 @@ const SOCKET: &str = "/Library/Application Support/Desk/worker.sock";
 #[cfg(target_os = "linux")]
 const SOCKET: &str = "/var/lib/desk/worker.sock";
 
+/// Nothing to tell here: the store of the service says it to everyone who looks.
+pub fn publish_enrollment(_enrolled: bool) -> Result<()> {
+    Ok(())
+}
+
 pub async fn confirm() -> Result<bool> {
     #[cfg(target_os = "macos")]
     let mut dialog = {

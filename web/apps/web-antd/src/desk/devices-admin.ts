@@ -32,22 +32,24 @@ export interface Device {
   macosAccessibility: PermissionStatus;
   macosScreenRecording: PermissionStatus;
   secureDesktopAccess: boolean;
-  // 在线的独立服务 Windows 设备上报本机管理员开关，旧版视为未开启；离线时不返回。
+  // 在线的独立服务 Windows 设备是否具备安全桌面能力，旧版视为不具备；离线时不返回。
   supportsSecureDesktop?: boolean;
+  // 在线的是登录客户端的本机设备，不是独立服务：没有安全桌面。离线时不返回。
+  desktopClient?: boolean;
 }
 
-export function secureDesktopCapable(device: Pick<Device, 'method' | 'os'>) {
-  return device.os === 'windows' && device.method !== 'desktop';
+export function secureDesktopCapable(device: Pick<Device, 'method' | 'os' | 'desktopClient'>) {
+  // 经待审批流程登记的旧客户端，登记方式与独立服务相同，只有在线状态能区分。
+  return device.os === 'windows' && device.method !== 'desktop' && !device.desktopClient;
 }
 
-// 后台和设备端都开启才生效，见安全桌面设计第 4 节。
+// 只由后台的设备策略决定，见安全桌面设计第 4 节（2026-12-15 修订）。
 export function secureDesktopLabel(
   device: Pick<Device, 'secureDesktopAccess' | 'supportsSecureDesktop'>,
 ) {
   if (!device.secureDesktopAccess) return '已关闭';
   if (device.supportsSecureDesktop === true) return '已生效';
-  if (device.supportsSecureDesktop === false) return '后台已开启，设备端未开启';
-  // 旧版设备在线时上报 false，与未开启的新版相同，无法区分版本。
+  if (device.supportsSecureDesktop === false) return '后台已开启，被控端版本不支持';
   return '后台已开启，设备离线';
 }
 

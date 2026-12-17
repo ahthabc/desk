@@ -3,9 +3,12 @@ package control
 import (
 	"errors"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	deskv1 "desk/server/internal/pb/desk/v1"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 var (
@@ -13,14 +16,29 @@ var (
 	errUnknownSession = errors.New("unknown session for device")
 )
 
+// 一个会话里桌面的迁移次数远达不到这个序号。
+const maxFactSeq = 100_000
+
 func validSessionID(id string) bool {
 	return id != "" && len(id) <= 32 && !strings.ContainsRune(id, '\x00')
 }
 
+// detail 是安全桌面的名称或登录用户的用户名：至多 64 个字符，不含控制字符。
+func validFactDetail(detail string) bool {
+	return utf8.ValidString(detail) && utf8.RuneCountInString(detail) <= 64 &&
+		!strings.ContainsFunc(detail, unicode.IsControl)
+}
+
 // 只在事务提交或确认同类事件已经入库后返回成功，供信令层发送 Ack。
 func (s *Server) recordEvent(deviceID string, e *deskv1.SessionEvent) error {
-	if deviceID == "" || !validSessionID(e.GetSessionId()) || e.Type < deskv1.SessionEventType_SESSION_EVENT_TYPE_RESERVED ||
-		e.Type > deskv1.SessionEventType_SESSION_EVENT_TYPE_FAILED {
+	if deviceID == "" || !validSessionID(e.GetSessionId()) {
+		return errSessionEvent
+	}
+	if e.Type > deskv1.SessionEventType_SESSION_EVENT_TYPE_FAILED {
+		// 生命周期之外的事件可重复，按会话内的序号去重。
+		return s.recordFact(deviceID, e)
+	}
+	if e.Type < deskv1.SessionEventType_SESSION_EVENT_TYPE_RESERVED {
 		return errSessionEvent
 	}
 	s.mu.Lock()
@@ -53,6 +71,44 @@ func (s *Server) recordEvent(deviceID string, e *deskv1.SessionEvent) error {
 		delete(s.lastReports, row.ID)
 	}
 	return err
+}
+
+// 远控期间进入或离开安全桌面、控制台上的新登录（安全桌面设计第 7 节）。同一序号
+// 只入库一次，重放再次确认。只有票据带安全桌面许可的会话会进入安全桌面，其余会话
+// 的这类事件无效。
+func (s *Server) recordFact(deviceID string, e *deskv1.SessionEvent) error {
+	if e.Seq == 0 || e.Seq > maxFactSeq || e.Type > deskv1.SessionEventType_SESSION_EVENT_TYPE_LOGON ||
+		e.Path != deskv1.ConnectionPath_CONNECTION_PATH_UNSPECIFIED ||
+		e.Reason != deskv1.Reason_REASON_UNSPECIFIED || !validFactDetail(e.Detail) {
+		return errSessionEvent
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.Now().UnixMilli()
+	return s.DB.Transaction(func(tx *gorm.DB) error {
+		var row Session
+		if err := tx.Take(&row, "id = ? AND device_id = ?", e.SessionId, deviceID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errUnknownSession
+			}
+			return err
+		}
+		if row.DeviceID != deviceID || row.ID != e.SessionId {
+			return errUnknownSession
+		}
+		// 与生命周期事件相同的票据窗口，外加设备时钟可能偏多远的上界。
+		if !row.SecureDesktop || e.AtMs < row.IssuedAtMS-30_000 || e.AtMs > now+60_000 {
+			return errSessionEvent
+		}
+		fact := SessionFact{
+			SessionID: row.ID,
+			Seq:       e.Seq,
+			Type:      strings.TrimPrefix(e.Type.String(), "SESSION_EVENT_TYPE_"),
+			AtMS:      e.AtMs,
+			Detail:    e.Detail,
+		}
+		return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&fact).Error
+	})
 }
 
 func (row *Session) seenEvent(kind deskv1.SessionEventType) bool {
