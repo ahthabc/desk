@@ -921,6 +921,11 @@ pub async fn serve(store: &Store, hub: &Hub) -> Result<()> {
                     logon_screen: at_logon_screen(c),
                 });
                 hub.refresh_targets(sessions, console);
+                // Locked, yet no lock screen took the input: ask Windows for it, outside
+                // the Hub's lock. The secure worker shows whatever comes.
+                if let Some((target, attachment)) = hub.lock_screen_due() {
+                    request_security_screen(target, Some(attachment));
+                }
             }
             sleep(Duration::from_millis(500)).await;
         }

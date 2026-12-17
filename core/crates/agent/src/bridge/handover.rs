@@ -20,6 +20,10 @@ const LOGIN_WINDOW: Duration = Duration::from_secs(15);
 const PAUSE_NOTED: Duration = Duration::from_secs(3);
 const PAUSE_REPEATED: Duration = Duration::from_secs(10);
 
+/// An ordinary lock has its lock screen within a moment. A paused session waits this long
+/// before the service asks Windows for one.
+const LOCK_SETTLED: Duration = Duration::from_secs(1);
+
 /// Evidence of a transition only. Never carries a reusable ticket or grants access.
 pub(super) struct ConsoleChange {
     attachment: (u32, u64),
@@ -57,6 +61,8 @@ pub(crate) struct Session {
     console_gap: Option<Instant>,
     /// When the loop paused, and when that pause is next noted for an administrator.
     paused: Option<(Instant, Instant)>,
+    /// The service asked Windows for the lock screen during this wait.
+    lock_screen_asked: bool,
     reserved: Instant,
 }
 
@@ -346,6 +352,7 @@ impl State {
         session.epoch = epoch;
         session.moving = false;
         session.paused = None;
+        session.lock_screen_asked = false;
         if side == Side::Login && !session.logins.contains(&desktop.session) {
             session.logins.push(desktop.session);
         }
@@ -423,6 +430,46 @@ impl State {
             self.waiting()
         );
         self.notes.push_back(line);
+    }
+
+    /// Windows can call the console locked while the input stays on the user's `Default`
+    /// desktop: after an idle lock, or once the lock screen of a console without a display
+    /// timed out. Then neither worker has a desktop to offer. A session that holds the
+    /// permission and waits there, to start or to resume, has the service ask Windows for
+    /// the secure attention screen once per wait; the secure worker shows what comes.
+    /// Nothing is typed into `Default`, and Windows alone decides whether it answers.
+    pub(super) fn lock_screen_due(&mut self) -> Option<(Target, (u32, u64))> {
+        let wanted = self.secure_wanted()?;
+        let target = self.directory.current()?;
+        if target.transport != "console"
+            || target.number != wanted.number
+            || !target.locked
+            || target.logon_screen
+        {
+            return None;
+        }
+        let worker = self.secure.as_ref()?;
+        if worker.desktop.session != wanted.stamp
+            || worker.status.desktop_available
+            || worker.probe.as_ref()?.input_default != Some(true)
+        {
+            return None;
+        }
+        let session = self.session.as_mut()?;
+        let wait = match session.paused {
+            Some((since, _)) if since.elapsed() >= LOCK_SETTLED => "pause",
+            Some(_) => return None,
+            None if session.bound.is_none() => "reservation",
+            None => return None,
+        };
+        if std::mem::replace(&mut session.lock_screen_asked, true) {
+            return None;
+        }
+        self.notes.push_back(format!(
+            "stage=lock_screen_requested session={} wait={wait}",
+            wanted.number
+        ));
+        Some((target, (wanted.number, wanted.stamp)))
     }
 
     /// Input reached the secure worker. Only such a logon is the remote's own.
@@ -872,8 +919,15 @@ impl Hub {
             moving: false,
             console_gap: None,
             paused: None,
+            lock_screen_asked: false,
             reserved: Instant::now(),
         });
+    }
+
+    /// The console to ask Windows for the lock screen on, at most once per wait. See
+    /// `State::lock_screen_due`.
+    pub(crate) fn lock_screen_due(&self) -> Option<(Target, (u32, u64))> {
+        self.0.lock().unwrap().lock_screen_due()
     }
 
     /// The secure worker, when it is up on the console of `target`.
@@ -1187,6 +1241,160 @@ mod tests {
         tokio::time::advance(Duration::from_secs(30)).await;
         poll();
         assert!(hub.take_notes().is_empty());
+        Ok(())
+    }
+
+    /// What a worker reports while Windows keeps input on the user's `Default` desktop.
+    fn on_default(available: bool) -> Packet {
+        Packet {
+            probe: Some(DesktopProbe {
+                lock: Some(0),
+                thread_default: Some(false),
+                input_default: Some(true),
+                receiving: Some(true),
+            }),
+            ..report(available)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_console_locked_on_the_user_desktop_is_asked_for_its_lock_screen() -> Result<()> {
+        let hub = Hub::default();
+        hub.signal(Some(DeviceState::Active));
+        let locked = Target {
+            locked: true,
+            ..console_user(11, -1)
+        };
+        let poll = || hub.refresh_targets(vec![locked], Some(CONSOLE));
+        poll();
+        assert!(hub.lock_screen_due().is_none(), "no session waits for it");
+        hub.secure_grant(true);
+        let _secure = hub.attach_side(Side::Secure, 90).unwrap();
+        // Windows calls the console locked, but no secure desktop took the input: the
+        // secure worker has nothing to show and the login worker may not show a lock.
+        hub.receive_side(Side::Secure, on_default(false))?;
+        let id = listed(&hub, false);
+        let service = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            poll();
+            assert_eq!(hub.lock_screen_due(), Some((locked, (1, 90))));
+            poll();
+            assert!(hub.lock_screen_due().is_none(), "asked once per wait");
+            assert_eq!(
+                hub.take_notes(),
+                ["stage=lock_screen_requested session=1 wait=reservation"]
+            );
+            // Windows answered: the lock screen has the input and the secure worker shows it.
+            hub.receive_side(Side::Secure, report(true))
+        };
+        let (reserved, answered) = tokio::join!(hub.for_target(&id), service);
+        answered?;
+        assert_eq!(reserved.unwrap().session, 90);
+        assert!(
+            hub.lock_screen_due().is_none(),
+            "the reservation has its desktop"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_lock_screen_is_asked_for_only_under_the_permission_and_on_default() -> Result<()> {
+        let locked = Target {
+            locked: true,
+            ..console_user(11, -1)
+        };
+        for (granted, secure) in [(false, on_default(false)), (true, report(false))] {
+            let hub = Hub::default();
+            hub.signal(Some(DeviceState::Active));
+            hub.refresh_targets(vec![locked], Some(CONSOLE));
+            hub.secure_grant(granted);
+            let _secure = hub.attach_side(Side::Secure, 90).unwrap();
+            // Without a probe nothing says where the input is.
+            hub.receive_side(Side::Secure, secure)?;
+            let id = listed(&hub, false);
+            let service = async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                hub.refresh_targets(vec![locked], Some(CONSOLE));
+                hub.lock_screen_due()
+            };
+            let (reserved, due) = tokio::join!(hub.for_target(&id), service);
+            assert_eq!(reserved.unwrap_err(), Reason::DesktopUnavailable);
+            assert!(due.is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_paused_by_a_lock_that_shows_no_lock_screen_asks_for_it() -> Result<()> {
+        let (hub, mut user, mut secure, _desktop) = signed_in().await?;
+        hub.take_notes();
+        let locked = Target {
+            locked: true,
+            ..console_user(11, -1)
+        };
+        let poll = || hub.refresh_targets(vec![locked], Some(CONSOLE));
+        // Idle lock: the login worker withdraws its desktop, the input stays on `Default`.
+        hub.receive(on_default(false))?;
+        hub.receive_side(Side::Secure, on_default(false))?;
+        poll();
+        assert!(hub.lock_screen_due().is_none(), "the session still runs");
+        hub.command(Command::Pause)?;
+        assert_eq!(user.try_recv()?.kind(), Kind::Pause);
+        poll();
+        assert!(
+            hub.lock_screen_due().is_none(),
+            "an ordinary lock reaches its lock screen within a moment"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        poll();
+        assert_eq!(hub.lock_screen_due(), Some((locked, (1, 90))));
+        assert_eq!(
+            hub.take_notes(),
+            ["stage=lock_screen_requested session=1 wait=pause"]
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        poll();
+        assert!(hub.lock_screen_due().is_none(), "asked once per pause");
+
+        // The lock screen came. The session moves to it, and a later pause may ask again.
+        hub.receive_side(Side::Secure, report(true))?;
+        let lock = hub.desktop().unwrap();
+        start(&hub, lock, 2)?;
+        assert_eq!(secure.try_recv()?.kind(), Kind::Start);
+        hub.receive_side(Side::Secure, on_default(false))?;
+        hub.command(Command::Pause)?;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        poll();
+        assert_eq!(hub.lock_screen_due(), Some((locked, (1, 90))));
+
+        // Unlocked, or the input already on a secure desktop: nothing to ask for.
+        let (hub, _user, _secure, _desktop) = signed_in().await?;
+        hub.receive(on_default(false))?;
+        hub.receive_side(Side::Secure, on_default(false))?;
+        hub.command(Command::Pause)?;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        hub.refresh_targets(vec![console_user(11, -1)], Some(CONSOLE));
+        assert!(
+            hub.lock_screen_due().is_none(),
+            "Windows does not call it locked"
+        );
+        poll();
+        hub.receive_side(
+            Side::Secure,
+            Packet {
+                probe: Some(DesktopProbe {
+                    lock: Some(0),
+                    thread_default: Some(false),
+                    input_default: Some(false),
+                    receiving: Some(true),
+                }),
+                ..report(false)
+            },
+        )?;
+        assert!(
+            hub.lock_screen_due().is_none(),
+            "a secure desktop has the input"
+        );
         Ok(())
     }
 

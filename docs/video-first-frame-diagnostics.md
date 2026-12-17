@@ -70,9 +70,11 @@
 | `input` | 当前接收输入的桌面：`default`、`other`，打不开时为 `unreadable`。用户进程打不开安全桌面，属正常 |
 | `io` | 该桌面是否正在接收输入 |
 
-登录工作进程只有在 `wts=unlocked`、`thread=default`、`input=default`、`io=true` 且 `pending=false` 时才提供桌面。安全工作进程只在 `input=other` 时提供桌面。两边都不满足的那一项就是卡住的原因。例如实际屏幕已是用户桌面，登录工作进程却报 `wts=locked input=default`，说明 Windows 的锁定标记没有更新。
+登录工作进程只有在 `wts=unlocked`、`thread=default`、`input=default`、`io=true` 且 `pending=false` 时才提供桌面。安全工作进程只在 `input=other` 时提供桌面。两边都不满足的那一项就是卡住的原因。两个工作进程都报 `wts=locked input=default` 时，Windows 已把会话标记为锁定，输入却还在用户桌面上：可能是锁屏界面没有出现，也可能是锁定标记没有更新。
 
-这四项只有固定取值，不含桌面名称、用户名和按键。它们在上报前一刻单独读取，仅用于诊断，不参与是否放行的判断。登录工作进程退出时，`login worker session N: …` 一行的末尾也带上它最后一次上报。
+带安全桌面许可的会话在这个状态下等待时（预留桌面，或暂停满 1 秒），服务向 Windows 请求一次安全注意界面，并记一行 `stage=lock_screen_requested session=<控制台会话号> wait=reservation|pause`。之后安全工作进程报 `input=other` 并提供桌面，说明 Windows 响应了；仍是 `input=default`，说明没有响应，先核对本机策略 `SoftwareSASGeneration`。规则见[安全桌面设计](superpowers/specs/2026-12-13-windows-secure-desktop-design.md) 6.4 节。
+
+这四项只有固定取值，不含桌面名称、用户名和按键。它们在上报前一刻单独读取，不参与是否放行的判断；只有安全工作进程的 `input` 一项另被服务用来决定是否请求上面的安全注意界面。登录工作进程退出时，`login worker session N: …` 一行的末尾也带上它最后一次上报。
 
 工作进程的 `console attachment changed` 表示读到了不同的控制台标识。`console unavailable during desktop transition` 表示查询未在时限内恢复。确认交接成功要看主控同一 `sid` 后续的 `desktop_resume secure=false` 和新代次 `published`。
 
